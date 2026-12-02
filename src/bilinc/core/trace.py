@@ -236,6 +236,9 @@ def build_recall_event(
         "payload": {"query_hash": query_hash(salt, query), "profile": profile, "results": _result_rows(results)},
         "sealed_by": None,
     }
+    if row["session_id"]:
+        # Recall rows take the session only from the attribution (set by the control plane), never from a client body.
+        row["payload"]["session_trust"] = TRUST_SERVER
     row["event_hash"] = canonical_event_hash(row, salt)
     return row
 
@@ -262,6 +265,10 @@ def build_write_event(
     is only a claim (`claimed_source` in the payload). `session_id` is an identifier, not an authority claim: the
     caller resolves it (attribution first, else the client's) and passes it here; it defaults to the attribution's.
     A differing client session id is kept as `claimed_session_id`.
+
+    `payload.session_trust` says where the session id came from: `server_observed` when it is the attribution's
+    (the connection), `client_reported` when it came from the request body. Whatever links events to a session
+    later (M3) must NOT treat a `client_reported` session id as proof: any key holder can send any string.
     """
     if op not in WRITE_OPS:
         raise ValueError("invalid_trace_op")
@@ -271,6 +278,7 @@ def build_write_event(
     payload: dict[str, Any] = {"op": op, "key": key, "entry_version": entry_version, "source": source}
     if session_id:
         payload["session_id"] = session_id
+        payload["session_trust"] = TRUST_SERVER if session_id == who.get("session_id") else TRUST_CLIENT
     if claimed_source:
         payload["claimed_source"] = claimed_source
     if claimed_session_id:

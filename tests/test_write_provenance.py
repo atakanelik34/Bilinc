@@ -50,6 +50,8 @@ async def test_source_on_the_write_body_is_a_claim_but_the_session_id_is_kept(tm
     assert [event["payload"]["session_id"] for event in events] == ["s-1", "s-2", "s-3"]
     assert [event["payload"]["claimed_source"] for event in events] == ["api", "mcp:Claude Code", "api"]
     assert all("claimed_session_id" not in event["payload"] for event in events)
+    # an id taken from the request body is the client's word, not an observation
+    assert all(event["payload"]["session_trust"] == "client_reported" for event in events)
     await manager.close()
 
 
@@ -163,6 +165,7 @@ async def test_revise_confirm_and_forget_log_server_observed_write_events(tmp_pa
         "entry_version": revised["entry_version"],
         "source": "mcp:Claude Code",
         "session_id": "s-trace",
+        "session_trust": "server_observed",
     }
     assert rows[0]["ref_id"] == f"refund.limit@{revised['entry_version']}"
     assert rows[1]["payload"]["entry_version"] == confirmed["entry_version"]
@@ -385,7 +388,41 @@ async def test_a_trace_session_id_wins_and_a_different_client_session_id_is_a_cl
     assert revise["session_id"] == "s-trace"
     assert revise["payload"]["session_id"] == "s-trace" and revise["payload"]["claimed_session_id"] == "s-other"
     assert confirm["session_id"] == "s-trace" and "claimed_session_id" not in confirm["payload"]
+    assert revise["payload"]["session_trust"] == confirm["payload"]["session_trust"] == "server_observed"
 
     audit = await audit_metadata(manager, project_id, "k")
     assert any(row.get("session_id") == "s-trace" and row.get("claimed_session_id") == "s-other" for row in audit)
     await manager.close()
+
+
+def test_session_trust_follows_where_the_session_id_came_from():
+    """`session_trust` is `server_observed` for an id from the connection's attribution, `client_reported` for the request body.
+
+    M3 linking must not treat a `client_reported` session id as proof of anything.
+    """
+    kwargs = dict(op="revise", key="k", entry_version="v1", at=1.0, salt=SALT)
+    from_trace = build_write_event(attribution={"session_id": "s-t"}, **kwargs)
+    assert from_trace["payload"]["session_trust"] == "server_observed"
+    from_body = build_write_event(attribution={"source": "api"}, session_id="s-body", **kwargs)
+    assert from_body["session_id"] == "s-body" and from_body["payload"]["session_trust"] == "client_reported"
+    overridden = build_write_event(attribution={"session_id": "s-t"}, session_id="s-body", **kwargs)
+    assert overridden["payload"]["session_trust"] == "client_reported"
+    same = build_write_event(attribution={"session_id": "s-t"}, session_id="s-t", **kwargs)
+    assert same["payload"]["session_trust"] == "server_observed"
+    none = build_write_event(attribution={"source": "api"}, **kwargs)
+    assert "session_trust" not in none["payload"]
+    assert from_body["event_hash"] == canonical_event_hash(from_body, SALT)
+    # the mark is part of the hash: flipping it breaks the row
+    flipped = {**from_body, "payload": {**from_body["payload"], "session_trust": "server_observed"}}
+    assert canonical_event_hash(flipped, SALT) != from_body["event_hash"]
+
+
+def test_a_recall_row_marks_its_session_id_as_server_observed():
+    from bilinc.core.trace import build_recall_event
+
+    with_session = build_recall_event(
+        query="q", profile="fast", results=[], at=1.0, attribution={"session_id": "s-t"}, salt=SALT
+    )
+    assert with_session["payload"]["session_trust"] == "server_observed"
+    without = build_recall_event(query="q", profile="fast", results=[], at=1.0, attribution=None, salt=SALT)
+    assert "session_trust" not in without["payload"]
