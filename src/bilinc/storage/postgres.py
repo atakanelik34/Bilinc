@@ -1717,6 +1717,11 @@ class PostgresBackend(StorageBackend):
     #: Seconds the sweep's try-guard waits for a pool connection before it gives the round up.
     PROJECT_TRY_GUARD_ACQUIRE_WAIT = 2.0
 
+    def _project_lock_schema(self) -> str:
+        """The schema name the project's advisory lock is keyed on (`postgres_chain_lock.PROJECT_MUTATION_LOCK_KEY_SQL`):
+        the tenant schema, or `public` for a backend without one. `purge_project` derives the same key from the same name."""
+        return self.schema or "public"
+
     @asynccontextmanager
     async def project_mutation_guard(self):
         """Hold the project's cross-process mutation lock for the length of the block, waiting for it for up to 30 s.
@@ -1743,7 +1748,7 @@ class PostgresBackend(StorageBackend):
                 "SELECT set_config('lock_timeout', $1, false)", postgres_chain_lock.PROJECT_MUTATION_LOCK_TIMEOUT
             )
             try:
-                await conn.execute(postgres_chain_lock.project_mutation_lock_sql(wait=True))
+                await conn.execute(postgres_chain_lock.project_mutation_lock_sql(wait=True), self._project_lock_schema())
             except asyncpg.exceptions.LockNotAvailableError as error:
                 raise ValueError("audit_store_unavailable") from error
             locked = True
@@ -1770,7 +1775,9 @@ class PostgresBackend(StorageBackend):
             return
         locked = False
         try:
-            locked = bool(await conn.fetchval(postgres_chain_lock.project_mutation_lock_sql(wait=False)))
+            locked = bool(
+                await conn.fetchval(postgres_chain_lock.project_mutation_lock_sql(wait=False), self._project_lock_schema())
+            )
             yield locked
         finally:
             await self._release_project_lock(conn, locked)
@@ -1779,7 +1786,7 @@ class PostgresBackend(StorageBackend):
         """Unlock and give the connection back; a connection that cannot be unlocked is terminated, never reused."""
         try:
             if locked:
-                await conn.execute(postgres_chain_lock.project_mutation_unlock_sql())
+                await conn.execute(postgres_chain_lock.project_mutation_unlock_sql(), self._project_lock_schema())
         except Exception as error:
             # The exception type only. The session ends with its locks, and the pool opens a fresh connection when needed.
             logger.warning("project mutation lock could not be released (%s); its connection is discarded", type(error).__name__)

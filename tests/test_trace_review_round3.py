@@ -203,3 +203,101 @@ async def test_a_sweep_on_an_exhausted_pool_skips_within_the_bound_and_frees_the
         for conn in held:
             await backend.pool.release(conn)
     await manager.close()
+
+
+# --- 3: purge_project takes the project's cross-process lock before it drops the schema ---
+
+
+async def schema_exists(schema):
+    import asyncpg
+
+    conn = await asyncpg.connect(DSN)
+    try:
+        return bool(await conn.fetchval("SELECT 1 FROM information_schema.schemata WHERE schema_name = $1", schema))
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", PGKINDS)
+async def test_purge_project_waits_for_a_mutation_in_flight_on_another_worker_and_then_drops(kind, tmp_path, monkeypatch):
+    from bilinc.storage.postgres_tenancy import project_schema
+
+    monkeypatch.setenv("BILINC_PURGE_ENABLED", "1")
+    a = manager_for(kind, tmp_path, monkeypatch)
+    b = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await b.commit(project_id, key="seed", value="v")
+    plane_b = await b.get_plane(project_id)
+    inside, release = asyncio.Event(), asyncio.Event()
+    real = plane_b.commit_with_agm_async
+
+    async def slow_commit(**kwargs):
+        inside.set()
+        await release.wait()
+        return await real(**kwargs)
+
+    plane_b.commit_with_agm_async = slow_commit
+    mutation = asyncio.create_task(b.commit(project_id, key="in-flight", value="v"))  # holds B's advisory lock
+    await asyncio.wait_for(inside.wait(), 5)
+    purge = asyncio.create_task(a.purge_project(project_id))
+    await asyncio.sleep(0.5)
+    assert not purge.done()  # it waits for the mutation on the other worker
+    assert await schema_exists(project_schema(project_id))
+    release.set()
+    await mutation  # the in-flight mutation finished before the drop
+    receipt = await asyncio.wait_for(purge, 10)
+    assert receipt["purged"] is True and receipt["schema"] is True
+    assert not await schema_exists(project_schema(project_id))
+    await a.close()
+    await b.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", PGKINDS)
+async def test_purge_project_answers_a_retryable_error_when_the_lock_or_the_drop_times_out(kind, tmp_path, monkeypatch):
+    from bilinc.core import postgres_chain_lock
+    from bilinc.storage.postgres_tenancy import project_schema
+
+    monkeypatch.setenv("BILINC_PURGE_ENABLED", "1")
+    monkeypatch.setattr(postgres_chain_lock, "PROJECT_MUTATION_LOCK_TIMEOUT", "300ms")
+    monkeypatch.setattr(postgres_chain_lock, "PROJECT_DROP_LOCK_TIMEOUT", "300ms")
+    a = manager_for(kind, tmp_path, monkeypatch)
+    b = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await b.commit(project_id, key="seed", value="v")
+    backend_b = (await b.get_plane(project_id)).backend
+
+    async with backend_b.project_mutation_guard():  # another worker is mid-mutation
+        with pytest.raises(ValueError, match="audit_store_unavailable"):
+            await a.purge_project(project_id)
+    assert await schema_exists(project_schema(project_id))
+
+    async with backend_b.pool.acquire() as holder:  # a reader idles in a transaction on a table of the project
+        tx = holder.transaction()
+        await tx.start()
+        await holder.fetchval("SELECT count(*) FROM bilinc_entries")
+        try:
+            with pytest.raises(ValueError, match="audit_store_unavailable"):
+                await a.purge_project(project_id)
+        finally:
+            await tx.rollback()
+    assert await schema_exists(project_schema(project_id))
+
+    receipt = await a.purge_project(project_id)  # nothing holds it any more
+    assert receipt["purged"] is True
+    assert not await schema_exists(project_schema(project_id))
+    await a.close()
+    await b.close()
+
+
+@pytest.mark.parametrize("kind", PGKINDS)
+def test_both_sides_derive_the_project_lock_key_from_the_schema_name(kind):
+    from bilinc.core import postgres_chain_lock
+
+    for sql in (
+        postgres_chain_lock.project_mutation_lock_sql(wait=True),
+        postgres_chain_lock.project_mutation_lock_sql(wait=False),
+        postgres_chain_lock.project_mutation_unlock_sql(),
+    ):
+        assert "current_schema" not in sql and "$1" in sql

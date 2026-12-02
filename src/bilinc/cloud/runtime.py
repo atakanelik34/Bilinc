@@ -37,6 +37,7 @@ from uuid import UUID
 
 from bilinc.cloud.project_settings import load_project_settings
 from bilinc.cloud.trace_log import LEDGER_METHODS, PRUNE_MIN_DAYS, TraceRecorder, scrub_rows, verify_trace_seal
+from bilinc.core import postgres_chain_lock
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
@@ -213,8 +214,9 @@ def _serialized_project_mutation(
     methods themselves run under it: their inner writes (plane, audit, ledger) are not decorated and never ask for the
     lock again.
 
-    `cross_process=False` is for `purge_project`, which drops the project's schema and closes its pool: there is no
-    store left to hold a lock on, and no plane may be opened for it.
+    `cross_process=False` is for `purge_project`, which drops the project's schema and closes its pool: no plane may be
+    opened for it, so it takes the same advisory lock itself, on a plain connection, keyed on the schema name
+    (`_drop_schema_exclusively`).
     """
 
     def decorate(inner: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
@@ -2170,9 +2172,7 @@ class ProjectRuntimeManager:
                     await conn.fetchval("SELECT 1 FROM information_schema.schemata WHERE schema_name = $1", schema)
                 )
                 if schema_exists and not dry_run:
-                    await self._evict_plane(normalized)
-                    await self._await_closing(normalized)
-                    await conn.execute(f"DROP SCHEMA IF EXISTS {quoted(schema)} CASCADE")
+                    await self._drop_schema_exclusively(conn, normalized, schema)
             finally:
                 await conn.close()
         receipt = {
@@ -2189,6 +2189,43 @@ class ProjectRuntimeManager:
             self.trace_pepper_mismatch_projects.discard(normalized)  # the mismatched store is gone
             receipt["purged"] = True
         return receipt
+
+    async def _drop_schema_exclusively(self, conn: Any, normalized: str, schema: str) -> None:
+        """Drop a project's schema while holding its cross-process mutation lock, so no other worker is mid-mutation.
+
+        `conn` is a plain connection (no tenant search path, no plane): the advisory lock key is computed from the
+        schema NAME passed as `$1` (`postgres_chain_lock.PROJECT_MUTATION_LOCK_KEY_SQL`), the same expression the
+        normal guard (`PostgresBackend.project_mutation_guard`) uses with its backend's schema, so both sides take the
+        same lock. The wait for it is bounded by `PROJECT_MUTATION_LOCK_TIMEOUT` (a mutation in another worker has
+        to finish first; its own wait for us is bounded the same way) and the `DROP SCHEMA` by `PROJECT_DROP_LOCK_TIMEOUT`
+        (it needs a lock on every table, and an idle-in-transaction reader would hold it up forever otherwise); either
+        timing out raises the retryable `audit_store_unavailable` and drops nothing. The local plane is evicted only
+        once the lock is held, so this process's in-flight work is finished first too. The lock is session-level and
+        ends with the connection, which the caller closes right after.
+
+        Another worker that still caches a plane for the dropped project keeps a stale one: its statements fail on
+        the missing tables until the plane is evicted (idle timeout or cap) or the worker restarts; it never re-creates
+        the schema, because schema and tables are only created when a plane is opened (`PostgresBackend.init`), and a
+        project that is opened again after its purge is a new, empty one.
+        """
+        import asyncpg
+
+        try:
+            await conn.execute("SELECT set_config('lock_timeout', $1, false)", postgres_chain_lock.PROJECT_MUTATION_LOCK_TIMEOUT)
+            await conn.execute(postgres_chain_lock.project_mutation_lock_sql(wait=True), schema)
+        except asyncpg.exceptions.LockNotAvailableError as error:
+            raise ValueError("audit_store_unavailable") from error
+        try:
+            await self._evict_plane(normalized)
+            await self._await_closing(normalized)
+            await conn.execute("SELECT set_config('lock_timeout', $1, false)", postgres_chain_lock.PROJECT_DROP_LOCK_TIMEOUT)
+            try:
+                await conn.execute(f"DROP SCHEMA IF EXISTS {quoted(schema)} CASCADE")
+            except asyncpg.exceptions.LockNotAvailableError as error:
+                raise ValueError("audit_store_unavailable") from error
+        finally:
+            with contextlib.suppress(Exception):
+                await conn.execute(postgres_chain_lock.project_mutation_unlock_sql(), schema)
 
     async def _evict_plane(self, project_id: str) -> None:
         self._last_used.pop(project_id, None)
