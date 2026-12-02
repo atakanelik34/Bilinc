@@ -238,6 +238,25 @@ class PostgresBackend(StorageBackend):
             logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
 
     async def init(self) -> None:
+        """Open the pool, create or migrate the schema and check the pepper.
+
+        A failed or cancelled open (a held migration lock timing out included) leaves nothing behind: the pool it
+        created is terminated and the backend stays uninitialised, so a caller that caches planes never caches one
+        that is half open.
+        """
+        try:
+            await self._init()
+        except BaseException:
+            pool, self.pool = self.pool, None
+            self._initialized = False
+            if pool is not None:
+                try:
+                    pool.terminate()
+                except Exception as error:
+                    logger.warning("Terminating the pool of a failed open raised %s", type(error).__name__)
+            raise
+
+    async def _init(self) -> None:
         if asyncpg is None:
             raise ImportError("asyncpg is required for PostgreSQL backend: pip install asyncpg")
         self._derive_trace_salt()
@@ -532,7 +551,14 @@ class PostgresBackend(StorageBackend):
             # find the version already recorded. A session lock, so backfill
             # batches still commit one by one and saves are not blocked.
             lock = "SELECT {}(hashtext('bilinc_schema_migration:' || current_schema()))"
-            await conn.execute(lock.format("pg_advisory_lock"))
+            # Bounded like the project mutation lock: a migration another process holds for longer than the bound fails
+            # this open (the retryable `audit_store_unavailable`; `init` leaves nothing behind) instead of waiting for ever.
+            await conn.execute("SELECT set_config('lock_timeout', $1, false)", postgres_chain_lock.SCHEMA_MIGRATION_LOCK_TIMEOUT)
+            try:
+                await conn.execute(lock.format("pg_advisory_lock"))
+            except asyncpg.exceptions.LockNotAvailableError as error:
+                raise ValueError("audit_store_unavailable") from error
+            await conn.execute("RESET lock_timeout")  # the backfill below runs under the lock, not under its bound
             try:
                 current = await conn.fetchrow("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1")
                 if current is not None and current["version"] < 3:
@@ -1913,13 +1939,27 @@ class PostgresBackend(StorageBackend):
         async with self.pool.acquire() as conn:
             return bool(await conn.fetchval(self._NAMES_KEY_SQL, key_digest(self.trace_salt, key)))
 
-    async def mark_trace_purged(self, key: str) -> float:
+    #: The database's clock as epoch seconds (double precision). The ledger's `purged_at` and `rewritten_at` come from it
+    #: (not from a worker's), so they agree whichever worker writes them.
+    _DB_EPOCH_SQL = "date_part('epoch', clock_timestamp())"
+
+    async def trace_clock(self) -> float:
+        """The clock the ledger's times come from (epoch seconds): the database's, shared by every worker."""
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            return float(await conn.fetchval(f"SELECT {self._DB_EPOCH_SQL}"))
+
+    async def mark_trace_purged(self, key: str, purged_at: Optional[float] = None) -> float:
         """Record that `key` is being purged from the trace log (its digest only); returns the `purged_at` it wrote.
 
         The row is written pending (`committed_at` NULL): writers scrub the name from the rows they insert, but no stored row (a seal's included) is
         rewritten for it until `commit_trace_purge` says the purge happened. A repeated purge refreshes the time and
         clears `rewritten_at`, `committed_at` and `cleaned_at`: the purge is the last word again, pending again, and its
         tombstone is unfinished.
+
+        `purged_at` is written exactly as given (the runtime chooses it, so a settle after an unknown outcome can tell its
+        own row from another purge's); without it the database's clock is used.
         """
         from bilinc.core.trace import key_digest
 
@@ -1927,17 +1967,16 @@ class PostgresBackend(StorageBackend):
             await self.init()
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
-        purged_at = time.time()
         async with self.pool.acquire() as conn:
-            await conn.execute(
+            written = await conn.fetchval(
                 "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at, committed_at) "
-                "VALUES ($1, $2, NULL, NULL, NULL) "
+                f"VALUES ($1, COALESCE($2::double precision, {self._DB_EPOCH_SQL}), NULL, NULL, NULL) "
                 "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL, "
-                "cleaned_at = NULL, committed_at = NULL",
+                "cleaned_at = NULL, committed_at = NULL RETURNING purged_at",
                 key_digest(self.trace_salt, key),
-                purged_at,
+                None if purged_at is None else float(purged_at),
             )
-        return purged_at
+        return float(written)
 
     async def commit_trace_purge(self, digest: str, purged_at: float) -> bool:
         """The purge this mark recorded has happened: `committed_at = now`. One UPDATE; returns whether the row was stamped.
@@ -1988,12 +2027,13 @@ class PostgresBackend(StorageBackend):
 
         One UPDATE. Only the first write after a purge stamps (a later one must not move the stamp forward, or it
         would scrub this life's earlier rows); a key that was never purged has no row and nothing happens; a row is
-        never deleted. The stamp is this host's clock, but never earlier than 1 ms after the row's `purged_at` (which
-        may come from another host): a purge's own event carries `purged_at` as its time, so it is always older than the
-        stamp and is scrubbed whatever the clocks say.
+        never deleted. The stamp is the database's clock (`date_part('epoch', clock_timestamp())`, one clock for every worker), but never earlier than 1 ms after the row's `purged_at`: a
+        purge's own event carries `purged_at` as its time, so it is always older than the stamp and is scrubbed whatever
+        the clocks say.
 
-        Raises `trace_pepper_unavailable` when the store has no usable salt (see below); the write that led here is
-        already done, and `ProjectRuntimeManager._stamp_trace_rewrite` counts the failed stamp.
+        Raises `trace_pepper_unavailable` when the store has no usable salt; the runtime stamps BEFORE the durable write
+        (`ProjectRuntimeManager._stamp_trace_before_write`), refuses the write when a store that has a salt fails here,
+        and counts the stamp it could not make when there is no salt.
         """
         from bilinc.core.trace import key_digest
 
@@ -2005,10 +2045,9 @@ class PostgresBackend(StorageBackend):
             await self.init()
         async with self.pool.acquire() as conn:
             result = await conn.execute(
-                "UPDATE trace_purged SET rewritten_at = GREATEST($2::double precision, purged_at + 0.001) "
+                f"UPDATE trace_purged SET rewritten_at = GREATEST({self._DB_EPOCH_SQL}, purged_at + 0.001) "
                 "WHERE digest = $1 AND rewritten_at IS NULL",
                 key_digest(self.trace_salt, key),
-                time.time(),
             )
         return int(result.split()[-1])
 

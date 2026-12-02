@@ -194,24 +194,22 @@ async def test_a_failed_purge_of_a_live_key_restores_a_committed_earlier_purge_e
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_rewrite_stamped_by_a_worker_whose_clock_is_behind_never_falls_below_the_purge(kind, tmp_path, monkeypatch):
+async def test_a_rewrite_stamped_by_a_worker_whose_clock_is_behind_never_falls_below_the_purge(kind, tmp_path):
     backend = await open_backend(kind, tmp_path)
-    purged_at = await backend.mark_trace_purged(KEY)
-    behind = types.SimpleNamespace(time=lambda: purged_at - 30.0)
-    with monkeypatch.context() as patch:
-        patch.setattr(time_module_of(backend), "time", behind)
-        assert await backend.mark_trace_rewritten(KEY) == 1
+    # A purge recorded with a time ahead of the store's clock now (a clock that is behind, seen from the purge): the stamp
+    # never falls below it, however the clocks go.
+    purged_at = await backend.mark_trace_purged(KEY, purged_at=(await backend.trace_clock()) + 30.0)
+    assert await backend.mark_trace_rewritten(KEY) == 1
     [(digest, ledger_purged_at, rewritten_at, _, _)] = await full_ledger(kind, backend)
+    assert ledger_purged_at == purged_at
     assert rewritten_at == pytest.approx(ledger_purged_at + 0.001, abs=1e-6) and rewritten_at > ledger_purged_at
 
-    # a worker whose clock is ahead keeps its own (later) time
-    await backend.mark_trace_purged(KEY)
-    purged_at = (await full_ledger(kind, backend))[0][1]
-    ahead = types.SimpleNamespace(time=lambda: purged_at + 500.0)
-    with monkeypatch.context() as patch:
-        patch.setattr(time_module_of(backend), "time", ahead)
-        await backend.mark_trace_rewritten(KEY)
-    assert (await full_ledger(kind, backend))[0][2] == pytest.approx(purged_at + 500.0)
+    # a purge recorded long ago: the stamp is the store's clock now
+    await backend.mark_trace_purged(KEY, purged_at=(await backend.trace_clock()) - 500.0)
+    before = await backend.trace_clock()
+    await backend.mark_trace_rewritten(KEY)
+    stamped = (await full_ledger(kind, backend))[0][2]
+    assert before <= stamped <= await backend.trace_clock()
     await close_backend(kind, backend)
 
 

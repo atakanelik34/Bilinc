@@ -35,6 +35,8 @@ def trace_seal_try_lock_sql() -> str:
 
 #: How long a durable mutation waits for the cross-process project lock before it gives up with a retryable error.
 PROJECT_MUTATION_LOCK_TIMEOUT = "30s"
+#: How long a plane open waits for the schema migration advisory lock another process holds (the open then fails retryably).
+SCHEMA_MIGRATION_LOCK_TIMEOUT = "30s"
 #: How long `purge_project`'s `DROP SCHEMA` waits for table locks held by other sessions (readers, the trace writer).
 PROJECT_DROP_LOCK_TIMEOUT = "10s"
 

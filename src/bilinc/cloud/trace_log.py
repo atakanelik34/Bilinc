@@ -44,6 +44,7 @@ import collections
 import contextlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -551,7 +552,8 @@ class TraceRecorder:
         self._seals: dict[int, _SealState] = {}
         #: Rows that never reached the store (queue full, write raised, or the row could not be built).
         self.drop_total = 0
-        #: Ledger stamps after a successful write that failed (the write itself stands; the key's new rows may be scrubbed).
+        #: Rewrite stamps (made before a write) that could not be made: a refused write when the store has a salt, or, with no
+        #: usable salt (no pepper / a mismatch), a write that went ahead unstamped. Alert on it > 0.
         self.ledger_failure_total = 0
         # Strong references to seal tasks: the event loop keeps only weak ones to running tasks.
         self._tasks: dict[asyncio.Task, Any] = {}
@@ -624,14 +626,14 @@ class TraceRecorder:
         """Rewrite rows that name a purged key to the tombstone form, just before they are stored (see `scrub_rows`)."""
         return await scrub_rows(backend, batch)
 
-    async def mark_purge(self, backend: Any, key: str) -> PurgeMark | None:
-        """Record the purge in the project's ledger, pending; call it before anything is removed. None when the backend has no trace log.
+    async def prepare_purge(self, backend: Any, key: str) -> PurgeMark | None:
+        """Decide what `mark_purge` will write, and remember the ledger row as it is now. Writes nothing; None when the backend has no trace log.
 
-        From then on every writer (this process or another worker) stores rows for the key already tombstoned. Stored
-        rows are only rewritten once `commit_purge` has committed the row. The ledger row as it was is kept in the returned mark, so a purge that
-        then fails with the key still alive can put it back (`restore_purge`). A hosted backend that has a trace log
-        but no ledger raises `purge_unsupported` (the purge cannot be made safe); no pepper raises
-        `trace_pepper_unavailable`.
+        Reads the key's current ledger row (the "previous" row, None when there is none) and chooses the `purged_at` the
+        mark will write: the store's clock, and strictly later than the previous row's (so the two can never be taken for
+        one another). The caller keeps the result: if the mark's outcome is unknown (it raised, or was cancelled, and may
+        or may not have been written), the row now present tells whose it is by its `purged_at`, and only the caller's
+        own row is put back to `previous` (`restore_purge`). Same refusals as `mark_purge`.
         """
         if getattr(backend, "tombstone_trace_key", None) is None:
             return None
@@ -642,8 +644,29 @@ class TraceRecorder:
             raise ValueError("purge_unsupported")
         digest = key_digest(salt, key)
         existing = await backend.trace_purge_rows(digests=[digest])
-        purged_at = await backend.mark_trace_purged(key)
-        return PurgeMark(digest=digest, purged_at=float(purged_at), previous=dict(existing[0]) if existing else None)
+        previous = dict(existing[0]) if existing else None
+        clock = getattr(backend, "trace_clock", None)
+        purged_at = float(await clock()) if clock is not None else time.time()
+        if previous is not None:
+            purged_at = max(purged_at, float(previous["purged_at"]) + 0.001)
+        return PurgeMark(digest=digest, purged_at=purged_at, previous=previous)
+
+    async def mark_purge(self, backend: Any, key: str, *, prepared: PurgeMark | None = None) -> PurgeMark | None:
+        """Record the purge in the project's ledger, pending; call it before anything is removed. None when the backend has no trace log.
+
+        From then on every writer (this process or another worker) stores rows for the key already tombstoned. Stored
+        rows are only rewritten once `commit_purge` has committed the row. The ledger row as it was is kept in the returned mark, so a purge that
+        then fails with the key still alive can put it back (`restore_purge`). `prepared` is what `prepare_purge` returned
+        (made here when not given): the mark writes exactly its `purged_at`. A hosted backend that has a trace log
+        but no ledger raises `purge_unsupported` (the purge cannot be made safe); no pepper raises
+        `trace_pepper_unavailable`.
+        """
+        if prepared is None:
+            prepared = await self.prepare_purge(backend, key)
+            if prepared is None:
+                return None
+        await backend.mark_trace_purged(key, purged_at=prepared.purged_at)
+        return prepared
 
     async def commit_purge(self, backend: Any, mark: PurgeMark) -> None:
         """The purge happened (the key is removed and its history purged): commit the ledger row. Call it before `finish_purge`.

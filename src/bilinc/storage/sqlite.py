@@ -1462,20 +1462,27 @@ class SQLiteBackend(StorageBackend):
             for row in self._rows_naming_trace_digest(digest)
         )
 
-    async def mark_trace_purged(self, key: str) -> float:
+    async def trace_clock(self) -> float:
+        """The clock the ledger's times come from (epoch seconds). SQLite is one host, so it is this process's clock."""
+        return time.time()
+
+    async def mark_trace_purged(self, key: str, purged_at: Optional[float] = None) -> float:
         """Record that `key` is being purged from the trace log (its digest only); returns the `purged_at` it wrote.
 
         The row is written pending (`committed_at` NULL): writers scrub the name from the rows they insert, but no stored row (a seal's included) is
         rewritten for it until `commit_trace_purge` says the purge happened. A repeated purge refreshes the time and
         clears `rewritten_at`, `committed_at` and `cleaned_at`: the purge is the last word again, pending again, and its
         tombstone is unfinished.
+
+        `purged_at` is written exactly as given (the runtime chooses it, so a settle after an unknown outcome can tell its
+        own row from another purge's); without it the store's clock is used.
         """
         from bilinc.core.trace import key_digest
 
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
         c = self._get_conn()
-        purged_at = time.time()
+        purged_at = time.time() if purged_at is None else float(purged_at)
         c.execute(
             "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at, committed_at) "
             "VALUES (?, ?, NULL, NULL, NULL) "
@@ -1531,12 +1538,13 @@ class SQLiteBackend(StorageBackend):
 
         One UPDATE. Only the first write after a purge stamps (a later one must not move the stamp forward, or it
         would scrub this life's earlier rows); a key that was never purged has no row and nothing happens; a row is
-        never deleted. The stamp is this host's clock, but never earlier than 1 ms after the row's `purged_at` (which
-        may come from another host): a purge's own event carries `purged_at` as its time, so it is always older than the
-        stamp and is scrubbed whatever the clocks say.
+        never deleted. The stamp is this host's clock, but never earlier than 1 ms after the row's `purged_at`: a
+        purge's own event carries `purged_at` as its time, so it is always older than the stamp and is scrubbed whatever
+        the clocks say.
 
-        Raises `trace_pepper_unavailable` when the store has no usable salt (see below); the write that led here is
-        already done, and `ProjectRuntimeManager._stamp_trace_rewrite` counts the failed stamp.
+        Raises `trace_pepper_unavailable` when the store has no usable salt; the runtime stamps BEFORE the durable write
+        (`ProjectRuntimeManager._stamp_trace_before_write`), refuses the write when a store that has a salt fails here,
+        and counts the stamp it could not make when there is no salt.
         """
         from bilinc.core.trace import key_digest
 
