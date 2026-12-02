@@ -119,6 +119,52 @@ def build_recall_event(
     return row
 
 
+WRITE_OPS = ("revise", "forget", "purge", "confirm")
+
+
+def build_write_event(
+    *,
+    op: str,
+    key: str,
+    entry_version: Optional[str],
+    at: float,
+    attribution: Optional[dict[str, Any]],
+    source: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """A `server_observed` write event (spec 5.1): which key changed, to which version, and who asked.
+
+    Carries no memory value and no reason text. `source` and `session_id` given here win over the
+    attribution's (the explicit label on the write beats the connection's default).
+    """
+    if op not in WRITE_OPS:
+        raise ValueError("invalid_trace_op")
+    who = attribution or {}
+    source = source or who.get("source")
+    session_id = session_id or who.get("session_id")
+    payload: dict[str, Any] = {"op": op, "key": key, "entry_version": entry_version, "source": source}
+    if session_id:
+        payload["session_id"] = session_id
+    row: dict[str, Any] = {
+        "id": new_trace_id("write", at),
+        "kind": "write",
+        "trust": TRUST_SERVER,
+        "at": float(at),
+        "received_at": float(at),
+        "actor_id_hash": who.get("actor_id_hash"),
+        "connection": who.get("connection"),
+        "source": source,
+        "session_id": session_id or None,
+        "prompt_id": None,
+        "tool_use_id": None,
+        "ref_id": f"{key}@{entry_version}" if entry_version else key,
+        "payload": payload,
+        "sealed_by": None,
+    }
+    row["event_hash"] = canonical_event_hash(row)
+    return row
+
+
 def tombstone_payload(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], bool]:
     """Replace a purged key's name in recall results. The stored event hash is left as it was."""
     results = payload.get("results")

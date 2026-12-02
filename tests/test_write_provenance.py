@@ -1,0 +1,230 @@
+import asyncio
+import json
+from uuid import uuid4
+
+import pytest
+
+from bilinc.cloud.runtime import ProjectRuntimeManager
+from bilinc.core.trace import build_write_event, canonical_event_hash
+
+TRACE = {"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "mcp:Claude Code", "session_id": "s-trace"}
+
+
+async def audit_metadata(manager, project_id, key):
+    plane = await manager.get_plane(project_id)
+    rows = []
+    for record in plane.audit.get_history(key=key, limit=20):
+        if record.metadata:
+            rows.append(json.loads(record.metadata))
+    return rows
+
+
+async def write_events(manager, project_id):
+    await manager.trace_recorder.drain()
+    plane = await manager.get_plane(project_id)
+    return await plane.backend.list_trace_events(kind="write")
+
+
+@pytest.mark.asyncio
+async def test_revise_confirm_and_forget_record_source_and_session(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="refund.limit", value="$40")
+
+    await manager.revise(project_id, key="refund.limit", value="$25", reason="team call", source="api", session_id="s-1")
+    await manager.confirm(project_id, key="refund.limit", source="mcp:Claude Code", session_id="s-2")
+    await manager.forget(project_id, key="refund.limit", reason="obsolete", source="api", session_id="s-3")
+
+    rows = await audit_metadata(manager, project_id, "refund.limit")
+    seen = {(row.get("source"), row.get("session_id")) for row in rows}
+    assert ("api", "s-1") in seen
+    assert ("mcp:Claude Code", "s-2") in seen
+    assert ("api", "s-3") in seen
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_writes_without_provenance_store_no_empty_fields(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    await manager.revise(project_id, key="k", value=2)
+
+    rows = await audit_metadata(manager, project_id, "k")
+    assert all("source" not in row and "session_id" not in row for row in rows if row.get("origin") == "bilinc_cloud")
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_labels_feed_audit_metadata_and_explicit_labels_win(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    await manager.revise(project_id, key="k", value=2, trace=TRACE)
+    await manager.confirm(project_id, key="k", source="api", trace=TRACE)
+
+    seen = {(row.get("source"), row.get("session_id")) for row in await audit_metadata(manager, project_id, "k")}
+    assert ("mcp:Claude Code", "s-trace") in seen
+    assert ("api", "s-trace") in seen  # explicit source wins; session falls back to the trace
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_secret_in_a_label_is_rejected_before_any_write(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    with pytest.raises(ValueError, match="secret_detected"):
+        await manager.confirm(project_id, key="k", source="ghp_" + "a1B2c3D4e5" * 4)
+    assert await write_events(manager, project_id) == []
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_revise_confirm_and_forget_log_server_observed_write_events(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="refund.limit", value="$40")
+
+    revised = await manager.revise(project_id, key="refund.limit", value="$25", reason="private reason", trace=TRACE)
+    confirmed = await manager.confirm(project_id, key="refund.limit", reason="private reason", trace=TRACE)
+    await manager.forget(project_id, key="refund.limit", reason="private reason", trace=TRACE)
+
+    rows = await write_events(manager, project_id)
+    assert [row["payload"]["op"] for row in rows] == ["revise", "confirm", "forget"]
+    assert all(row["id"].startswith("wrt_") and row["trust"] == "server_observed" for row in rows)
+    assert all(row["actor_id_hash"] == "a" * 64 and row["connection"] == "c" * 64 for row in rows)
+    assert all(row["source"] == "mcp:Claude Code" and row["session_id"] == "s-trace" for row in rows)
+    assert rows[0]["payload"] == {
+        "op": "revise",
+        "key": "refund.limit",
+        "entry_version": revised["entry_version"],
+        "source": "mcp:Claude Code",
+        "session_id": "s-trace",
+    }
+    assert rows[0]["ref_id"] == f"refund.limit@{revised['entry_version']}"
+    assert rows[1]["payload"]["entry_version"] == confirmed["entry_version"]
+    # forget names the version that was removed
+    assert rows[2]["payload"]["entry_version"] == confirmed["entry_version"]
+    blob = repr(rows)
+    assert "$25" not in blob and "$40" not in blob and "private reason" not in blob
+    assert all(canonical_event_hash(row) == row["event_hash"] for row in rows)
+    assert manager.trace_recorder.drop_total == 0
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_purge_logs_one_purge_event_and_unsuccessful_writes_log_none(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value="v")
+
+    with pytest.raises(ValueError, match="memory_not_found"):
+        await manager.revise(project_id, key="missing", value=1, trace=TRACE)
+    with pytest.raises(ValueError):
+        await manager.revise(project_id, key="k", value=2, strategy="nope", trace=TRACE)
+    with pytest.raises(ValueError):
+        await manager.confirm(project_id, key="k", expected_version="v1_stale", trace=TRACE)
+    with pytest.raises(ValueError):
+        await manager.forget(project_id, key="k", reason="r", expected_version="v1_stale", trace=TRACE)
+    assert await write_events(manager, project_id) == []
+
+    await manager.forget(project_id, key="k", reason="erasure", purge=True, trace=TRACE)
+    rows = await write_events(manager, project_id)
+    assert [row["payload"]["op"] for row in rows] == ["purge"]
+    assert rows[0]["payload"]["key"] == "k" and rows[0]["payload"]["entry_version"]
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_trace_store_never_fails_or_delays_the_write(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    plane = await manager.get_plane(project_id)
+    gate = asyncio.Event()
+
+    async def blocked(row):
+        await gate.wait()
+        raise RuntimeError("store down")
+
+    plane.backend.append_trace_event = blocked
+    result = await asyncio.wait_for(manager.revise(project_id, key="k", value=2, trace=TRACE), timeout=2)
+    assert result["success"] is True
+    gate.set()
+    await manager.trace_recorder.drain()
+    assert manager.trace_recorder.drop_total == 1
+    assert (await audit_metadata(manager, project_id, "k"))  # the write itself landed
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_unbuildable_write_event_counts_as_a_drop_and_the_write_succeeds(tmp_path, monkeypatch):
+    import bilinc.cloud.runtime as runtime
+
+    def boom(**kwargs):
+        raise RuntimeError("cannot build")
+
+    monkeypatch.setattr(runtime, "build_write_event", boom)
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    result = await manager.confirm(project_id, key="k", trace=TRACE)
+    assert result["success"] is True
+    assert manager.trace_recorder.drop_total == 1
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_is_not_part_of_the_mutation(tmp_path):
+    """Two identical writes that differ only in `trace` are the same mutation.
+
+    The sidecar has no idempotency layer of its own; that lives in the control plane (Idempotency-Key header
+    and receipt). So what must hold here is that `trace` reaches neither the stored entry, the audit row nor
+    the response, i.e. nothing a request hash or receipt could be built from.
+    """
+    other = {"actor_id_hash": "b" * 64, "connection": "d" * 64, "source": "dream", "session_id": None}
+    outcomes = []
+    for trace in (TRACE, other, None):
+        manager = ProjectRuntimeManager(tmp_path / str(len(outcomes)))
+        project_id = str(uuid4())
+        await manager.commit(project_id, key="k", value=1)
+        response = await manager.revise(project_id, key="k", value=2, reason="same", trace=trace)
+        plane = await manager.get_plane(project_id)
+        entry = (await plane.backend.load("k")).to_dict()
+        outcomes.append((response, entry, await audit_metadata(manager, project_id, "k")))
+        await manager.close()
+
+    for response, entry, rows in outcomes:
+        blob = json.dumps([response, entry, rows], default=str)
+        for needle in ("a" * 64, "b" * 64, "c" * 64, "d" * 64, "actor_id_hash", "connection"):
+            assert needle not in blob
+        assert entry["value"] == 2 and set(response) == set(outcomes[0][0])
+
+
+def test_write_event_builder_rejects_unknown_ops_and_omits_empty_session():
+    with pytest.raises(ValueError, match="invalid_trace_op"):
+        build_write_event(op="commit", key="k", entry_version="v1", at=1.0, attribution=None)
+    row = build_write_event(op="revise", key="k", entry_version=None, at=1.0, attribution={"source": "api"})
+    assert row["payload"] == {"op": "revise", "key": "k", "entry_version": None, "source": "api"}
+    assert row["ref_id"] == "k" and row["session_id"] is None
+
+
+def test_sidecar_accepts_provenance_and_trace_on_the_three_routes(tmp_path):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from bilinc.cloud.service import SIDECAR_CAPABILITIES, create_app
+
+    assert "write_provenance" in SIDECAR_CAPABILITIES
+    project_id = str(uuid4())
+    headers = {"X-Bilinc-Sidecar-Token": "secret"}
+    prov = {"source": "api", "session_id": "s-9", "trace": {"actor_id_hash": "a" * 64, "connection": "c" * 64}}
+    with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
+        base = f"/v1/projects/{project_id}"
+        assert client.post(f"{base}/commit", json={"key": "k", "value": 1}, headers=headers).status_code == 200
+        assert client.post(f"{base}/revise", json={"key": "k", "value": 2, **prov}, headers=headers).status_code == 200
+        assert client.post(f"{base}/confirm", json={"key": "k", **prov}, headers=headers).status_code == 200
+        assert client.post(f"{base}/forget", json={"key": "k", "reason": "done", **prov}, headers=headers).status_code == 200
+        bad = {"key": "k", "trace": {"connection": "x" * 500}}
+        assert client.post(f"{base}/confirm", json=bad, headers=headers).status_code == 422

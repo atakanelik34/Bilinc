@@ -39,7 +39,7 @@ from bilinc.cloud.trace_log import TraceRecorder
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
-from bilinc.core.trace import build_recall_event, new_trace_id
+from bilinc.core.trace import build_recall_event, build_write_event, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
 from bilinc.storage.sqlite import SQLiteBackend
@@ -168,6 +168,25 @@ def _scan_write(
         )
         raise ValueError("secret_detected")
     return scan
+
+
+def _provenance(source: str | None, session_id: str | None) -> dict[str, str]:
+    """Write provenance for audit metadata; empty values are left out rather than stored as null."""
+    return {name: value for name, value in (("source", source), ("session_id", session_id)) if value}
+
+
+def _write_labels(
+    trace: Any, source: str | None, session_id: str | None
+) -> tuple[dict[str, Any], str | None, str | None]:
+    """Who asked and the effective source/session of a write.
+
+    A label given on the write itself wins over the one in `trace`. Returns the attribution as a plain
+    dict (`trace` may arrive as a dict from the request model or as the model itself), then the labels.
+    """
+    if trace is not None and hasattr(trace, "model_dump"):
+        trace = trace.model_dump()
+    who = dict(trace) if isinstance(trace, dict) else {}
+    return who, source or who.get("source") or None, session_id or who.get("session_id") or None
 
 
 def _redaction_warnings(scan: ScanResult) -> list[dict[str, str]]:
@@ -1171,6 +1190,9 @@ class ProjectRuntimeManager:
         strategy: str = "entrenchment",
         reason: str | None = None,
         expected_version: str | None = None,
+        source: str | None = None,
+        session_id: str | None = None,
+        trace: Any = None,
     ) -> dict[str, Any]:
         """Deliberately replace a known memory, preserving AGM conflict handling.
 
@@ -1178,7 +1200,13 @@ class ProjectRuntimeManager:
         that is not there is a caller mistake, not a silent insert. That is what
         makes a revision distinguishable from an accidental overwrite.
         """
-        scan = _scan_write(key=key, value=value, reason=reason)
+        who, source, session_id = _write_labels(trace, source, session_id)
+        scan = _scan_write(
+            key=key,
+            value=value,
+            reason=reason,
+            labels={"source": source, "session_id": session_id} if source or session_id else None,
+        )
         plane = await self.get_plane(project_id)
         if not plane.backend or not plane.agm_engine:
             raise ValueError("invalid_request")
@@ -1196,8 +1224,13 @@ class ProjectRuntimeManager:
             value=scan.value,
             importance=importance,
             strategy=strategy,
-            audit_metadata={"reason": scan.reason},
+            audit_metadata={"reason": scan.reason, **_provenance(source, session_id)},
         )
+        # A revision the AGM engine refused, or one that left the entry as it was, is not a write.
+        if response.get("success") and response.get("entry_version") != entry_version(previous_state):
+            self._record_write_event(
+                plane, op="revise", key=key, version=response.get("entry_version"), who=who, source=source, session_id=session_id
+            )
         if scan.redactions:
             response["warnings"] = _redaction_warnings(scan)
         return response
@@ -1211,6 +1244,9 @@ class ProjectRuntimeManager:
         key: str,
         expected_version: str | None = None,
         reason: str | None = None,
+        source: str | None = None,
+        session_id: str | None = None,
+        trace: Any = None,
     ) -> dict[str, Any]:
         """Record that a memory is still accurate, without resending its value.
 
@@ -1222,6 +1258,9 @@ class ProjectRuntimeManager:
         from bilinc.core.models import MemoryEntry
 
         reason, warnings = _scrub_reason(reason)
+        who, source, session_id = _write_labels(trace, source, session_id)
+        if source or session_id:
+            _scan_write(key=key, value=None, labels={"source": source, "session_id": session_id})
         plane = await self.get_plane(project_id)
         if not plane.backend:
             raise ValueError("invalid_request")
@@ -1249,7 +1288,12 @@ class ProjectRuntimeManager:
                 key,
                 before_value=previous_state,
                 after_value=saved_state,
-                metadata={"reason": reason, "confirmed": True, "origin": "bilinc_cloud"},
+                metadata={
+                    "reason": reason,
+                    "confirmed": True,
+                    "origin": "bilinc_cloud",
+                    **_provenance(source, session_id),
+                },
             )
         response = {
             "success": True,
@@ -1259,9 +1303,39 @@ class ProjectRuntimeManager:
             "entry_version": entry_version(saved_state),
             "state_version": state_version(plane),
         }
+        self._record_write_event(
+            plane, op="confirm", key=key, version=response["entry_version"], who=who, source=source, session_id=session_id
+        )
         if warnings:
             response["warnings"] = warnings
         return response
+
+    def _record_write_event(
+        self,
+        plane: Any,
+        *,
+        op: str,
+        key: str,
+        version: str | None,
+        who: dict[str, Any],
+        source: str | None,
+        session_id: str | None,
+    ) -> None:
+        """Log a `server_observed` write event after a successful write. Best effort: never raises, never waits."""
+        try:
+            row = build_write_event(
+                op=op,
+                key=key,
+                entry_version=version,
+                at=time.time(),
+                attribution=who,
+                source=source,
+                session_id=session_id,
+            )
+            self.trace_recorder.record(getattr(plane, "backend", None), row)
+        except Exception:
+            logger.warning("write trace event could not be built", exc_info=True)
+            self.trace_recorder.count_drop()
 
     async def _revise_loaded(
         self,
@@ -1383,6 +1457,9 @@ class ProjectRuntimeManager:
         reason: str,
         expected_version: str | None = None,
         purge: bool = False,
+        source: str | None = None,
+        session_id: str | None = None,
+        trace: Any = None,
     ) -> dict[str, Any]:
         """Remove a memory from active recall, keeping an audit-safe receipt.
 
@@ -1395,6 +1472,9 @@ class ProjectRuntimeManager:
         history, not cryptographic erasure: key names and value hashes remain.
         """
         reason, warnings = _scrub_reason(reason)
+        who, source, session_id = _write_labels(trace, source, session_id)
+        if source or session_id:
+            _scan_write(key=key, value=None, labels={"source": source, "session_id": session_id})
         normalized = self.normalize_project_id(project_id)
         plane = await self.get_plane(normalized)
         if not plane.backend:
@@ -1427,7 +1507,12 @@ class ProjectRuntimeManager:
                 plane.audit.log(
                     OpType.FORGET,
                     key,
-                    metadata={"reason": reason, "origin": "bilinc_cloud", "deleted": bool(removed)},
+                    metadata={
+                        "reason": reason,
+                        "origin": "bilinc_cloud",
+                        "deleted": bool(removed),
+                        **_provenance(source, session_id),
+                    },
                 )
 
         response: dict[str, Any] = {
@@ -1438,6 +1523,17 @@ class ProjectRuntimeManager:
         }
         if purge:
             response["purged"] = await self._purge_key(plane, key, reason, snapshot_files)
+        if removed or purge:
+            # One event per call: a purge supersedes the plain forget it contains.
+            self._record_write_event(
+                plane,
+                op="purge" if purge else "forget",
+                key=key,
+                version=entry_version(existing.to_dict()) if existing is not None else None,
+                who=who,
+                source=source,
+                session_id=session_id,
+            )
         if warnings:
             response["warnings"] = warnings
         response["state_version"] = state_version(plane)

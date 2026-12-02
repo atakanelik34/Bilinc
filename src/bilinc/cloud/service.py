@@ -52,6 +52,9 @@ SIDECAR_CAPABILITIES = [
     "project_purge",
     # Recall returns `recall_id` and logs a `recall` trace event; `trace` carries who asked.
     "recall_trace",
+    # Revise, forget and confirm accept `source`, `session_id` and `trace`: provenance lands in the audit
+    # trail and a `server_observed` write trace event is logged.
+    "write_provenance",
 ]
 
 
@@ -95,6 +98,10 @@ class ReviseRequest(BaseModel):
     strategy: str = "entrenchment"
     reason: str | None = Field(default=None, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+    #: Not part of the mutation: it only labels the write trace event. Keep it out of any request hash.
+    trace: TraceAttribution | None = None
 
 
 class ForgetRequest(BaseModel):
@@ -102,12 +109,18 @@ class ForgetRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
     purge: bool = False
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+    trace: TraceAttribution | None = None
 
 
 class ConfirmRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
     reason: str | None = Field(default=None, max_length=512)
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+    trace: TraceAttribution | None = None
 
 
 class HistoryRequest(BaseModel):
