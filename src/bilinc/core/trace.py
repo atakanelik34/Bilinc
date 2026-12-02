@@ -209,23 +209,29 @@ def build_write_event(
     entry_version: Optional[str],
     at: float,
     attribution: Optional[dict[str, Any]],
-    source: Optional[str] = None,
-    session_id: Optional[str] = None,
+    claimed_source: Optional[str] = None,
+    claimed_session_id: Optional[str] = None,
     salt: bytes,
 ) -> dict[str, Any]:
     """A `server_observed` write event (spec 5.1): which key changed, to which version, and who asked.
 
-    Carries no memory value and no reason text. `source` and `session_id` given here win over the
-    attribution's (the explicit label on the write beats the connection's default).
+    Carries no memory value and no reason text. The row's `source` and `session_id` come only from the
+    attribution, which the control plane sets from the connection (`mcp:<app>`, `dashboard`, `api`). A label
+    the client put on the write itself is only a claim: it goes into the payload as `claimed_source` /
+    `claimed_session_id` and never into the row's own columns.
     """
     if op not in WRITE_OPS:
         raise ValueError("invalid_trace_op")
     who = attribution or {}
-    source = source or who.get("source")
-    session_id = session_id or who.get("session_id")
+    source = who.get("source") or None
+    session_id = who.get("session_id") or None
     payload: dict[str, Any] = {"op": op, "key": key, "entry_version": entry_version, "source": source}
     if session_id:
         payload["session_id"] = session_id
+    if claimed_source:
+        payload["claimed_source"] = claimed_source
+    if claimed_session_id:
+        payload["claimed_session_id"] = claimed_session_id
     row: dict[str, Any] = {
         "id": new_trace_id("write", at),
         "kind": "write",
@@ -235,7 +241,7 @@ def build_write_event(
         "actor_id_hash": who.get("actor_id_hash"),
         "connection": who.get("connection"),
         "source": source,
-        "session_id": session_id or None,
+        "session_id": session_id,
         "prompt_id": None,
         "tool_use_id": None,
         "ref_id": f"{key}@{entry_version}" if entry_version else key,

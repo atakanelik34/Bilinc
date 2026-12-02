@@ -178,31 +178,46 @@ def _trace_salt(plane: Any) -> bytes:
     return salt
 
 
-def _provenance(source: str | None, session_id: str | None) -> dict[str, str]:
+def _split_labels(who: dict[str, Any], source: Any, session_id: Any) -> dict[str, str | None]:
+    """Server labels (from the connection's attribution) and client claims (the write body), kept apart.
+
+    `source` and `session_id` come only from `who`, which the control plane sets from the connection. What the
+    client sent as its own `source`/`session_id` is only a claim: it is kept as `claimed_source` /
+    `claimed_session_id` (when it differs from the server's value) and never shown as the server's fact.
+    """
+    server_source = who.get("source") or None
+    server_session = who.get("session_id") or None
+    return {
+        "source": server_source,
+        "session_id": server_session,
+        "claimed_source": source if source and source != server_source else None,
+        "claimed_session_id": session_id if session_id and session_id != server_session else None,
+    }
+
+
+def _provenance(labels: dict[str, str | None]) -> dict[str, str]:
     """Write provenance for audit metadata; empty values are left out rather than stored as null."""
-    return {name: value for name, value in (("source", source), ("session_id", session_id)) if value}
+    return {name: value for name, value in labels.items() if value}
 
 
-def _write_labels(
-    trace: Any, source: str | None, session_id: str | None
-) -> tuple[dict[str, Any], str | None, str | None]:
-    """Who asked and the effective source/session of a write.
+def _write_labels(trace: Any, source: str | None, session_id: str | None) -> tuple[dict[str, Any], dict[str, str | None]]:
+    """Who asked, and the server labels and client claims of a write (see `_split_labels`).
 
-    A label given on the write itself wins over the one in `trace`. Returns the attribution as a plain
-    dict (`trace` may arrive as a dict from the request model or as the model itself), then the labels.
+    Returns the attribution as a plain dict (`trace` may arrive as a dict from the request model or as the
+    model itself), then the label set.
     """
     if trace is not None and hasattr(trace, "model_dump"):
         trace = trace.model_dump()
     who = dict(trace) if isinstance(trace, dict) else {}
-    return who, source or who.get("source") or None, session_id or who.get("session_id") or None
+    return who, _split_labels(who, source, session_id)
 
 
 def _forgiving_write_labels(
     trace: Any, source: str | None, session_id: str | None
-) -> tuple[dict[str, Any], str | None, str | None, list[dict[str, str]]]:
+) -> tuple[dict[str, Any], dict[str, str | None], list[dict[str, str]]]:
     """Like `_write_labels`, for forget and confirm, which must always stay possible.
 
-    A secret-shaped `source` or `session_id` (explicit or inside `trace`) is dropped, not rejected: it is
+    A secret-shaped `source` or `session_id` (a client claim or inside `trace`) is dropped, not rejected: it is
     never stored or echoed, and the response carries a `label_dropped` warning naming only the field and rule.
     """
     if trace is not None and hasattr(trace, "model_dump"):
@@ -225,7 +240,7 @@ def _forgiving_write_labels(
             who[name] = clean(name, who[name])
     source = clean("source", source)
     session_id = clean("session_id", session_id)
-    return who, source or who.get("source") or None, session_id or who.get("session_id") or None, warnings
+    return who, _split_labels(who, source, session_id), warnings
 
 
 def _redaction_warnings(scan: ScanResult) -> list[dict[str, str]]:
@@ -1308,13 +1323,8 @@ class ProjectRuntimeManager:
         that is not there is a caller mistake, not a silent insert. That is what
         makes a revision distinguishable from an accidental overwrite.
         """
-        who, source, session_id = _write_labels(trace, source, session_id)
-        scan = _scan_write(
-            key=key,
-            value=value,
-            reason=reason,
-            labels={"source": source, "session_id": session_id} if source or session_id else None,
-        )
+        who, labels = _write_labels(trace, source, session_id)
+        scan = _scan_write(key=key, value=value, reason=reason, labels=_provenance(labels) or None)
         plane = await self.get_plane(project_id)
         if not plane.backend or not plane.agm_engine:
             raise ValueError("invalid_request")
@@ -1332,12 +1342,12 @@ class ProjectRuntimeManager:
             value=scan.value,
             importance=importance,
             strategy=strategy,
-            audit_metadata={"reason": scan.reason, **_provenance(source, session_id)},
+            audit_metadata={"reason": scan.reason, **_provenance(labels)},
         )
         # A revision the AGM engine refused, or one that left the entry as it was, is not a write.
         if response.get("success") and response.get("entry_version") != entry_version(previous_state):
             self._record_write_event(
-                plane, op="revise", key=key, version=response.get("entry_version"), who=who, source=source, session_id=session_id
+                plane, op="revise", key=key, version=response.get("entry_version"), who=who, labels=labels
             )
         if scan.redactions:
             response["warnings"] = _redaction_warnings(scan)
@@ -1366,7 +1376,7 @@ class ProjectRuntimeManager:
         from bilinc.core.models import MemoryEntry
 
         reason, warnings = _scrub_reason(reason)
-        who, source, session_id, label_warnings = _forgiving_write_labels(trace, source, session_id)
+        who, labels, label_warnings = _forgiving_write_labels(trace, source, session_id)
         warnings = [*warnings, *label_warnings]
         plane = await self.get_plane(project_id)
         if not plane.backend:
@@ -1399,7 +1409,7 @@ class ProjectRuntimeManager:
                     "reason": reason,
                     "confirmed": True,
                     "origin": "bilinc_cloud",
-                    **_provenance(source, session_id),
+                    **_provenance(labels),
                 },
             )
         response = {
@@ -1411,7 +1421,7 @@ class ProjectRuntimeManager:
             "state_version": state_version(plane),
         }
         self._record_write_event(
-            plane, op="confirm", key=key, version=response["entry_version"], who=who, source=source, session_id=session_id
+            plane, op="confirm", key=key, version=response["entry_version"], who=who, labels=labels
         )
         if warnings:
             response["warnings"] = warnings
@@ -1425,10 +1435,13 @@ class ProjectRuntimeManager:
         key: str,
         version: str | None,
         who: dict[str, Any],
-        source: str | None,
-        session_id: str | None,
+        labels: dict[str, str | None],
     ) -> None:
-        """Log a `server_observed` write event after a successful write. Best effort: never raises, never waits."""
+        """Log a `server_observed` write event after a successful write. Best effort: never raises, never waits.
+
+        The row's `source` and `session_id` are the connection's; the client's own labels are stored only as
+        `claimed_source` / `claimed_session_id` in the payload.
+        """
         try:
             row = build_write_event(
                 op=op,
@@ -1436,8 +1449,8 @@ class ProjectRuntimeManager:
                 entry_version=version,
                 at=time.time(),
                 attribution=who,
-                source=source,
-                session_id=session_id,
+                claimed_source=labels["claimed_source"],
+                claimed_session_id=labels["claimed_session_id"],
                 salt=_trace_salt(plane),
             )
             self.trace_recorder.record(getattr(plane, "backend", None), row)
@@ -1580,7 +1593,7 @@ class ProjectRuntimeManager:
         history, not cryptographic erasure: key names and value hashes remain.
         """
         reason, warnings = _scrub_reason(reason)
-        who, source, session_id, label_warnings = _forgiving_write_labels(trace, source, session_id)
+        who, labels, label_warnings = _forgiving_write_labels(trace, source, session_id)
         warnings = [*warnings, *label_warnings]
         normalized = self.normalize_project_id(project_id)
         plane = await self.get_plane(normalized)
@@ -1624,7 +1637,7 @@ class ProjectRuntimeManager:
                         "reason": reason,
                         "origin": "bilinc_cloud",
                         "deleted": bool(removed),
-                        **_provenance(source, session_id),
+                        **_provenance(labels),
                     },
                 )
 
@@ -1644,8 +1657,7 @@ class ProjectRuntimeManager:
                 key=key,
                 version=entry_version(existing.to_dict()) if existing is not None else None,
                 who=who,
-                source=source,
-                session_id=session_id,
+                labels=labels,
             )
         if purge:
             # After the purge's own write event is stored (never inside _purge_key: that would race it),

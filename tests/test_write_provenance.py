@@ -27,7 +27,8 @@ async def write_events(manager, project_id):
 
 
 @pytest.mark.asyncio
-async def test_revise_confirm_and_forget_record_source_and_session(tmp_path):
+async def test_labels_on_the_write_body_are_stored_only_as_claims(tmp_path):
+    """No connection attribution here, so no server label exists: the client's labels are claims."""
     manager = ProjectRuntimeManager(tmp_path)
     project_id = str(uuid4())
     await manager.commit(project_id, key="refund.limit", value="$40")
@@ -37,10 +38,19 @@ async def test_revise_confirm_and_forget_record_source_and_session(tmp_path):
     await manager.forget(project_id, key="refund.limit", reason="obsolete", source="api", session_id="s-3")
 
     rows = await audit_metadata(manager, project_id, "refund.limit")
-    seen = {(row.get("source"), row.get("session_id")) for row in rows}
+    seen = {(row.get("claimed_source"), row.get("claimed_session_id")) for row in rows}
     assert ("api", "s-1") in seen
     assert ("mcp:Claude Code", "s-2") in seen
     assert ("api", "s-3") in seen
+    assert all("source" not in row and "session_id" not in row for row in rows)
+
+    events = await write_events(manager, project_id)
+    assert all(event["source"] is None and event["session_id"] is None for event in events)
+    assert [(e["payload"]["claimed_source"], e["payload"]["claimed_session_id"]) for e in events] == [
+        ("api", "s-1"),
+        ("mcp:Claude Code", "s-2"),
+        ("api", "s-3"),
+    ]
     await manager.close()
 
 
@@ -57,16 +67,19 @@ async def test_writes_without_provenance_store_no_empty_fields(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_trace_labels_feed_audit_metadata_and_explicit_labels_win(tmp_path):
+async def test_trace_labels_feed_audit_metadata_and_a_different_client_label_is_a_claim(tmp_path):
     manager = ProjectRuntimeManager(tmp_path)
     project_id = str(uuid4())
     await manager.commit(project_id, key="k", value=1)
     await manager.revise(project_id, key="k", value=2, trace=TRACE)
     await manager.confirm(project_id, key="k", source="api", trace=TRACE)
 
-    seen = {(row.get("source"), row.get("session_id")) for row in await audit_metadata(manager, project_id, "k")}
-    assert ("mcp:Claude Code", "s-trace") in seen
-    assert ("api", "s-trace") in seen  # explicit source wins; session falls back to the trace
+    rows = await audit_metadata(manager, project_id, "k")
+    assert all(row.get("source") == "mcp:Claude Code" and row.get("session_id") == "s-trace" for row in rows if "source" in row)
+    claimed = [row for row in rows if "claimed_source" in row]
+    assert [row["claimed_source"] for row in claimed] == ["api"]  # the server's source stays, the claim is beside it
+    assert claimed[0]["source"] == "mcp:Claude Code"
+    assert "claimed_session_id" not in claimed[0]  # no session claim, nothing to add
     await manager.close()
 
 
@@ -107,7 +120,8 @@ async def test_confirm_and_forget_drop_a_secret_shaped_label_instead_of_failing(
 
     rows = await write_events(manager, project_id)
     assert [row["payload"]["op"] for row in rows] == ["confirm", "forget"]
-    assert rows[0]["source"] is None and rows[0]["session_id"] == "s-ok"
+    assert rows[0]["source"] is None and rows[0]["session_id"] is None
+    assert rows[0]["payload"]["claimed_session_id"] == "s-ok" and "claimed_source" not in rows[0]["payload"]
     assert rows[1]["source"] is None and rows[1]["session_id"] == "s-trace"  # the trace default survives
     stored = repr(rows) + repr(await audit_metadata(manager, project_id, "k"))
     assert "ghp_" not in stored
@@ -278,3 +292,79 @@ def test_sidecar_accepts_provenance_and_trace_on_the_three_routes(tmp_path):
         assert client.post(f"{base}/forget", json={"key": "k", "reason": "done", **prov}, headers=headers).status_code == 200
         bad = {"key": "k", "trace": {"connection": "x" * 500}}
         assert client.post(f"{base}/confirm", json=bad, headers=headers).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_an_api_key_claiming_source_dashboard_is_stored_as_api_with_the_claim_beside_it(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    api_key = {"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "api"}  # set by the control plane
+
+    await manager.revise(project_id, key="k", value=2, source="dashboard", session_id="victim-session", trace=api_key)
+    await manager.confirm(project_id, key="k", source="api", trace=api_key)  # same as the server's: no claim
+
+    revise, confirm = await write_events(manager, project_id)
+    assert revise["trust"] == "server_observed"
+    assert revise["source"] == "api" and revise["session_id"] is None
+    assert revise["payload"]["source"] == "api" and "session_id" not in revise["payload"]
+    assert revise["payload"]["claimed_source"] == "dashboard"
+    assert revise["payload"]["claimed_session_id"] == "victim-session"
+    assert confirm["source"] == "api" and "claimed_source" not in confirm["payload"]
+
+    audit = await audit_metadata(manager, project_id, "k")
+    revised = next(row for row in audit if row.get("claimed_source") == "dashboard")
+    assert revised["source"] == "api" and revised["claimed_session_id"] == "victim-session"
+    assert "session_id" not in revised
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_claimed_label_is_part_of_the_event_hash(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    await manager.revise(project_id, key="k", value=2, source="ci-bot", trace={"source": "api"})
+    [row] = await write_events(manager, project_id)
+    backend = (await manager.get_plane(project_id)).backend
+    assert canonical_event_hash(row, backend.trace_salt) == row["event_hash"]
+    forged = {**row, "payload": {**row["payload"], "claimed_source": "dashboard"}}
+    assert canonical_event_hash(forged, backend.trace_salt) != row["event_hash"]
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_secret_shaped_claim_is_still_refused_on_revise_and_dropped_on_forget(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    with pytest.raises(ValueError, match="secret_detected"):
+        await manager.revise(project_id, key="k", value=2, source=SECRET, trace={"source": "api"})
+    forgotten = await manager.forget(project_id, key="k", reason="r", source=SECRET, trace={"source": "api"})
+    assert forgotten["warnings"][0]["code"] == "label_dropped"
+    [row] = await write_events(manager, project_id)
+    assert row["source"] == "api" and "claimed_source" not in row["payload"]
+    assert "ghp_" not in repr(row)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_sidecar_route_keeps_the_connection_source_and_the_claim_apart(tmp_path):
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from bilinc.cloud.service import create_app
+
+    project_id = str(uuid4())
+    headers = {"X-Bilinc-Sidecar-Token": "secret"}
+    with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
+        base = f"/v1/projects/{project_id}"
+        client.post(f"{base}/commit", json={"key": "k", "value": 1}, headers=headers)
+        body = {"key": "k", "value": 2, "source": "dashboard", "session_id": "s-9", "trace": {"source": "api"}}
+        assert client.post(f"{base}/revise", json=body, headers=headers).status_code == 200
+    # the app is closed (pending trace rows landed); read the rows with a fresh manager over the same files
+    manager = ProjectRuntimeManager(tmp_path)
+    [row] = await write_events(manager, project_id)
+    assert row["source"] == "api" and row["payload"]["claimed_source"] == "dashboard"
+    assert row["session_id"] is None and row["payload"]["claimed_session_id"] == "s-9"
+    await manager.close()
