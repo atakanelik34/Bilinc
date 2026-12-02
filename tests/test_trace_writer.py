@@ -391,3 +391,41 @@ async def test_trace_failure_logs_carry_the_exception_type_only(tmp_path, caplog
         assert "customer.jane" not in record.getMessage() and "DETAIL" not in record.getMessage()
     assert any("RuntimeError" in r.getMessage() for r in records)
     await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_row_recorded_between_abandon_and_the_writer_exiting_is_not_leaked(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "gap.db"))
+    await backend.init()
+    gate = asyncio.Event()
+    instrument(backend, gate)
+    recorder = TraceRecorder(max_queue=1000, seal_interval=3600, sleep=NeverSleep())
+    recorder.record(backend, row(backend, 1.0, key="first"))
+    await asyncio.sleep(0.05)  # in the hung insert
+
+    assert recorder.abandon(backend) == 1
+    recorder.record(backend, row(backend, 2.0, key="gap"))  # the cancelled writer has not exited yet
+    await asyncio.sleep(0.05)  # the cancelled writer exits
+    gate.set()
+    await recorder.seal_and_release(backend)  # what a plane close does after an abandoned drain
+
+    assert recorder._queued == 0, "the process-wide queue count does not leak"
+    stored = await backend.list_trace_events()
+    assert len(stored) + recorder.drop_total == 2, "every row is either stored or counted as dropped"
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_releasing_a_store_counts_rows_still_queued_without_a_writer(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "orphan.db"))
+    await backend.init()
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    state = recorder._state(backend)
+    state.queue.append(row(backend, 1.0))  # queued, and no writer to land it
+    state.enqueued += 1
+    recorder._queued += 1
+
+    await recorder.seal_and_release(backend)
+
+    assert recorder._queued == 0 and recorder.drop_total == 1
+    await backend.close()

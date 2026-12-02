@@ -431,7 +431,8 @@ class TraceRecorder:
                     finally:
                         self._finish(state, len(batch))
         finally:
-            state.writer = None
+            if state.writer is asyncio.current_task():  # `abandon` may have handed the slot to a newer writer
+                state.writer = None
 
     def _scrub(self, state: _SealState, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Rewrite rows that name a key purged in this process to the tombstone form, just before they are stored.
@@ -587,7 +588,7 @@ class TraceRecorder:
         state.queue.clear()
         self._queued -= queued
         self._finish(state, queued)  # the cleared rows will never be written: waiters need not wait for them
-        writer = state.writer
+        writer, state.writer = state.writer, None  # a row recorded from now on gets a fresh writer, not a dying one
         if writer is not None and not writer.done():
             writer.cancel()  # its in-flight batch counts itself done on the way out
         for task in list(state.followups):
@@ -595,6 +596,16 @@ class TraceRecorder:
         if pending:
             self.count_drop(pending)
         return pending
+
+    def _discard_queue(self, state: _SealState) -> None:
+        """Drop whatever is still queued for a store that is going away: out of the process-wide count, counted as drops."""
+        queued = len(state.queue)
+        if not queued:
+            return
+        state.queue.clear()
+        self._queued -= queued
+        self._finish(state, queued)
+        self.count_drop(queued)
 
     def _finish(self, state: _SealState, count: int) -> None:
         state.done += count
@@ -713,6 +724,7 @@ class TraceRecorder:
             await self._seal_state(state)
         finally:
             state.released = True
+            self._discard_queue(state)  # rows queued with no writer to land them
             timer, state.timer = state.timer, None  # a failed final seal re-armed; the store is going away
             if self._seals.get(id(backend)) is state:
                 del self._seals[id(backend)]
@@ -778,6 +790,7 @@ class TraceRecorder:
                 logger.warning("final trace seal did not finish before close timed out")
         for state in list(self._seals.values()):  # whatever a timeout left registered
             state.released = True
+            self._discard_queue(state)
             timer, state.timer = state.timer, None
             if timer is not None:
                 timer.cancel()
