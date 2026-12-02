@@ -74,13 +74,21 @@ false. `trace_pepper_mismatch_projects` counts the projects currently found mism
 diagnosis. The log line names the project scope and never a key or a digest.
 The fix is to restore the original pepper and restart; nothing in the data is changed by the check.
 
-While a store is mismatched, writes still succeed but the rewrite stamp (the ledger's `rewritten_at`, which lets a purged
-key keep its name in rows built after it is written again) cannot be made, because the store has no usable salt. That
-is raised inside the stamp, so each such write is counted (`ledger_failure_total`, shown in the warning line `trace purge ledger stamp after a
-write failed (ValueError; trace_ledger_failure_total=N)`, which names the exception type only) and nothing else is changed. A worker with no valid pepper at all behaves the same way (every write is counted and logged, next to
-`trace_drop_total`), which is a reason to fix the pepper rather than run without one. After the pepper is fixed, a key that was purged and then written during the
-mismatch keeps its hidden name in new rows until it is written again (a commit, revise or confirm stamps it; so does a
-key a rollback re-creates). To re-stamp without waiting, write the key once, for example `revise` it with its current value.
+**Alert on `trace_ledger_failure_total` > 0** (`GET /health`). It counts rewrite stamps that could not be made. The stamp (the
+ledger's `rewritten_at`, which lets a purged key keep its name in rows built after it is written again) is made BEFORE the
+durable write of commit, revise, confirm and rollback, under the project's exclusion. Two cases:
+
+- The store has a usable salt and the stamp fails (a database error): the write is refused with the retryable
+  `audit_store_unavailable` (503) and nothing is written; the warning line `trace purge ledger stamp before a write could not
+  be made (<ExceptionType>; trace_ledger_failure_total=N)` names the exception type only. Clients retry; look at the
+  database if it keeps happening.
+- The store has no usable salt (no pepper, or one that does not match the store): the stamp cannot be computed, the write
+  goes ahead, and each such write is counted and logged (the same line, with `; no usable salt, the write goes ahead
+  unstamped`, next to `trace_drop_total`). Such a write can let a later seal tombstone the new trace rows of a key that was
+  purged earlier (its ledger row stays unstamped), which is why a fleet must not serve traffic while `trace_ready` is
+  false: take the worker out of rotation (or fix the pepper) rather than run on. After the pepper is fixed, a key that
+  was purged and then written during that time is stamped by its next write (commit, revise, confirm, or a rollback that
+  re-creates it); to re-stamp without waiting, write the key once, for example `revise` it with its current value.
 
 ### Project mutation lock (Postgres, several workers)
 
@@ -90,7 +98,10 @@ mutate a project at the same time, and a purge's whole sequence runs without ano
 The lock key is `hashtextextended('bilinc_project_mutation:' || <schema name>, 0)`, computed from the tenant schema
 name (not from `current_schema()`, so `purge_project`, which has no tenant connection, takes the very same key), held on one pooled
 connection (the tenant pool has five) for the length of the mutation. Every wait of a mutation is bounded at 30 s: the
-in-process lock, the advisory lock and the pool connection that holds it. A mutation that cannot get them in time
+in-process lock, the advisory lock, the pool connection that holds it and, on Postgres, the open of the project's plane (opened
+before the project's lock is taken, so a slow open, another project's open holding the worker-wide lock or a schema migration
+in progress never holds up this project's other mutations; the migration lock wait has its own 30 s bound and a failed open caches
+nothing). A mutation that cannot get them in time
 answers the retryable `audit_store_unavailable` (503) and has changed nothing; if that shows up under normal load,
 a mutation (a long purge, say) in this process or on another worker is stuck, so look at `pg_locks` for an advisory
 lock held by a long-idle session. The background purge sweep never waits for the in-process lock (it skips when the
