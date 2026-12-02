@@ -16,6 +16,7 @@ SQLite always; the Postgres variants run only when BILINC_TEST_POSTGRES_DSN is s
 
 import asyncio
 import time
+import types
 
 import pytest
 
@@ -182,4 +183,48 @@ async def test_a_failed_purge_of_a_live_key_restores_a_committed_earlier_purge_e
         await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
 
     assert await full_ledger(kind, backend) == before  # every column, committed_at included
+    await manager.close()
+
+
+# --- B: the purge event's time and the rewrite stamp share the ledger's clock ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_rewrite_stamped_by_a_worker_whose_clock_is_behind_never_falls_below_the_purge(kind, tmp_path, monkeypatch):
+    backend = await open_backend(kind, tmp_path)
+    purged_at = await backend.mark_trace_purged(KEY)
+    behind = types.SimpleNamespace(time=lambda: purged_at - 30.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(time_module_of(backend), "time", behind)
+        assert await backend.mark_trace_rewritten(KEY) == 1
+    [(digest, ledger_purged_at, rewritten_at, _, _)] = await full_ledger(kind, backend)
+    assert rewritten_at == pytest.approx(ledger_purged_at + 0.001, abs=1e-6) and rewritten_at > ledger_purged_at
+
+    # a worker whose clock is ahead keeps its own (later) time
+    await backend.mark_trace_purged(KEY)
+    purged_at = (await full_ledger(kind, backend))[0][1]
+    ahead = types.SimpleNamespace(time=lambda: purged_at + 500.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(time_module_of(backend), "time", ahead)
+        await backend.mark_trace_rewritten(KEY)
+    assert (await full_ledger(kind, backend))[0][2] == pytest.approx(purged_at + 500.0)
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_purge_event_carries_the_ledger_purged_at_and_is_older_than_any_rewrite_stamp(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    [(_, purged_at, _)] = await purged_rows(kind, backend)
+    events = [r for r in await backend.list_trace_events() if r["kind"] == "write" and r["payload"].get("op") == "purge"]
+    assert [r["at"] for r in events] == [purged_at]  # the ledger's clock, not the request's
+
+    # the key is written again by a worker whose clock is far behind: the stamp still lands above the event
+    with monkeypatch.context() as patch:
+        patch.setattr(time_module_of(backend), "time", types.SimpleNamespace(time=lambda: purged_at - 3600.0))
+        await backend.mark_trace_rewritten(KEY)
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at > events[0]["at"]
     await manager.close()

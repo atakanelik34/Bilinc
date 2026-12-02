@@ -1858,7 +1858,10 @@ class ProjectRuntimeManager:
         # sequence below runs under the project's mutation exclusion, so no other writer can create the key again until
         # this call has returned or raised, and the background sweep cannot finish the ledger row meanwhile.
         mark = await self.trace_recorder.mark_purge(plane.backend, key) if purge else None
-        purge_at = time.time()  # the purge's own event is stamped with this moment, whatever happens to the key after the call
+        # The purge's own event is stamped with the ledger row's `purged_at` (the store's clock, one host's, whatever
+        # happens to the key after the call): `mark_trace_rewritten` never stamps `rewritten_at` below it, so the event
+        # is older than the first write's stamp even when that write comes from a worker whose clock is behind.
+        purge_at = mark.purged_at if mark is not None else time.time()
 
         removed = False
         response: dict[str, Any] = {}

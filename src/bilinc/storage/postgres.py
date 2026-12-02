@@ -1908,7 +1908,9 @@ class PostgresBackend(StorageBackend):
 
         One UPDATE. Only the first write after a purge stamps (a later one must not move the stamp forward, or it
         would scrub this life's earlier rows); a key that was never purged has no row and nothing happens; a row is
-        never deleted.
+        never deleted. The stamp is this host's clock, but never earlier than 1 ms after the row's `purged_at` (which
+        may come from another host): a purge's own event carries `purged_at` as its time, so it is always older than the
+        stamp and is scrubbed whatever the clocks say.
         """
         from bilinc.core.trace import key_digest
 
@@ -1918,7 +1920,8 @@ class PostgresBackend(StorageBackend):
             await self.init()
         async with self.pool.acquire() as conn:
             result = await conn.execute(
-                "UPDATE trace_purged SET rewritten_at = $2 WHERE digest = $1 AND rewritten_at IS NULL",
+                "UPDATE trace_purged SET rewritten_at = GREATEST($2::double precision, purged_at + 0.001) "
+                "WHERE digest = $1 AND rewritten_at IS NULL",
                 key_digest(self.trace_salt, key),
                 time.time(),
             )
