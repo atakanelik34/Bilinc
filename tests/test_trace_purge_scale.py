@@ -17,6 +17,7 @@ from bilinc.core.trace import (
     build_recall_event,
     build_write_event,
     canonical_event_hash,
+    key_digest,
     tombstone_marker,
     tombstone_payload,
 )
@@ -157,7 +158,7 @@ async def test_a_two_thousand_row_history_is_tombstoned_in_one_pass(kind, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not DSN, reason="BILINC_TEST_POSTGRES_DSN not set")
-async def test_postgres_finds_the_rows_through_the_two_indexes(tmp_path):
+async def test_postgres_finds_the_rows_through_the_two_digest_indexes(tmp_path):
     backend = await open_backend("postgres", tmp_path)
     salt = backend.trace_salt
     rows = [
@@ -165,20 +166,15 @@ async def test_postgres_finds_the_rows_through_the_two_indexes(tmp_path):
         for i in range(200)
     ] + [build_write_event(op="revise", key=f"k{i}", entry_version="v1", at=500.0 + i, attribution=TRACE, salt=salt) for i in range(200)]
     await backend.append_trace_events(rows)
+    digest = key_digest(salt, "k1")
     async with backend.pool.acquire() as conn:
         await conn.execute("ANALYZE trace_events")
         async with conn.transaction():
             await conn.execute("SET LOCAL enable_seqscan = off")
-            writes = await conn.fetch(
-                "EXPLAIN SELECT id FROM trace_events WHERE kind = 'write' AND payload->>'key' = $1::text", "k1"
-            )
-            recalls = await conn.fetch(
-                "EXPLAIN SELECT id FROM trace_events WHERE kind = 'recall' AND payload @> "
-                "jsonb_build_object('results', jsonb_build_array(jsonb_build_object('key', $1::text)))",
-                "k1",
-            )
-    assert "idx_trace_events_write_key" in "\n".join(r[0] for r in writes)
-    assert "idx_trace_events_recall_results" in "\n".join(r[0] for r in recalls)
+            writes = await conn.fetch("EXPLAIN SELECT id FROM trace_events WHERE key_digest = $1::text", digest)
+            recalls = await conn.fetch("EXPLAIN SELECT id FROM trace_events WHERE result_key_digests @> ARRAY[$1::text]", digest)
+    assert "idx_trace_events_key_digest" in "\n".join(r[0] for r in writes)
+    assert "idx_trace_events_result_key_digests" in "\n".join(r[0] for r in recalls)
     await close_backend("postgres", backend)
 
 

@@ -134,3 +134,4 @@ def test_sidecar_recall_accepts_trace_and_advertises_the_capability(tmp_path):
     assert response.status_code == 200
     assert response.json()["recall_id"].startswith("rcl_")
     assert health["trace_drop_total"] == 0
+    assert health["trace_purge_sweep_failure_total"] == 0

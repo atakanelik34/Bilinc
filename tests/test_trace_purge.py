@@ -132,16 +132,16 @@ async def test_purge_retry_after_a_failed_trace_tombstone_still_clears_the_key(k
     await manager.trace_recorder.drain()
     plane = await manager.get_plane(project_id)
     backend = plane.backend
-    real = backend.tombstone_trace_key
+    real = backend.tombstone_trace_digest
     calls = []
 
-    async def failing_once(name):
-        calls.append(name)
+    async def failing_once(digest, before=None):
+        calls.append(digest)
         if len(calls) == 1:
             raise RuntimeError("store hiccup")
-        return await real(name)
+        return await real(digest, before=before)
 
-    monkeypatch.setattr(backend, "tombstone_trace_key", failing_once)
+    monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
 
     with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
         await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)

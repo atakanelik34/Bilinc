@@ -374,34 +374,45 @@ class PostgresBackend(StorageBackend):
                     ref_id TEXT,
                     payload JSONB NOT NULL DEFAULT '{}',
                     sealed_by TEXT,
-                    event_hash TEXT NOT NULL
+                    event_hash TEXT NOT NULL,
+                    key_digest TEXT,
+                    result_key_digests TEXT[]
                 );
+                ALTER TABLE trace_events ADD COLUMN IF NOT EXISTS key_digest TEXT;
+                ALTER TABLE trace_events ADD COLUMN IF NOT EXISTS result_key_digests TEXT[];
                 CREATE INDEX IF NOT EXISTS idx_trace_events_prompt ON trace_events(session_id, prompt_id, at);
                 CREATE INDEX IF NOT EXISTS idx_trace_events_ref ON trace_events(ref_id);
                 CREATE INDEX IF NOT EXISTS idx_trace_events_kind_at ON trace_events(kind, at);
                 CREATE INDEX IF NOT EXISTS idx_trace_events_unsealed ON trace_events(at, id) WHERE sealed_by IS NULL;
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem
                     ON trace_events(session_id, tool_use_id, kind) WHERE tool_use_id IS NOT NULL;
-                -- Purge tombstoning finds the rows naming a key without scanning the table: write rows by
-                -- their key, recall rows by containment of {"results": [{"key": K}]}.
+                -- Purge tombstoning finds the rows naming a key by its keyed digest, without scanning the table
+                -- and without the name: write rows by key_digest, recall rows by containment in
+                -- result_key_digests (aligned with payload->'results'). Neither column is part of event_hash.
                 CREATE INDEX IF NOT EXISTS idx_trace_events_sealed_by
                     ON trace_events(sealed_by) WHERE sealed_by IS NOT NULL;
-                CREATE INDEX IF NOT EXISTS idx_trace_events_write_key
-                    ON trace_events ((payload->>'key')) WHERE kind = 'write';
-                CREATE INDEX IF NOT EXISTS idx_trace_events_recall_results
-                    ON trace_events USING GIN (payload jsonb_path_ops) WHERE kind = 'recall';
+                CREATE INDEX IF NOT EXISTS idx_trace_events_key_digest
+                    ON trace_events(key_digest) WHERE key_digest IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_trace_events_result_key_digests
+                    ON trace_events USING GIN (result_key_digests);
             """)
             # Keys purged from the trace log, by keyed digest only (spec 12): every worker's writer and every seal
             # checks it, so no key name has to be remembered in memory. Rows are permanent; `rewritten_at` is stamped
-            # when the key is written again (NULL while the purge is the last word).
+            # when the key is written again (NULL while the purge is the last word); `cleaned_at` is stamped once the
+            # tombstone of the rows written before the purge has finished (NULL until then).
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS trace_purged (
                     digest TEXT PRIMARY KEY,
                     purged_at DOUBLE PRECISION NOT NULL,
-                    rewritten_at DOUBLE PRECISION
+                    rewritten_at DOUBLE PRECISION,
+                    cleaned_at DOUBLE PRECISION
                 )
             """)
             await conn.execute("ALTER TABLE trace_purged ADD COLUMN IF NOT EXISTS rewritten_at DOUBLE PRECISION")
+            await conn.execute("ALTER TABLE trace_purged ADD COLUMN IF NOT EXISTS cleaned_at DOUBLE PRECISION")
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_trace_purged_pending ON trace_purged(purged_at) WHERE cleaned_at IS NULL"
+            )
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -1437,19 +1448,38 @@ class PostgresBackend(StorageBackend):
         row["payload"] = json.loads(payload) if isinstance(payload, str) else (payload or {})
         return row
 
+    #: Columns written on insert: the row's own plus the two derived digest columns (never read back into a row).
+    _TRACE_INSERT_COLUMNS = _TRACE_COLUMNS + ("key_digest", "result_key_digests")
+
+    def _trace_insert_values(self, row: dict) -> list:
+        """The row's values for `_TRACE_INSERT_COLUMNS`: the payload as JSON text plus the digests derived from its key names."""
+        from bilinc.core.trace import row_key_digests
+
+        values = [row.get(column) for column in self._TRACE_COLUMNS]
+        payload = row.get("payload") or {}
+        values[self._TRACE_COLUMNS.index("payload")] = json.dumps(payload, sort_keys=True)
+        own, results = row_key_digests(payload, self.trace_salt) if self.trace_salt is not None else (None, None)
+        values.append(own)
+        values.append(results if results is not None and any(d is not None for d in results) else None)
+        return values
+
+    @staticmethod
+    def _trace_placeholder(column: str, position: int) -> str:
+        if column == "payload":
+            return f"${position}::jsonb"
+        if column == "result_key_digests":
+            return f"${position}::text[]"
+        return f"${position}"
+
     async def append_trace_event(self, row: dict) -> bool:
         """Insert one trace event; False when its id or (session_id, tool_use_id, kind) is already stored."""
         if not self._initialized:
             await self.init()
-        values = [row.get(column) for column in self._TRACE_COLUMNS]
-        values[self._TRACE_COLUMNS.index("payload")] = json.dumps(row.get("payload") or {}, sort_keys=True)
-        placeholders = ", ".join(
-            f"${i}::jsonb" if column == "payload" else f"${i}" for i, column in enumerate(self._TRACE_COLUMNS, start=1)
-        )
+        placeholders = ", ".join(self._trace_placeholder(column, i) for i, column in enumerate(self._TRACE_INSERT_COLUMNS, start=1))
         async with self.pool.acquire() as conn:
             result = await conn.execute(
-                f"INSERT INTO trace_events ({', '.join(self._TRACE_COLUMNS)}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
-                *values,
+                f"INSERT INTO trace_events ({', '.join(self._TRACE_INSERT_COLUMNS)}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+                *self._trace_insert_values(row),
             )
         return result.split()[-1] == "1"
 
@@ -1462,7 +1492,7 @@ class PostgresBackend(StorageBackend):
             return 0
         if not self._initialized:
             await self.init()
-        width = len(self._TRACE_COLUMNS)
+        width = len(self._TRACE_INSERT_COLUMNS)
         groups: list[str] = []
         values: list = []
         for index, row in enumerate(rows):
@@ -1470,17 +1500,14 @@ class PostgresBackend(StorageBackend):
             groups.append(
                 "("
                 + ", ".join(
-                    f"${offset + i}::jsonb" if column == "payload" else f"${offset + i}"
-                    for i, column in enumerate(self._TRACE_COLUMNS, start=1)
+                    self._trace_placeholder(column, offset + i) for i, column in enumerate(self._TRACE_INSERT_COLUMNS, start=1)
                 )
                 + ")"
             )
-            row_values = [row.get(column) for column in self._TRACE_COLUMNS]
-            row_values[self._TRACE_COLUMNS.index("payload")] = json.dumps(row.get("payload") or {}, sort_keys=True)
-            values.extend(row_values)
+            values.extend(self._trace_insert_values(row))
         async with self.pool.acquire() as conn:
             result = await conn.execute(
-                f"INSERT INTO trace_events ({', '.join(self._TRACE_COLUMNS)}) VALUES {', '.join(groups)} "
+                f"INSERT INTO trace_events ({', '.join(self._TRACE_INSERT_COLUMNS)}) VALUES {', '.join(groups)} "
                 "ON CONFLICT DO NOTHING",
                 *values,
             )
@@ -1586,65 +1613,79 @@ class PostgresBackend(StorageBackend):
             )
         return int(result.split()[-1])
 
-    #: Write rows: the key name becomes the marker (and `ref_id` too), `purged` is set. Uses the expression index.
+    #: Write rows found by `key_digest` (index): the key name becomes the marker (and `ref_id` too), `purged` is set.
     _TOMBSTONE_WRITES_SQL = (
         "UPDATE trace_events SET "
         "payload = jsonb_set(jsonb_set(payload, '{key}', to_jsonb($2::text)), '{purged}', 'true'::jsonb), "
-        "ref_id = $2::text "
-        "WHERE kind = 'write' AND payload->>'key' = $1::text AND ($3::double precision IS NULL OR at < $3::double precision)"
+        "ref_id = CASE WHEN kind = 'write' THEN $2::text ELSE ref_id END, "
+        "key_digest = NULL "
+        "WHERE key_digest = $1::text AND ($3::double precision IS NULL OR at < $3::double precision)"
     )
-    #: Recall rows: every `results` item with that key gets the marker and `purged`; the other items are
-    #: carried over in order. The containment test in WHERE uses the GIN index.
+    #: Recall rows found by containment in `result_key_digests` (GIN index), which is aligned with `payload->'results'`:
+    #: the items at the matching positions get the marker and `purged`, the others are carried over in order, and the
+    #: digest is cleared from its position.
     _TOMBSTONE_RECALLS_SQL = (
         "UPDATE trace_events SET payload = jsonb_set(payload, '{results}', ("
-        "SELECT jsonb_agg(CASE WHEN item->>'key' = $1::text "
+        "SELECT jsonb_agg(CASE WHEN result_key_digests[position] = $1::text "
         "THEN item || jsonb_build_object('key', $2::text, 'purged', true) ELSE item END ORDER BY position) "
-        "FROM jsonb_array_elements(payload->'results') WITH ORDINALITY AS results(item, position))) "
-        "WHERE kind = 'recall' "
-        "AND payload @> jsonb_build_object('results', jsonb_build_array(jsonb_build_object('key', $1::text))) "
+        "FROM jsonb_array_elements(payload->'results') WITH ORDINALITY AS results(item, position))), "
+        "result_key_digests = array_replace(result_key_digests, $1::text, NULL) "
+        "WHERE result_key_digests @> ARRAY[$1::text] "
         "AND ($3::double precision IS NULL OR at < $3::double precision)"
     )
     #: Whether any row still names the key (the same two index paths as the tombstone, read-only).
     _NAMES_KEY_SQL = (
-        "SELECT EXISTS (SELECT 1 FROM trace_events WHERE kind = 'write' AND payload->>'key' = $1::text) "
-        "OR EXISTS (SELECT 1 FROM trace_events WHERE kind = 'recall' "
-        "AND payload @> jsonb_build_object('results', jsonb_build_array(jsonb_build_object('key', $1::text))))"
+        "SELECT EXISTS (SELECT 1 FROM trace_events WHERE key_digest = $1::text) "
+        "OR EXISTS (SELECT 1 FROM trace_events WHERE result_key_digests @> ARRAY[$1::text])"
     )
 
     async def tombstone_trace_key(self, key: str, before: Optional[float] = None) -> int:
-        """Replace a purged key's name in recall results and write events; stored event hashes stay.
+        """`tombstone_trace_digest` for a key name (it only computes the digest)."""
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        return await self.tombstone_trace_digest(key_digest(self.trace_salt, key), before=before)
+
+    async def tombstone_trace_digest(self, digest: str, before: Optional[float] = None) -> int:
+        """Replace a purged key's name in recall results and write events, found by the key's digest; stored event hashes stay.
 
         With `before`, only rows written before that time (`at`) are rewritten: the key was written again then, and
         its newer rows keep the name. Returns the number of rows rewritten. Write rows also get their `ref_id`
-        (`key@version`) replaced.
+        (`key@version`) replaced, and a rewritten row loses the digest from both derived columns.
         Two set-based UPDATEs in one transaction, both found through an index: the cost does not grow with
-        the number of rows that do not name the key, and there is no per-row round trip.
+        the number of rows that do not name the key, there is no per-row round trip, and the name is not needed.
         """
-        from bilinc.core.trace import tombstone_marker
+        from bilinc.core.trace import digest_marker
 
         if not self._initialized:
             await self.init()
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
-        marker = tombstone_marker(self.trace_salt, key)
+        marker = digest_marker(digest)
         cutoff = None if before is None else float(before)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                writes = await conn.execute(self._TOMBSTONE_WRITES_SQL, key, marker, cutoff)
-                recalls = await conn.execute(self._TOMBSTONE_RECALLS_SQL, key, marker, cutoff)
+                writes = await conn.execute(self._TOMBSTONE_WRITES_SQL, digest, marker, cutoff)
+                recalls = await conn.execute(self._TOMBSTONE_RECALLS_SQL, digest, marker, cutoff)
         return int(writes.split()[-1]) + int(recalls.split()[-1])
 
     async def has_trace_key(self, key: str) -> bool:
         """Whether any stored trace row still names `key` (read-only; tombstoned rows do not count)."""
+        from bilinc.core.trace import key_digest
+
         if not self._initialized:
             await self.init()
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
         async with self.pool.acquire() as conn:
-            return bool(await conn.fetchval(self._NAMES_KEY_SQL, key))
+            return bool(await conn.fetchval(self._NAMES_KEY_SQL, key_digest(self.trace_salt, key)))
 
     async def mark_trace_purged(self, key: str) -> None:
         """Record that `key` was purged from the trace log (its digest only).
 
-        A repeated purge refreshes the time and clears `rewritten_at`: the purge is the last word again.
+        A repeated purge refreshes the time and clears `rewritten_at` and `cleaned_at`: the purge is the last word
+        again and its tombstone is unfinished until `mark_trace_cleaned` says otherwise.
         """
         from bilinc.core.trace import key_digest
 
@@ -1654,8 +1695,8 @@ class PostgresBackend(StorageBackend):
             raise ValueError("trace_pepper_unavailable")
         async with self.pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO trace_purged (digest, purged_at, rewritten_at) VALUES ($1, $2, NULL) "
-                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL",
+                "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at) VALUES ($1, $2, NULL, NULL) "
+                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL, cleaned_at = NULL",
                 key_digest(self.trace_salt, key),
                 time.time(),
             )
@@ -1680,6 +1721,55 @@ class PostgresBackend(StorageBackend):
                 time.time(),
             )
         return int(result.split()[-1])
+
+    async def trace_purge_rows(
+        self, *, digests: Optional[List[str]] = None, pending_only: bool = False, limit: Optional[int] = None
+    ) -> List[dict]:
+        """Ledger rows as `[{digest, purged_at, rewritten_at, cleaned_at}]`, oldest purge first.
+
+        `digests` narrows to those keys; `pending_only` keeps the rows whose tombstone is unfinished (`cleaned_at`
+        NULL); `limit` caps the count.
+        """
+        if digests is not None and not digests:
+            return []
+        if not self._initialized:
+            await self.init()
+        clauses: list[str] = []
+        params: list = []
+        if digests is not None:
+            params.append(list(digests))
+            clauses.append(f"digest = ANY(${len(params)}::text[])")
+        if pending_only:
+            clauses.append("cleaned_at IS NULL")
+        sql = "SELECT digest, purged_at, rewritten_at, cleaned_at FROM trace_purged"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY purged_at, digest"
+        if limit is not None:
+            params.append(int(limit))
+            sql += f" LIMIT ${len(params)}"
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch(sql, *params)
+        return [dict(record) for record in records]
+
+    async def mark_trace_cleaned(self, digest: str, purged_at: float, rewritten_at: Optional[float]) -> bool:
+        """Say the tombstone of the rows written before the purge has finished: `cleaned_at = now`.
+
+        Compare-and-set on the ledger state the tombstone ran against (`purged_at` and `rewritten_at` as read): a new
+        purge or a rewrite since then leaves the row pending for another pass. Returns whether the row was stamped.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE trace_purged SET cleaned_at = $4 WHERE digest = $1 AND purged_at = $2 "
+                "AND rewritten_at IS NOT DISTINCT FROM $3::double precision",
+                digest,
+                float(purged_at),
+                rewritten_at,
+                time.time(),
+            )
+        return int(result.split()[-1]) > 0
 
     async def trace_purged_digests(self, digests: List[str]) -> Dict[str, Optional[float]]:
         """The ledger rows for these key digests as `{digest: rewritten_at or None}`: one query for the whole list."""

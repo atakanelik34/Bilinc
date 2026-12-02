@@ -325,16 +325,16 @@ async def test_a_purge_of_an_unknown_key_leaves_no_ledger_row(kind, tmp_path, mo
 async def test_a_failed_tombstone_leaves_the_data_removed_and_a_retry_finishes_it(kind, tmp_path, monkeypatch):
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     salt = backend.trace_salt
-    real = backend.tombstone_trace_key
+    real = backend.tombstone_trace_digest
     calls = []
 
-    async def failing_once(name):
-        calls.append(name)
+    async def failing_once(digest, before=None):
+        calls.append(digest)
         if len(calls) == 1:
             raise RuntimeError("store hiccup")
-        return await real(name)
+        return await real(digest, before=before)
 
-    monkeypatch.setattr(backend, "tombstone_trace_key", failing_once)
+    monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
 
     with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
         await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
@@ -632,3 +632,208 @@ def test_the_purge_errors_are_public_with_a_status():
     assert {"trace_cleanup_incomplete", "purge_unsupported"} <= _PUBLIC_RUNTIME_ERRORS
     assert _ERROR_STATUS["trace_cleanup_incomplete"] == 503  # retryable: the data is gone, a repeat finishes the tombstone
     assert _ERROR_STATUS["purge_unsupported"] == 501
+
+
+# --- the purge sweep: a durable completion flag (`cleaned_at`) and a background sweep that finishes what a 503 left ---
+
+
+async def cleaned_at_of(kind, backend):
+    """`{digest: cleaned_at}` for every ledger row."""
+    if kind == "postgres":
+        async with backend.pool.acquire() as conn:
+            records = await conn.fetch("SELECT digest, cleaned_at FROM trace_purged")
+        return {r["digest"]: r["cleaned_at"] for r in records}
+    return {r[0]: r[1] for r in backend._get_conn().execute("SELECT digest, cleaned_at FROM trace_purged").fetchall()}
+
+
+async def digest_columns(kind, backend):
+    """Every value of the two derived digest columns of every trace row, as text."""
+    if kind == "postgres":
+        async with backend.pool.acquire() as conn:
+            records = await conn.fetch("SELECT key_digest, result_key_digests::text AS result_key_digests FROM trace_events")
+        return " ".join(f"{r['key_digest']} {r['result_key_digests']}" for r in records)
+    rows = backend._get_conn().execute("SELECT key_digest, result_key_digests FROM trace_events").fetchall()
+    return " ".join(f"{r[0]} {r[1]}" for r in rows)
+
+
+def names_key(row, key=KEY):
+    return key in repr(row["payload"]) or key in str(row["ref_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_cleaned_at_is_null_until_the_tombstone_finished_and_a_new_purge_clears_it(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    recorder = TraceRecorder(seal_interval=3600)
+    digest = key_digest(backend.trace_salt, KEY)
+
+    await backend.mark_trace_purged(KEY)
+    assert await cleaned_at_of(kind, backend) == {digest: None}  # marked, not finished
+
+    before = time.time()
+    await recorder.finish_purge(backend, KEY)
+    cleaned = (await cleaned_at_of(kind, backend))[digest]
+    assert cleaned is not None and cleaned >= before
+
+    await backend.mark_trace_purged(KEY)  # a new purge is unfinished again
+    assert await cleaned_at_of(kind, backend) == {digest: None}
+    await recorder.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_digest_columns_hold_digests_only_and_a_tombstone_clears_them(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    salt = backend.trace_salt
+    await backend.append_trace_events(
+        [
+            recall_row(backend, at=1.0),
+            build_write_event(op="revise", key=KEY, entry_version="v1", at=2.0, attribution=TRACE, salt=salt),
+        ]
+    )
+
+    text = await digest_columns(kind, backend)
+    assert key_digest(salt, KEY) in text and key_digest(salt, "keep") in text
+    assert KEY not in text and "jane" not in text and "keep" not in text.replace(key_digest(salt, "keep"), "")
+
+    await backend.tombstone_trace_digest(key_digest(salt, KEY))
+
+    text = await digest_columns(kind, backend)
+    assert key_digest(salt, KEY) not in text  # nothing names it any more
+    assert key_digest(salt, "keep") in text  # the other result keeps its digest, in its position
+    assert await backend.has_trace_key(KEY) is False
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_503_purge_then_an_immediate_recommit_is_finished_by_the_next_seal_round(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    salt = backend.trace_salt
+    recorder = manager.trace_recorder
+    pre_seal = await recorder.seal(backend)  # the pre-purge rows are SEALED and still name the key
+    assert any(names_key(r) for r in await backend.list_trace_events(sealed_by=pre_seal))
+    real = backend.tombstone_trace_digest
+    calls = []
+
+    async def failing_once(digest, before=None):
+        calls.append(digest)
+        if len(calls) == 1:
+            raise RuntimeError("store hiccup")
+        return await real(digest, before=before)
+
+    monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
+
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    assert (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is None
+    await manager.commit(project_id, key=KEY, value="a new, unrelated note")  # re-created at once
+    await manager.revise(project_id, key=KEY, value="a new, unrelated note v2", trace=TRACE)
+    await manager.recall(project_id, query="unrelated note", profile="balanced", trace=TRACE)
+    await recorder.drain(backend)
+    [(_, _, rewritten_at, _)] = [tuple(r) for r in await ledger_full(kind, backend)]
+    assert rewritten_at is not None
+
+    post_seal = await recorder.seal(backend)  # the next seal round runs the sweep first
+
+    rows = await backend.list_trace_events()
+    old, new = [r for r in rows if r["at"] < rewritten_at], [r for r in rows if r["at"] > rewritten_at]
+    assert old and not any(names_key(r) for r in old), "no pre-purge row, sealed or not, names the key"
+    assert any(names_key(r) for r in new), "rows built after the re-commit keep the name"
+    assert all(canonical_event_hash(r, salt) == r["event_hash"] for r in rows)
+    for seal_id in (pre_seal, post_seal):
+        assert (await verify_trace_seal(backend, seal_id))["ok"] is True
+    assert (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is not None
+    assert recorder.purge_sweep_failure_total == 0
+    assert await backend.load(KEY) is not None  # the re-created key itself is untouched
+    await manager.close()
+
+
+async def ledger_full(kind, backend):
+    if kind == "postgres":
+        async with backend.pool.acquire() as conn:
+            return await conn.fetch("SELECT digest, purged_at, rewritten_at, cleaned_at FROM trace_purged")
+    return backend._get_conn().execute("SELECT digest, purged_at, rewritten_at, cleaned_at FROM trace_purged").fetchall()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_round(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    salt = backend.trace_salt
+    sealer = TraceRecorder(seal_interval=3600)
+    await backend.append_trace_events(
+        [
+            recall_row(backend, at=1.0),
+            build_write_event(op="revise", key=KEY, entry_version="v1", at=2.0, attribution=TRACE, salt=salt),
+        ]
+    )
+    seal_id = await sealer.seal(backend)
+    await backend.mark_trace_purged(KEY)  # the process died here: marked, never tombstoned
+    assert KEY in await stored_text(kind, backend)
+
+    other = await second_instance(kind, backend)  # the restarted process
+    fresh = TraceRecorder(seal_interval=3600)
+    await fresh.seal(other)
+
+    assert KEY not in await stored_text(kind, backend)
+    assert (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is not None
+    assert (await verify_trace_seal(backend, seal_id)) == {"checked": 2, "ok": True, "tombstoned": 2}
+    assert fresh.purge_sweep_failure_total == 0
+    await sealer.close()
+    await fresh.close()
+    await close_backend(kind, other, drop=False)
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_failed_sweep_item_is_counted_and_retried_in_the_next_round(kind, tmp_path, monkeypatch):
+    backend = await open_backend(kind, tmp_path)
+    salt = backend.trace_salt
+    recorder = TraceRecorder(seal_interval=3600)
+    await backend.append_trace_event(recall_row(backend, at=1.0))
+    await backend.mark_trace_purged(KEY)
+    real = backend.tombstone_trace_digest
+    calls = []
+
+    async def failing_once(digest, before=None):
+        calls.append(digest)
+        if len(calls) == 1:
+            raise RuntimeError("store hiccup")
+        return await real(digest, before=before)
+
+    monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
+
+    await recorder.seal(backend)
+    assert recorder.purge_sweep_failure_total == 1 and recorder.seal_failure_total == 0
+    assert (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is None
+
+    await recorder.seal(backend)
+    assert recorder.purge_sweep_failure_total == 1
+    assert (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is not None
+    assert KEY not in await stored_text(kind, backend)
+    await recorder.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_one_sweep_round_takes_at_most_a_bounded_number_of_ledger_rows(kind, tmp_path):
+    from bilinc.cloud import trace_log
+
+    backend = await open_backend(kind, tmp_path)
+    recorder = TraceRecorder(seal_interval=3600)
+    count = trace_log.PURGE_SWEEP_LIMIT + 5
+    for index in range(count):
+        await backend.mark_trace_purged(f"key-{index}")
+
+    await recorder.seal(backend)
+    pending = [d for d, c in (await cleaned_at_of(kind, backend)).items() if c is None]
+    assert len(pending) == 5  # the rest wait for the next round
+
+    await recorder.seal(backend)
+    assert all(c is not None for c in (await cleaned_at_of(kind, backend)).values())
+    await recorder.close()
+    await close_backend(kind, backend)

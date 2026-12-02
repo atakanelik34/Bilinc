@@ -332,6 +332,64 @@ def tombstone_payload(payload: dict[str, Any], key: str, salt: bytes) -> tuple[d
     return (out, True) if changed else (payload, False)
 
 
+def digest_marker(digest: str) -> str:
+    """The tombstone marker for a key whose commitment digest is known (`tombstone_marker` without the name)."""
+    return TOMBSTONE_PREFIX + digest
+
+
+def row_key_digests(payload: Any, salt: bytes) -> tuple[Optional[str], Optional[list[Optional[str]]]]:
+    """The digests a stored row is found by, derived from the keyed key digest (never a name).
+
+    Returns `(key_digest, result_key_digests)`. `key_digest` is the digest of `payload.key` (write rows), or None.
+    `result_key_digests` is aligned with `payload.results`: one entry per item, the item's key digest or None for an
+    item that has no name left (already tombstoned, or no key); None when the payload has no `results` list. Neither
+    is part of the event hash, so the hash commitments are unchanged.
+    """
+    if not isinstance(payload, dict):
+        return None, None
+    own = payload.get("key")
+    own_digest = key_digest(salt, own) if isinstance(own, str) and not payload.get("purged") else None
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return own_digest, None
+    digests: list[Optional[str]] = []
+    for item in results:
+        name = item.get("key") if isinstance(item, dict) else None
+        digests.append(key_digest(salt, name) if isinstance(name, str) and not item.get("purged") else None)
+    return own_digest, digests
+
+
+def tombstone_payload_by_digest(payload: dict[str, Any], digest: str, salt: bytes) -> tuple[dict[str, Any], bool]:
+    """`tombstone_payload` for a key known only by its commitment digest: the name is read from the row itself.
+
+    A slot is rewritten when its (not yet tombstoned) key hashes to `digest`; the result is exactly what
+    `tombstone_payload` gives for that name, so the stored event hash, which commits to the digest, still matches.
+    """
+    marker = digest_marker(digest)
+    changed = False
+    out = dict(payload)
+    results = payload.get("results")
+    if isinstance(results, list):
+        rows = []
+        hit_any = False
+        for item in results:
+            name = item.get("key") if isinstance(item, dict) else None
+            if isinstance(name, str) and not item.get("purged") and key_digest(salt, name) == digest:
+                rows.append({**item, "key": marker, "purged": True})
+                hit_any = True
+            else:
+                rows.append(item)
+        if hit_any:
+            out["results"] = rows
+            changed = True
+    name = payload.get("key")
+    if isinstance(name, str) and not payload.get("purged") and key_digest(salt, name) == digest:
+        out["key"] = marker
+        out["purged"] = True
+        changed = True
+    return (out, True) if changed else (payload, False)
+
+
 def named_keys(row: dict[str, Any]) -> list[str]:
     """The key names a trace row still carries: a write event's `payload.key` and every recall result's `key`.
 
