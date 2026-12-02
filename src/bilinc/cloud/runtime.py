@@ -1627,8 +1627,9 @@ class ProjectRuntimeManager:
     ) -> str | None:
         """Log a `server_observed` write event after a successful write. Best effort: never raises, never waits.
 
-        `at` stamps the row with an earlier moment than now (a purge uses the moment it started, so the key's name in
-        its own event stays older than any `rewritten_at` stamp of a key that another worker created again meanwhile).
+        `at` stamps the row with an earlier moment than now: a purge uses the moment it marked the ledger, so its own
+        event is older than the `rewritten_at` stamp of the first write after the purge, even when a `trace_cleanup_incomplete`
+        answer leaves the event still queued and the key is written again at once (the writer scrubs a row older than the stamp).
 
         Returns the row's id when it was queued, else None (a full queue, a missing pepper or a build error drops it).
 
@@ -1854,19 +1855,17 @@ class ProjectRuntimeManager:
             # Decided read-only, before the ledger is touched: nothing left to purge, no trace row names the key and the
             # ledger never saw it, so it is really unknown and the permanent ledger does not grow.
             raise ValueError("memory_not_found")
-        # The ledger first: from here on every writer and seal scrubs the key's name, whatever happens next.
+        # The ledger first: from here on every writer and seal scrubs the key's name, whatever happens next. The whole
+        # sequence below runs under the project's mutation exclusion, so no other writer can create the key again until
+        # this call has returned or raised, and the background sweep cannot finish the ledger row meanwhile.
         mark = await self.trace_recorder.mark_purge(plane.backend, key) if purge else None
-        purge_at = time.time()  # the purge's own trace event is built at this moment, whatever happens to the key after it
+        purge_at = time.time()  # the purge's own event is stamped with this moment, whatever happens to the key after the call
 
         removed = False
-        #: Set once the key's data is really gone (the removal returned, or the history purge began): the ledger row
-        #: must then stay, even if another worker has created the key again since.
-        removal_done = False
         response: dict[str, Any] = {}
         try:
             if existing is not None:
                 removed = await plane.forget(key)
-                removal_done = bool(removed)
                 if plane.enable_audit and plane.audit:
                     # A second, value-free entry so the reason is auditable without
                     # duplicating the memory payload.
@@ -1888,12 +1887,10 @@ class ProjectRuntimeManager:
                 "reason_recorded": True,
             }
             if purge:
-                removal_done = True
                 response["purged"] = await self._purge_key(plane, key, reason, snapshot_files)
-                await self._reassert_purge(plane, key)
         except BaseException:
             if purge:
-                await self._settle_failed_purge(plane, key, mark, removal_done=removal_done)
+                await self._settle_failed_purge(plane, key, mark)
             raise
         purge_event_id = None
         if removed or purge:
@@ -1952,57 +1949,25 @@ class ProjectRuntimeManager:
             logger.warning("purge trace event could not be looked up (%s)", type(error).__name__)
             return True
 
-    async def _reassert_purge(self, plane: Any, key: str) -> None:
-        """The data is removed: record the purge in the ledger once more (stamp and `cleaned_at` cleared).
+    async def _settle_failed_purge(self, plane: Any, key: str, mark: Any) -> None:
+        """A purge failed after its ledger mark. Under the mutation exclusion the key's presence is authoritative:
 
-        A commit of the key on another worker between the first mark and the removal stamps `rewritten_at`; left
-        alone, the purge's own event and every row built after that stamp would keep the name. Re-asserting makes the
-        purge the last word again, but only while the key is still gone: if another worker has created it again since
-        the removal, `rewritten_at` is not cleared (its new rows must keep their name) and is stamped now when that
-        worker's own stamp is missing, so only the rows built before it are tombstoned. If the ledger cannot be
-        written the cleanup is unfinished (retryable: the data is gone and a repeat finds the ledger row as evidence).
-        """
-        backend = plane.backend
-        mark = getattr(backend, "mark_trace_purged", None)
-        if mark is None or getattr(backend, "trace_salt", None) is None:
-            return
-        try:
-            if await backend.load(key) is None:
-                await mark(key)
-            if await backend.load(key) is not None:
-                # Alive again (before or after the re-assert): the pre-purge rows are tombstoned, the new ones keep the name.
-                await self._stamp_trace_rewrite_or_raise(backend, key)
-        except Exception as error:
-            # The exception type only: driver messages can quote the key name and logs outlive a purge.
-            logger.warning("trace purge ledger could not be re-asserted after the removal (%s)", type(error).__name__)
-            raise ValueError("trace_cleanup_incomplete") from error
+        - The key is alive: nothing was removed (the removal comes first and is all or nothing), so it was never purged.
+          The ledger row goes back exactly as it was (or is removed when there was none), and a seal's sweep never
+          tombstones the history of a key that is still in use.
+        - The key is absent: the purge stays in force and its ledger row is kept, whether the key went in this call or
+          was already forgotten before it. The sweep (or a retry of the purge, which is retryable) finishes
+          tombstoning. This fails toward hiding names: a purge of an already-forgotten key whose history purge fails
+          leaves the ledger row in force, and its name stays scrubbed from new trace rows until a write of the key
+          stamps it again.
 
-    @staticmethod
-    async def _stamp_trace_rewrite_or_raise(backend: Any, key: str) -> None:
-        stamp = getattr(backend, "mark_trace_rewritten", None)
-        if stamp is not None:
-            await stamp(key)  # a no-op for a row that is stamped already
-
-    async def _settle_failed_purge(self, plane: Any, key: str, mark: Any, *, removal_done: bool) -> None:
-        """A purge failed after its ledger mark. Two cases, decided by whether the key's data was removed:
-
-        - Nothing was removed (the key is alive and untouched): it was never purged, so the ledger row goes back exactly
-          as it was (or is removed when there was none), and a seal's sweep never tombstones its history. When the
-          removal itself raised before it reported, a key that is still there counts as not removed.
-        - The data was removed (`removal_done`): the purge stays in force so the sweep finishes tombstoning the rows
-          written before it. If another worker has created the key again meanwhile, the row is stamped (`rewritten_at`,
-          if not yet) so the new rows keep their name and only the older ones go.
-
-        Best effort (never masks the removal's own error); a retry of the purge finishes whatever is left.
+        Nothing can create the key between the failure and this look: the exclusion is held until the call returns.
+        Best effort (never masks the purge's own error).
         """
         if mark is None:
             return
         try:
-            alive = await plane.backend.load(key) is not None
-            if removal_done:
-                if alive:
-                    await self._stamp_trace_rewrite_or_raise(plane.backend, key)
-            elif alive:
+            if await plane.backend.load(key) is not None:
                 await self.trace_recorder.restore_purge(plane.backend, mark)
         except Exception as error:
             logger.warning("trace purge ledger could not be reconciled after a failed purge (%s)", type(error).__name__)
