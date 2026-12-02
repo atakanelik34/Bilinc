@@ -12,7 +12,7 @@ import pytest
 
 from bilinc.cloud import runtime as runtime_module
 from bilinc.cloud import trace_log
-from bilinc.core.trace import build_write_event, key_digest
+from bilinc.core.trace import key_digest
 from tests.test_trace_purge_review_fixes import pending_for
 from tests.test_trace_purged import (
     DSN,

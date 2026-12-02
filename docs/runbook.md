@@ -74,19 +74,31 @@ false. `trace_pepper_mismatch_projects` counts the projects currently found mism
 diagnosis. The log line names the project scope and never a key or a digest.
 The fix is to restore the original pepper and restart; nothing in the data is changed by the check.
 
+While a store is mismatched, writes still succeed but the rewrite stamp (the ledger's `rewritten_at`, which lets a purged
+key keep its name in rows built after it is written again) cannot be made, because the store has no usable salt. That
+is raised inside the stamp, so each such write is counted (`ledger_failure_total`, shown in the warning line `trace purge ledger stamp after a
+write failed (ValueError; trace_ledger_failure_total=N)`, which names the exception type only) and nothing else is changed. After the pepper is fixed, a key that was purged and then written during the
+mismatch keeps its hidden name in new rows until it is written again (a commit, revise or confirm stamps it; so does a
+key a rollback re-creates). To re-stamp without waiting, write the key once, for example `revise` it with its current value.
+
 ### Project mutation lock (Postgres, several workers)
 
 Every durable mutation of a project (commit, revise, confirm, forget, snapshot, rollback) takes the project's
 in-process lock and, on Postgres, a session-level advisory lock, so several worker processes on one database never
 mutate a project at the same time, and a purge's whole sequence runs without another writer re-creating the key.
-The lock key is `hashtextextended('bilinc_project_mutation:' || current_schema(), 0)`, held on one pooled
+The lock key is `hashtextextended('bilinc_project_mutation:' || <schema name>, 0)`, computed from the tenant schema
+name (not from `current_schema()`, so `purge_project`, which has no tenant connection, takes the very same key), held on one pooled
 connection (the tenant pool has five) for the length of the mutation. Every wait of a mutation is bounded at 30 s: the
 in-process lock, the advisory lock and the pool connection that holds it. A mutation that cannot get them in time
 answers the retryable `audit_store_unavailable` (503) and has changed nothing; if that shows up under normal load,
 a mutation (a long purge, say) in this process or on another worker is stuck, so look at `pg_locks` for an advisory
 lock held by a long-idle session. The background purge sweep never waits for the in-process lock (it skips when the
-lock is held or has waiters) and only tries the advisory lock, with a 2 s bound on getting a pool connection for it;
-it skips its round when the project is busy and re-arms itself. SQLite runs one process and needs only the in-process
+lock is held or has waiters) and only tries the advisory lock, with a 2 s bound on getting a pool connection for it; while it
+holds the exclusion every other wait is bounded as well (2 s for the trace lane, for the seal lock's connection and for each
+ledger or tombstone statement). It skips its round when the project is busy and re-arms itself. A whole-project purge
+(`DELETE /v1/projects/{project_id}`) waits for the same advisory lock for up to 30 s and bounds its `DROP SCHEMA` at 10 s;
+it answers `audit_store_unavailable` (503) when either runs out. Other workers' cached planes for the dropped project are
+stale until evicted or restarted (see docs/security.md). SQLite runs one process and needs only the in-process
 lock.
 
 A purge is two-phase in the `trace_purged` ledger: the row is pending until the removal and the history purge have

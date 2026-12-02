@@ -1175,7 +1175,6 @@ async def test_purged_trace_events_does_not_count_a_purge_event_the_store_refuse
 @pytest.mark.parametrize("kind", KINDS)
 async def test_a_row_naming_the_key_in_both_slots_is_counted_once(kind, tmp_path):
     backend = await open_backend(kind, tmp_path)
-    salt = backend.trace_salt
     both = recall_row(backend, at=1.0)
     both["payload"]["key"] = KEY  # one row that names the key twice: as its own key and as a result
     await backend.append_trace_events([both])
