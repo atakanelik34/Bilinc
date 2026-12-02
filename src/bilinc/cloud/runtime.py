@@ -741,7 +741,7 @@ class ProjectRuntimeManager:
                 backend = PostgresBackend(dsn=dsn, schema=project_schema(normalized))
                 audit_enabled = True
             else:
-                backend = SQLiteBackend(db_path=str(db_path))
+                backend = SQLiteBackend(db_path=str(db_path), trace_scope=project_schema(normalized))
                 audit_enabled = True
             plane = StatePlane(
                 backend=backend,
@@ -1655,6 +1655,10 @@ class ProjectRuntimeManager:
         ):
             # Refuse before anything changes rather than report a purge the audit trail did not do.
             raise ValueError("purge_unsupported")
+        if purge and hasattr(plane.backend, "tombstone_trace_key") and getattr(plane.backend, "trace_salt", None) is None:
+            # No pepper, so the trace log cannot be tombstoned: refuse before anything changes rather than
+            # leave key names in trace rows (or write them anywhere raw).
+            raise ValueError("trace_pepper_unavailable")
 
         # Read every snapshot before changing anything, so an unreadable one stops the purge up front.
         snapshot_files = self._snapshot_files(normalized, strict=True) if purge else []

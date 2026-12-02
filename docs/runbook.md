@@ -26,6 +26,20 @@ Set either:
 - SQLite/PostgreSQL configuration is supplied by the internal runtime launcher;
   the public `bilinc` CLI has no local `--db` mode.
 
+### Trace pepper (hosted runtime, required for trace)
+
+The trace log commits to key names through `HMAC-SHA256(salt, key)`. The per-project salt is derived,
+never stored: `salt = HMAC-SHA256(pepper, "bilinc-trace-salt:" + <project schema>)`.
+
+| Variable | Format | Purpose |
+|---|---|---|
+| `BILINC_TRACE_PEPPER` | hex, 64 or more characters (at least 32 bytes), e.g. `openssl rand -hex 32` | Server secret behind every project's trace salt |
+
+Keep it in the secret store, identical on every worker, and back it up apart from the database: losing or
+changing it makes existing trace rows unverifiable and purges unable to tombstone them. With no valid pepper
+the runtime fails closed: recall and writes keep working, but trace rows are not written (counted in
+`trace_drop_total`), `forget` with `purge` and seal verification answer `trace_pepper_unavailable` (503).
+
 ### Recall options (optional)
 
 These are internal runtime features; they are not in the PyPI package and are

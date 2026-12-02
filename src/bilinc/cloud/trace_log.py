@@ -236,7 +236,9 @@ async def verify_trace_seal(backend: Any, seal_id: str) -> dict[str, Any]:
         return {"checked": 0, "ok": True, "tombstoned": 0, "pruned": True}
     tombstoned = sum(1 for row in rows if _is_tombstoned(row))
     salt = getattr(backend, "trace_salt", None)
-    rows_ok = salt is not None and all(canonical_event_hash(row, salt) == row["event_hash"] for row in rows)
+    if salt is None:
+        raise ValueError("trace_pepper_unavailable")
+    rows_ok = all(canonical_event_hash(row, salt) == row["event_hash"] for row in rows)
     batch_ok = len(rows) == seal.get("count") and batch_hash([row["event_hash"] for row in rows]) == seal.get(
         "batch_hash"
     )
@@ -366,6 +368,8 @@ class TraceRecorder:
         tombstone = getattr(backend, "tombstone_trace_key", None)
         if tombstone is None:
             return 0
+        if getattr(backend, "trace_salt", None) is None:
+            raise ValueError("trace_pepper_unavailable")  # no pepper: never touch trace rows with a raw key
         await self.drain(backend, timeout=timeout)
         state = self._state(backend)
         held = False

@@ -68,9 +68,33 @@ TOMBSTONE_PREFIX = "purged:"
 _ABSENT = object()
 
 
-def new_trace_salt() -> bytes:
-    """A fresh per-project salt for key commitments (32 random bytes). Kept only inside the project's own store."""
-    return os.urandom(32)
+#: Env var holding the server pepper: 64 or more hex characters (>= 32 bytes), e.g. `openssl rand -hex 32`.
+PEPPER_ENV = "BILINC_TRACE_PEPPER"
+PEPPER_MIN_BYTES = 32
+
+
+def trace_pepper() -> Optional[bytes]:
+    """The server pepper from `BILINC_TRACE_PEPPER` (hex, at least 32 bytes), or None when unset or malformed.
+
+    None means trace digests cannot be made: callers fail closed (no trace rows, no purge) instead of falling
+    back to anything stored next to the data.
+    """
+    raw = os.environ.get(PEPPER_ENV, "").strip()
+    if len(raw) < PEPPER_MIN_BYTES * 2 or len(raw) % 2:
+        return None
+    try:
+        return bytes.fromhex(raw)
+    except ValueError:
+        return None
+
+
+def derive_trace_salt(pepper: bytes, scope: str) -> bytes:
+    """`HMAC-SHA256(pepper, "bilinc-trace-salt:" + scope)`: the per-project salt for key commitments.
+
+    `scope` is the project's tenant schema (or an equivalent stable project id). Nothing here is ever stored in
+    the project's data, so a backup or a dump of one tenant cannot be used to test guessed key names.
+    """
+    return hmac.new(pepper, b"bilinc-trace-salt:" + str(scope).encode("utf-8"), hashlib.sha256).digest()
 
 
 def key_digest(salt: bytes, key: str) -> str:

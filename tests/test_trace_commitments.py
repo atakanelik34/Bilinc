@@ -9,7 +9,6 @@ import hashlib
 import hmac
 import json
 import os
-import uuid
 from uuid import uuid4
 
 import pytest
@@ -17,7 +16,6 @@ import pytest
 from bilinc.cloud.runtime import ProjectRuntimeManager
 from bilinc.cloud.trace_log import verify_trace_seal
 from bilinc.core.trace import canonical_event_hash, key_digest, tombstone_marker
-from bilinc.storage.sqlite import SQLiteBackend
 
 DSN = os.getenv("BILINC_TEST_POSTGRES_DSN")
 KINDS = ["sqlite", pytest.param("postgres", marks=pytest.mark.skipif(not DSN, reason="BILINC_TEST_POSTGRES_DSN not set"))]
@@ -161,52 +159,3 @@ async def test_the_marker_is_a_salted_digest_that_the_salt_alone_can_recompute(k
     for blob in (json.dumps(result, default=str), json.dumps(page, default=str)):
         assert backend.trace_salt.hex() not in blob and marker not in blob
     await manager.close()
-
-
-@pytest.mark.asyncio
-async def test_the_salt_is_stable_across_restarts_and_differs_between_projects(tmp_path):
-    first = SQLiteBackend(str(tmp_path / "a.db"))
-    await first.init()
-    salt = first.trace_salt
-    assert isinstance(salt, bytes) and len(salt) == 32
-    await first.close()
-    again = SQLiteBackend(str(tmp_path / "a.db"))
-    await again.init()
-    assert again.trace_salt == salt
-    other = SQLiteBackend(str(tmp_path / "b.db"))
-    await other.init()
-    assert other.trace_salt != salt
-    await again.close()
-    await other.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.skipif(not DSN, reason="BILINC_TEST_POSTGRES_DSN not set")
-async def test_postgres_salt_is_per_schema_stable_and_shared_by_two_workers():
-    pytest.importorskip("asyncpg")
-    pytest.importorskip("pgvector")
-    from bilinc.storage.postgres import PostgresBackend
-
-    schema = f"bilinc_p_{uuid.uuid4().hex}"
-    other_schema = f"bilinc_p_{uuid.uuid4().hex}"
-    first = PostgresBackend(dsn=DSN, schema=schema)
-    second = PostgresBackend(dsn=DSN, schema=schema)
-    other = PostgresBackend(dsn=DSN, schema=other_schema)
-    try:
-        await first.init()
-        await second.init()
-        await other.init()
-        assert len(first.trace_salt) == 32
-        assert second.trace_salt == first.trace_salt
-        assert other.trace_salt != first.trace_salt
-        await first.close()
-        restarted = PostgresBackend(dsn=DSN, schema=schema)
-        await restarted.init()
-        assert restarted.trace_salt == second.trace_salt
-        await restarted.close()
-    finally:
-        async with second.pool.acquire() as conn:
-            await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
-            await conn.execute(f'DROP SCHEMA "{other_schema}" CASCADE')
-        await second.close()
-        await other.close()

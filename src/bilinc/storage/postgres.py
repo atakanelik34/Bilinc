@@ -15,7 +15,6 @@ Schema:
 """
 from __future__ import annotations
 import json
-import secrets
 import re
 import time
 import logging
@@ -35,6 +34,7 @@ from bilinc.core import postgres_chain_lock
 from bilinc.core.event_ledger import MemoryEvent, create_memory_event, event_from_dict
 from bilinc.observability.health import _redact_dsn
 from bilinc.storage.backend import StorageBackend
+from bilinc.core.trace import PEPPER_ENV, derive_trace_salt, trace_pepper
 from bilinc.storage.postgres_tenancy import TENANT_TABLES, quoted, search_path_setting, validate_schema_name
 logger = logging.getLogger(__name__)
 
@@ -152,12 +152,20 @@ class PostgresBackend(StorageBackend):
         self.schema = validate_schema_name(schema) if schema is not None else None
         self.pool = None
         self._initialized = False
-        #: Per-schema salt for trace key commitments; loaded by init(), never returned by any API.
+        #: Per-schema salt for trace key commitments, derived from the server pepper at init(); never stored,
+        #: never returned by any API. None when no pepper is configured (trace digests then fail closed).
         self.trace_salt: Optional[bytes] = None
+
+    def _derive_trace_salt(self) -> None:
+        pepper = trace_pepper()
+        self.trace_salt = derive_trace_salt(pepper, self.schema or "public") if pepper else None
+        if pepper is None:
+            logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
 
     async def init(self) -> None:
         if asyncpg is None:
             raise ImportError("asyncpg is required for PostgreSQL backend: pip install asyncpg")
+        self._derive_trace_salt()
         if self.schema:
             # The schema must exist before any pooled connection pins its
             # search_path to it; otherwise tables would silently land in public.
@@ -383,14 +391,6 @@ class PostgresBackend(StorageBackend):
                 CREATE INDEX IF NOT EXISTS idx_trace_events_recall_results
                     ON trace_events USING GIN (payload jsonb_path_ops) WHERE kind = 'recall';
             """)
-            # Trace metadata: the random salt behind key commitments. Created once per tenant schema; two
-            # workers racing here both end up reading the same row.
-            await conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            await conn.execute(
-                "INSERT INTO trace_meta (name, value) VALUES ('key_salt', $1) ON CONFLICT (name) DO NOTHING",
-                secrets.token_hex(32),
-            )
-            self.trace_salt = bytes.fromhex(await conn.fetchval("SELECT value FROM trace_meta WHERE name = 'key_salt'"))
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -1596,6 +1596,8 @@ class PostgresBackend(StorageBackend):
 
         if not self._initialized:
             await self.init()
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
         marker = tombstone_marker(self.trace_salt, key)
         async with self.pool.acquire() as conn:
             async with conn.transaction():

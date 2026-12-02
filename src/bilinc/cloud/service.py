@@ -206,6 +206,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "purge_unsupported",
         "purge_blocked",
         "audit_store_unavailable",
+        "trace_pepper_unavailable",
     }
 )
 
@@ -222,6 +223,7 @@ _ERROR_STATUS = {
     "purge_unsupported": 501,
     "purge_blocked": 409,
     "audit_store_unavailable": 503,
+    "trace_pepper_unavailable": 503,
 }
 
 

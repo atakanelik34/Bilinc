@@ -7,7 +7,6 @@ Supports all 5 brain-mimetic memory types with typed tables.
 from __future__ import annotations
 
 import json
-import secrets
 import logging
 try:
     import pysqlite3 as sqlite3  # macOS: has SQLITE_ENABLE_LOAD_EXTENSION
@@ -20,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.event_ledger import MemoryEvent, create_memory_event, event_from_dict, stable_json
+from bilinc.core.trace import PEPPER_ENV, derive_trace_salt, trace_pepper
 from bilinc.storage.backend import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -71,10 +71,14 @@ class SQLiteBackend(StorageBackend):
     # another process may be about to link a mention to one.
     ORPHAN_SWEEP_MIN_AGE_SECONDS = 3600.0
 
-    def __init__(self, db_path: str = "bilinc.db"):
+    def __init__(self, db_path: str = "bilinc.db", trace_scope: Optional[str] = None):
         self.db_path = Path(db_path).expanduser()
         self._conn = None
-        #: Per-database salt for trace key commitments; loaded by init(), never returned by any API.
+        #: What the trace salt is derived for: the project's tenant schema name in the hosted runtime,
+        #: else the database file's resolved path. Never stored in the database.
+        self.trace_scope = trace_scope
+        #: Per-database salt for trace key commitments, derived from the server pepper at init(); never stored,
+        #: never returned by any API. None when no pepper is configured (trace digests then fail closed).
         self.trace_salt: Optional[bytes] = None
 
     @property
@@ -87,7 +91,15 @@ class SQLiteBackend(StorageBackend):
             raise RuntimeError("Backend not initialized. Call .init() first.")
         return self._conn
     
+    def _derive_trace_salt(self) -> None:
+        pepper = trace_pepper()
+        scope = self.trace_scope or str(self.db_path.resolve())
+        self.trace_salt = derive_trace_salt(pepper, scope) if pepper else None
+        if pepper is None:
+            logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
+
     async def init(self) -> None:
+        self._derive_trace_salt()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # FastAPI/TestClient can serve consecutive requests from a worker thread
         # different from the initializer thread. The backend is shared per
@@ -229,15 +241,7 @@ class SQLiteBackend(StorageBackend):
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem ON trace_events (session_id, tool_use_id, kind) "
             "WHERE tool_use_id IS NOT NULL"
         )
-        # Trace metadata: the random salt behind key commitments (created once, then only read).
-        self._conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        self._conn.execute(
-            "INSERT OR IGNORE INTO trace_meta (name, value) VALUES ('key_salt', ?)", (secrets.token_hex(32),)
-        )
         self._conn.commit()
-        self.trace_salt = bytes.fromhex(
-            self._conn.execute("SELECT value FROM trace_meta WHERE name = 'key_salt'").fetchone()[0]
-        )
 
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS claims (
@@ -1235,6 +1239,8 @@ class SQLiteBackend(StorageBackend):
 
         c = self._get_conn()
         salt = self.trace_salt
+        if salt is None:
+            raise ValueError("trace_pepper_unavailable")
         # Payloads are stored with json.dumps (ASCII escapes), so search for the key as JSON text.
         # Escape the LIKE escape character first, then the wildcards. LIKE only narrows; the exact match
         # is made on the parsed payload (a key that merely contains this one must not be touched).
