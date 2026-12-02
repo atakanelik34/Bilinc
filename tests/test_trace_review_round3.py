@@ -13,6 +13,7 @@ import pytest
 from bilinc.cloud import runtime as runtime_module
 from bilinc.cloud import trace_log
 from bilinc.core.trace import build_write_event, key_digest
+from tests.test_trace_purge_review_fixes import pending_for
 from tests.test_trace_purged import (
     DSN,
     KEY,
@@ -156,3 +157,49 @@ async def test_a_tombstone_by_digest_rewrites_nothing_for_a_pending_or_unknown_r
     assert await backend.tombstone_trace_digest(digest) == 1
     assert KEY not in await stored_text(kind, backend)
     await close_backend(kind, backend)
+
+
+# --- 2: every wait the sweep makes while it holds the project's exclusion is short and bounded ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_sweep_that_cannot_get_the_trace_lane_gives_the_exclusion_back_and_a_commit_goes_through(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    await pending_for(kind, backend, "customer:other@acme.com:note")  # a committed purge whose tombstone is unfinished
+    monkeypatch.setattr(trace_log, "SWEEP_LANE_WAIT", 0.3, raising=False)
+    state = manager.trace_recorder._state(backend)
+    await state.sem.acquire()  # a long trace job holds the lane
+    try:
+        sweep = asyncio.create_task(manager.trace_recorder._sweep_purges(backend))
+        await asyncio.sleep(0.1)  # the sweep holds the exclusion and waits for the lane
+        started = time.monotonic()
+        commit = asyncio.create_task(manager.commit(project_id, key="during", value="v"))
+        assert await asyncio.wait_for(sweep, 3) is True  # skipped, still pending
+        await asyncio.wait_for(commit, 3)
+        assert time.monotonic() - started < 2  # bounded by the lane wait, not by the 30 s lock wait
+    finally:
+        state.sem.release()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", PGKINDS)
+async def test_a_sweep_on_an_exhausted_pool_skips_within_the_bound_and_frees_the_exclusion(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    await pending_for(kind, backend, "customer:other@acme.com:note")
+    monkeypatch.setattr(type(backend), "SWEEP_POOL_ACQUIRE_WAIT", 0.3, raising=False)
+    held = [await backend.pool.acquire() for _ in range(4)]  # the try-guard gets the last one, the seal guard none
+    try:
+        started = time.monotonic()
+        assert await asyncio.wait_for(manager.trace_recorder._sweep_purges(backend), 5) is True
+        assert time.monotonic() - started < 2
+        other = manager_for(kind, tmp_path, monkeypatch)
+        other_plane = await other.get_plane(project_id)
+        async with other_plane.backend.project_mutation_try_guard() as locked:
+            assert locked is True  # the advisory lock is free again
+        await other.close()
+    finally:
+        for conn in held:
+            await backend.pool.release(conn)
+    await manager.close()

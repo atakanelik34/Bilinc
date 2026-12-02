@@ -97,6 +97,11 @@ PURGE_SWEEP_LIMIT = 20
 #: The lane wait `finish_purge` always gets, even when the drain used up the whole budget: a drain that timed out
 #: must still be followed by a tombstone attempt in the same call (bounded, so a busy lane cannot hold the request).
 FINISH_PURGE_LANE_MIN_WAIT = 2.0
+#: How long the background sweep waits for the trace lane while it holds the project's mutation exclusion. Every wait
+#: on that path is short and bounded (this, the Postgres pool acquires `bounded_pool_waits` limits to
+#: `PostgresBackend.SWEEP_POOL_ACQUIRE_WAIT`, 2 s, and the exclusion's own try-guard acquire): a sweep that cannot get
+#: what it needs in that time gives the exclusion back, answers "still pending", and the next round retries.
+SWEEP_LANE_WAIT = 2.0
 
 
 async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int, bool]:
@@ -874,8 +879,12 @@ class TraceRecorder:
         That is the invariant that keeps the sweep from overtaking a purge in flight: a purge holds the same exclusion
         from its ledger mark to its end, so a ledger row it has marked is never finished, or its undo (`restore_purge`)
         raced, by the sweep. Under the exclusion it takes the trace lane and, on Postgres, the per-schema seal lock (a
-        worker that cannot take it skips, and the holder sweeps). Each row is tombstoned by `tombstone_trace_digest`, whose
-        cutoff (`rewritten_at`, no bound while it is NULL) is read from the ledger inside the UPDATE, and then stamped `cleaned_at`. A row that fails is counted in
+        worker that cannot take it skips, and the holder sweeps). While it holds the exclusion every wait is short and
+        bounded, because the project's mutations queue behind it: the lane (`SWEEP_LANE_WAIT`), the pool connection of
+        the seal lock and each ledger or tombstone statement (`bounded_pool_waits`, 2 s) and the exclusion's own try
+        acquire; when one runs out the sweep gives the exclusion back and answers "pending", so the round re-arms. Each row is
+        tombstoned by `tombstone_trace_digest`, whose cutoff (`rewritten_at`, no bound while it is NULL) is read from the
+        ledger inside the UPDATE, and then stamped `cleaned_at`. A row that fails is counted in
         `purge_sweep_failure_total` and stays pending for the next round; nothing here raises. Returns whether ledger
         rows are still pending afterwards (a backlog larger than one round, a failed item, a round skipped because a
         mutation holds the exclusion or because another worker holds the seal lock, or any error), so the caller
@@ -890,18 +899,27 @@ class TraceRecorder:
         if not isinstance(getattr(backend, "trace_salt", None), bytes):
             return False  # no pepper, or one that does not match the stored digests: nothing can be tombstoned (quietly)
         state = self._state(backend)
+        bounded = getattr(backend, "bounded_pool_waits", None)
         try:
-            if not await backend.trace_purge_rows(unfinished_only=True, limit=1):
-                return False
-            async with self._project_exclusion(backend) as held:
-                if not held:
-                    return True
-                async with state.sem:
-                    guard = getattr(backend, "trace_seal_guard", None)
-                    if guard is None:
-                        return await self._sweep_pending(backend)
-                    async with guard() as acquired:
-                        return await self._sweep_pending(backend) if acquired else True  # not checked: look again
+            with bounded() if bounded is not None else contextlib.nullcontext():
+                if not await backend.trace_purge_rows(unfinished_only=True, limit=1):
+                    return False
+                async with self._project_exclusion(backend) as held:
+                    if not held:
+                        return True
+                    # Every wait from here on is short: the project's mutations are blocked while this is held.
+                    if not await _acquire(state.sem, SWEEP_LANE_WAIT):
+                        return True  # a trace job holds the lane: give the exclusion back, look again in one interval
+                    try:
+                        guard = getattr(backend, "trace_seal_guard", None)
+                        if guard is None:
+                            return await self._sweep_pending(backend)
+                        async with guard() as acquired:
+                            return await self._sweep_pending(backend) if acquired else True  # not checked: look again
+                    finally:
+                        state.sem.release()
+        except asyncio.TimeoutError:
+            return True  # a bounded pool wait ran out: skipped, not failed; the round re-arms
         except Exception as error:
             self._count_sweep_failure(error)
             return True
@@ -921,6 +939,8 @@ class TraceRecorder:
         for row in rows:
             try:
                 await _finish_ledger_row(backend, row)
+            except asyncio.TimeoutError:
+                raise  # a bounded pool wait ran out: stop the round (the caller treats it as skipped)
             except Exception as error:
                 self._count_sweep_failure(error)
         return bool(rows) and bool(await backend.trace_purge_rows(unfinished_only=True, limit=1))

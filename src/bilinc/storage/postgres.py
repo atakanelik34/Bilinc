@@ -19,7 +19,8 @@ import json
 import re
 import time
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 try:
     import asyncpg
@@ -45,6 +46,9 @@ from bilinc.core.trace import (
 )
 from bilinc.storage.postgres_tenancy import TENANT_TABLES, quoted, search_path_setting, validate_schema_name
 logger = logging.getLogger(__name__)
+
+#: The pool-acquire bound in force for this task (None: wait as long as the pool takes); see `PostgresBackend.bounded_pool_waits`.
+_POOL_WAIT: ContextVar[Optional[float]] = ContextVar("bilinc_pg_pool_wait", default=None)
 
 # Full-text search document. It is built in Python from the decoded value,
 # because ``value`` is stored as JSON text with ``\uXXXX`` escapes for every
@@ -1649,17 +1653,62 @@ class PostgresBackend(StorageBackend):
             )
         return int(result.split()[-1])
 
+    #: Seconds a pool acquire waits inside `bounded_pool_waits(...)` when the caller names no bound (the purge sweep's).
+    SWEEP_POOL_ACQUIRE_WAIT = 2.0
+
+    @contextmanager
+    def bounded_pool_waits(self, timeout: Optional[float] = None):
+        """For the calls made inside the block (by this task and the tasks it starts): every pool acquire of the trace
+        guard and ledger methods (`trace_seal_guard`, `trace_purge_rows`, `tombstone_trace_digest`, `mark_trace_cleaned`)
+        waits at most `timeout` seconds (default `SWEEP_POOL_ACQUIRE_WAIT`), so a caller that holds the project's
+        mutation exclusion never waits on an exhausted pool for longer than that. `trace_seal_guard` then yields False
+        (the round is skipped); the other methods raise `asyncio.TimeoutError`.
+        """
+        token = _POOL_WAIT.set(self.SWEEP_POOL_ACQUIRE_WAIT if timeout is None else float(timeout))
+        try:
+            yield
+        finally:
+            _POOL_WAIT.reset(token)
+
+    @asynccontextmanager
+    async def _trace_conn(self, *, none_on_timeout: bool = False):
+        """A pooled connection, waiting for one at most as long as `bounded_pool_waits` says (unbounded outside it).
+
+        When the bound runs out this raises `asyncio.TimeoutError`, or yields None with `none_on_timeout`.
+        """
+        timeout = _POOL_WAIT.get()
+        if timeout is None:
+            async with self.pool.acquire() as conn:
+                yield conn
+            return
+        conn = None
+        try:
+            conn = await self.pool.acquire(timeout=timeout)
+        except asyncio.TimeoutError:
+            if not none_on_timeout:
+                raise
+        if conn is None:
+            yield None
+            return
+        try:
+            yield conn
+        finally:
+            await self.pool.release(conn)
+
     @asynccontextmanager
     async def trace_seal_guard(self):
         """Hold the per-schema trace seal lock for the length of the block; yields False when another worker holds it.
 
         The lock is transaction-scoped on a connection kept for the whole block, so it is released on exit,
         on error and when the connection drops. The seal's own ledger append and row stamps use other pooled
-        connections.
+        connections. Inside `bounded_pool_waits` a pool with no free connection yields False after the bound.
         """
         if not self._initialized:
             await self.init()
-        async with self.pool.acquire() as conn:
+        async with self._trace_conn(none_on_timeout=True) as conn:
+            if conn is None:
+                yield False
+                return
             async with conn.transaction():
                 yield bool(await conn.fetchval(postgres_chain_lock.trace_seal_try_lock_sql()))
 
@@ -1839,7 +1888,7 @@ class PostgresBackend(StorageBackend):
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
         marker = digest_marker(digest)
-        async with self.pool.acquire() as conn:
+        async with self._trace_conn() as conn:
             async with conn.transaction():
                 writes = await conn.fetch(self._TOMBSTONE_WRITES_SQL, digest, marker, not ledger)
                 recalls = await conn.fetch(self._TOMBSTONE_RECALLS_SQL, digest, marker, not ledger)
@@ -1985,7 +2034,7 @@ class PostgresBackend(StorageBackend):
         if limit is not None:
             params.append(int(limit))
             sql += f" LIMIT ${len(params)}"
-        async with self.pool.acquire() as conn:
+        async with self._trace_conn() as conn:
             records = await conn.fetch(sql, *params)
         return [dict(record) for record in records]
 
@@ -1998,7 +2047,7 @@ class PostgresBackend(StorageBackend):
         """
         if not self._initialized:
             await self.init()
-        async with self.pool.acquire() as conn:
+        async with self._trace_conn() as conn:
             result = await conn.execute(
                 "UPDATE trace_purged SET cleaned_at = $4 WHERE digest = $1 AND purged_at = $2 "
                 "AND rewritten_at IS NOT DISTINCT FROM $3::double precision AND committed_at IS NOT NULL",
