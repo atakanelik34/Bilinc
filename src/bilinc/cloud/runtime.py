@@ -54,6 +54,76 @@ logger = logging.getLogger(__name__)
 TRACE_DRAIN_TIMEOUT = 5.0
 #: Most a plane close spends on each trace phase (drain, final seal); also capped at a third of the close timeout.
 TRACE_CLOSE_PHASE_TIMEOUT = 3.0
+#: Seconds a durable mutation waits for the project's in-process lock (the cross-process layer on Postgres has its own
+#: 30 s bound, `PostgresBackend.PROJECT_MUTATION_LOCK_WAIT`); a longer wait raises the retryable `audit_store_unavailable`.
+PROJECT_LOCK_WAIT = 30.0
+
+
+class _ProjectLock:
+    """A project's in-process mutation lock that knows its holder and its waiters.
+
+    `asyncio.Lock.locked()` is False in the instant between a release and the woken waiter running, so a caller that
+    must never queue behind a waiter (the purge sweep) cannot rely on it. `busy()` is True while the lock is held OR
+    anyone is waiting for it, and `try_acquire()` takes it only when it is not busy, without ever suspending.
+    """
+
+    __slots__ = ("_lock", "_waiting")
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._waiting = 0
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def busy(self) -> bool:
+        """Held, or somebody is queued for it (a released lock whose woken waiter has not run yet is still busy)."""
+        return self._lock.locked() or self._waiting > 0
+
+    async def try_acquire(self) -> bool:
+        """Take the lock if it is free and nobody is waiting; never waits (the acquire below cannot suspend then)."""
+        if self.busy():
+            return False
+        await self._lock.acquire()
+        return True
+
+    async def acquire(self, timeout: float | None = None) -> None:
+        """Take the lock, waiting at most `timeout` seconds (None: no limit); a longer wait raises `audit_store_unavailable`."""
+        if not self.busy():
+            await self._lock.acquire()
+            return
+        self._waiting += 1
+        try:
+            if timeout is None:
+                await self._lock.acquire()
+                return
+            # The acquire is its own task (not `wait_for`): a timeout racing a successful acquire must not strand the lock.
+            task = asyncio.ensure_future(self._lock.acquire())
+            try:
+                await asyncio.wait({task}, timeout=max(0.0, timeout))
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                if not task.cancelled() and task.exception() is None:
+                    self._lock.release()
+                raise
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            if task.cancelled() or task.exception() is not None:
+                raise ValueError("audit_store_unavailable")
+        finally:
+            self._waiting -= 1
+
+    def release(self) -> None:
+        self._lock.release()
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, *exc_info: Any) -> None:
+        self.release()
+
 #: Hermes-contract fields that ride along in entry metadata rather than as
 #: first-class MemoryEntry columns. Mirrors the local MCP server's behavior so
 #: hosted and local entries stay shape-compatible.
@@ -137,9 +207,11 @@ def _serialized_project_mutation(
     Two layers, taken in this order: the project's asyncio lock (this process), then, on a backend that offers
     `project_mutation_guard()` (Postgres), its cross-process lock, so several workers on one database are serialized
     too. Together they make every durable mutation of a project, and a purge's whole sequence, mutually exclusive; the
-    background purge sweep takes the same exclusion in try mode (`_sweep_exclusion`). The cross-process layer waits at
-    most 30 s and then raises the retryable `audit_store_unavailable`. Only the methods themselves run under it: their
-    inner writes (plane, audit, ledger) are not decorated and never ask for the lock again.
+    background purge sweep takes the same exclusion in try mode (`_sweep_exclusion`). Every wait is bounded: the
+    in-process lock waits at most `PROJECT_LOCK_WAIT` (30 s) and the cross-process layer at most 30 s (the advisory
+    lock, and the pool connection that holds it); either raises the retryable `audit_store_unavailable`. Only the
+    methods themselves run under it: their inner writes (plane, audit, ledger) are not decorated and never ask for the
+    lock again.
 
     `cross_process=False` is for `purge_project`, which drops the project's schema and closes its pool: there is no
     store left to hold a lock on, and no plane may be opened for it.
@@ -154,13 +226,16 @@ def _serialized_project_mutation(
             **kwargs: Any,
         ) -> Any:
             lock = await self._project_mutation_lock(project_id)
-            async with lock:
+            await lock.acquire(PROJECT_LOCK_WAIT)
+            try:
                 guard = await self._cross_process_guard(project_id) if cross_process else None
                 if guard is None:
                     result = await inner(self, project_id, *args, **kwargs)
                 else:
                     async with guard():
                         result = await inner(self, project_id, *args, **kwargs)
+            finally:
+                lock.release()
             if self._indexer is not None:
                 self._indexer.nudge()
             return result
@@ -697,7 +772,7 @@ class ProjectRuntimeManager:
     def __init__(self, base_dir: str | Path):
         self.base_dir = Path(base_dir).expanduser()
         self._planes: dict[str, StatePlane] = {}
-        self._mutation_locks: dict[str, asyncio.Lock] = {}
+        self._mutation_locks: dict[str, _ProjectLock] = {}
         self._lock = asyncio.Lock()
         # Semantic recall (Postgres only): one encoder and one indexer task per
         # process, shared by every loaded project. Off unless
@@ -984,10 +1059,10 @@ class ProjectRuntimeManager:
         self._indexer_task.add_done_callback(_log_indexer_exit)
         return encoder
 
-    async def _project_mutation_lock(self, project_id: str) -> asyncio.Lock:
+    async def _project_mutation_lock(self, project_id: str) -> _ProjectLock:
         normalized = self.normalize_project_id(project_id)
         async with self._lock:
-            return self._mutation_locks.setdefault(normalized, asyncio.Lock())
+            return self._mutation_locks.setdefault(normalized, _ProjectLock())
 
     async def _cross_process_guard(self, project_id: str) -> Callable[[], Any] | None:
         """The backend's cross-process mutation guard, or None (SQLite: one process, the asyncio lock is enough).
@@ -1005,23 +1080,27 @@ class ProjectRuntimeManager:
         """The purge sweep's way into the project's mutation exclusion, in try mode (registered with the recorder at attach).
 
         Returns a callable giving an async context manager that yields True when this caller now holds the exclusion
-        (the project's asyncio lock, and on Postgres the advisory lock too) and False, without waiting, when a mutation
-        of the project is running here or in another worker.
+        (the project's in-process lock, and on Postgres the advisory lock too) and False, without waiting, when a
+        mutation of the project is running or queued here, or running in another worker. It never awaits the
+        in-process lock: it skips when the lock is held or has waiters (a mutation that was woken but has not run yet
+        counts), and on Postgres the try-guard's pool acquire is bounded too (a skipped round when the pool is busy).
         """
 
         @contextlib.asynccontextmanager
         async def exclusion():
-            lock = self._mutation_locks.setdefault(normalized, asyncio.Lock())
-            if lock.locked():
+            lock = self._mutation_locks.setdefault(normalized, _ProjectLock())
+            if not await lock.try_acquire():
                 yield False
                 return
-            async with lock:
+            try:
                 try_guard = getattr(backend, "project_mutation_try_guard", None)
                 if try_guard is None:
                     yield True
                 else:
                     async with try_guard() as held:
                         yield held
+            finally:
+                lock.release()
 
         return exclusion
 

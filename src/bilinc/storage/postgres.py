@@ -1665,6 +1665,8 @@ class PostgresBackend(StorageBackend):
 
     #: Seconds a durable mutation waits for the cross-process project lock (and for a pool connection to hold it on).
     PROJECT_MUTATION_LOCK_WAIT = 30.0
+    #: Seconds the sweep's try-guard waits for a pool connection before it gives the round up.
+    PROJECT_TRY_GUARD_ACQUIRE_WAIT = 2.0
 
     @asynccontextmanager
     async def project_mutation_guard(self):
@@ -1706,11 +1708,17 @@ class PostgresBackend(StorageBackend):
         """`project_mutation_guard` without waiting: yields True with the lock held, False when another worker holds it.
 
         For the background purge sweep, which must never finish a ledger row while a mutation of the project is in
-        progress and so skips its round instead of waiting.
+        progress and so skips its round instead of waiting. That includes the wait for a pool connection to hold the
+        lock on: the caller holds the project's in-process lock meanwhile, so it is bounded by
+        `PROJECT_TRY_GUARD_ACQUIRE_WAIT` and a pool with no free connection yields False (the round is skipped).
         """
         if not self._initialized:
             await self.init()
-        conn = await self.pool.acquire()
+        try:
+            conn = await self.pool.acquire(timeout=self.PROJECT_TRY_GUARD_ACQUIRE_WAIT)
+        except asyncio.TimeoutError:
+            yield False
+            return
         locked = False
         try:
             locked = bool(await conn.fetchval(postgres_chain_lock.project_mutation_lock_sql(wait=False)))

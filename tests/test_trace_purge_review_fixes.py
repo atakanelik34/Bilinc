@@ -20,10 +20,12 @@ import types
 
 import pytest
 
+from bilinc.cloud import runtime as runtime_module
 from bilinc.cloud.trace_log import TraceRecorder
 from bilinc.core.trace import key_digest
 from bilinc.storage.sqlite import SQLiteBackend
 from tests.test_trace_purged import (
+    DSN,
     KEY,
     KINDS,
     TRACE,
@@ -228,3 +230,134 @@ async def test_the_purge_event_carries_the_ledger_purged_at_and_is_older_than_an
     [(_, _, rewritten_at)] = await purged_rows(kind, backend)
     assert rewritten_at > events[0]["at"]
     await manager.close()
+
+
+# --- C and D: the sweep never queues, and a mutation never waits without a bound ---
+
+
+async def pending_for(kind, backend, key):
+    """A committed purge a dead worker left behind, with a sealed stored row that still names the key."""
+    from bilinc.cloud.trace_log import seal_pending
+
+    await backend.append_trace_events([recall_row(backend, key, at=time.time())])
+    await seal_pending(backend)
+    await mark_committed(backend, key)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_sweep_that_fires_between_a_release_and_the_woken_waiter_skips_and_the_purge_completes(
+    kind, tmp_path, monkeypatch
+):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    await pending_for(kind, backend, OTHER_KEY)
+    commit_started, release_commit = asyncio.Event(), asyncio.Event()
+    removal_started, release_removal = asyncio.Event(), asyncio.Event()
+    real_commit, real_forget = plane.commit_with_agm_async, plane.forget
+
+    async def slow_commit(**kwargs):
+        commit_started.set()
+        await release_commit.wait()
+        return await real_commit(**kwargs)
+
+    async def blocked_removal(name):
+        removal_started.set()
+        await release_removal.wait()
+        return await real_forget(name)
+
+    monkeypatch.setattr(plane, "commit_with_agm_async", slow_commit)
+    monkeypatch.setattr(plane, "forget", blocked_removal)
+    commit = asyncio.create_task(manager.commit(project_id, key="seed2", value="v"))
+    await asyncio.wait_for(commit_started.wait(), 10)
+    forget = asyncio.create_task(manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE))
+    await settle()
+    lock = await manager._project_mutation_lock(project_id)
+    assert lock.locked() and not forget.done()  # the commit holds it, the purge waits
+
+    sweeps: list[asyncio.Task] = []
+    real_release = type(lock).release
+
+    async def sweep_exclusion_try():
+        async with manager._sweep_exclusion(project_id, backend)() as held:
+            return held
+
+    def release_then_sweep(self):
+        if self is lock and not sweeps:
+            # Scheduled before the release wakes the purge: the sweep's first step runs while the lock is free
+            # and the woken waiter has not run yet (and with nothing in front of it that could yield).
+            sweeps.append(asyncio.ensure_future(sweep_exclusion_try()))
+        real_release(self)
+
+    monkeypatch.setattr(type(lock), "release", release_then_sweep)
+    release_commit.set()
+    await commit
+    await asyncio.wait_for(removal_started.wait(), 10)  # the purge is running, holding the lock
+
+    # the sweep skipped instead of queueing behind the purge (it would wait here until the purge ended, which it cannot)
+    assert await asyncio.wait_for(sweeps[0], 5) is False
+    assert not forget.done()
+    release_removal.set()
+    result = await asyncio.wait_for(forget, 10)  # and the purge was not left with `trace_cleanup_incomplete`
+    assert result["success"] is True and result["purged"]
+    assert any(names_key(r, OTHER_KEY) for r in await backend.list_trace_events())  # not finished meanwhile
+    await manager.trace_recorder.seal(backend)  # lock free: the sweep finishes the dead worker's row
+    assert not any(names_key(r, OTHER_KEY) for r in await backend.list_trace_events())
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_the_project_lock_reports_a_woken_waiter_as_busy_and_try_acquire_never_waits():
+    lock = runtime_module._ProjectLock()
+    assert await lock.try_acquire() is True and lock.busy()
+    waiter = asyncio.create_task(lock.acquire(5))
+    await asyncio.sleep(0)
+    lock.release()  # the waiter is woken but has not run: asyncio.Lock.locked() is False right now
+    assert lock.locked() is False and lock.busy() is True
+    assert await lock.try_acquire() is False
+    await asyncio.wait_for(waiter, 5)
+    assert lock.locked() and lock.busy()
+    lock.release()
+    assert not lock.busy() and await lock.try_acquire() is True
+    lock.release()
+
+
+@pytest.mark.asyncio
+async def test_a_mutation_waiting_for_the_project_lock_gives_up_after_the_bound_and_changes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_module, "PROJECT_LOCK_WAIT", 0.2, raising=False)
+    manager = runtime_module.ProjectRuntimeManager(tmp_path)
+    project_id = "11111111-1111-4111-8111-111111111111"
+    await manager.commit(project_id, key="seed", value="v")
+    lock = await manager._project_mutation_lock(project_id)
+    await lock.acquire()  # a long purge holds the project
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="audit_store_unavailable"):  # the retryable error
+        await asyncio.wait_for(manager.commit(project_id, key="blocked", value="v"), 5)
+    assert time.monotonic() - started < 3
+    assert lock.locked()
+    lock.release()
+    assert await (await manager.get_plane(project_id)).backend.load("blocked") is None
+    assert (await manager.commit(project_id, key="after", value="v"))["success"] is True  # the lock still works
+    assert not lock.busy()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not DSN, reason="BILINC_TEST_POSTGRES_DSN not set")
+async def test_the_sweeps_try_guard_gives_a_round_up_when_the_pool_has_no_free_connection(tmp_path, monkeypatch):
+    backend = await open_backend("postgres", tmp_path)
+    monkeypatch.setattr(type(backend), "PROJECT_TRY_GUARD_ACQUIRE_WAIT", 0.2)
+    held = []
+    try:
+        while True:  # take every pooled connection
+            held.append(await backend.pool.acquire(timeout=0.2))
+    except asyncio.TimeoutError:
+        pass
+    started = time.monotonic()
+    async with backend.project_mutation_try_guard() as locked:
+        assert locked is False
+    assert time.monotonic() - started < 3
+    for conn in held:
+        await backend.pool.release(conn)
+    async with backend.project_mutation_try_guard() as locked:
+        assert locked is True
+    await close_backend("postgres", backend)
