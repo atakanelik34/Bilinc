@@ -385,3 +385,44 @@ async def test_a_sweep_that_holds_the_exclusion_but_not_the_seal_lock_reports_ro
     assert await recorder._sweep_purges(backend) is False  # looked, finished, nothing left
     await recorder.close()
     await close_backend("sqlite", backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where", ["drain", "lane", "tombstone"])
+async def test_a_finish_purge_cancelled_midway_arms_a_seal_round(where, tmp_path, monkeypatch):
+    backend = await open_backend("sqlite", tmp_path)
+
+    async def never(_seconds):
+        await asyncio.sleep(3600)
+
+    recorder = TraceRecorder(seal_interval=3600, sleep=never)
+    await backend.append_trace_events([recall_row(backend, at=time.time())])
+    mark = await recorder.mark_purge(backend, KEY)
+    await recorder.commit_purge(backend, mark)
+    state = recorder._state(backend)
+    state.timer = None  # nothing armed yet
+    blocked = asyncio.Event()
+
+    async def hang(*args, **kwargs):
+        blocked.set()
+        await asyncio.sleep(3600)
+
+    if where == "drain":
+        monkeypatch.setattr(recorder, "drain", hang)
+    elif where == "lane":
+        await state.sem.acquire()  # the trace lane is busy
+    else:
+        monkeypatch.setattr(backend, "tombstone_trace_digest", hang)
+    task = asyncio.create_task(recorder.finish_purge(backend, KEY, timeout=30))
+    await settle(5)
+    assert not task.done() and state.timer is None
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert state.timer is not None and not state.timer.done(), "a round is armed, so the sweep finishes the purge"
+    monkeypatch.undo()  # the real drain and tombstone again, for the final seal of close()
+    if where == "lane":
+        state.sem.release()
+    await recorder.close()
+    await close_backend("sqlite", backend)

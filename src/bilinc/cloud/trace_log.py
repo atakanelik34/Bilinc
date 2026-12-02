@@ -675,7 +675,9 @@ class TraceRecorder:
         process is mid-insert, and it stamps the ledger row's `cleaned_at` when it is done. If the drain or the lane
         runs out of time, or the tombstone raises, this raises `trace_cleanup_incomplete` (retryable): the ledger
         already makes every writer scrub what is left, a repeated purge tombstones again, and the background sweep
-        (`_sweep_purges`) finishes the committed row on its own. It never reports success while unfinished.
+        (`_sweep_purges`) finishes the committed row on its own. It never reports success while unfinished. Whenever it
+        leaves without having finished (that includes a cancellation in the drain, the lane wait or the tombstone) it
+        arms a seal round first, so the sweep always gets its turn.
         """
         if getattr(backend, "tombstone_trace_digest", None) is None:
             return 0
@@ -683,31 +685,35 @@ class TraceRecorder:
         if not isinstance(salt, bytes):
             raise ValueError("trace_pepper_unavailable")
         digest = key_digest(salt, key)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.0, timeout)  # one budget for the drain and the lane together
-        drained = await self.drain(backend, timeout=max(0.0, deadline - loop.time()))
         state = self._state(backend)
-        # A drain that used the whole budget still leaves the lane a short, bounded wait, so the tombstone is attempted.
-        held = await _acquire(state.sem, max(FINISH_PURGE_LANE_MIN_WAIT, deadline - loop.time()))
-        rows = 0
-        failed = not held
+        finished = False
         try:
-            if held:
-                try:
-                    for ledger_row in await backend.trace_purge_rows(digests=[digest], committed_only=True):
-                        rows += await _finish_ledger_row(backend, ledger_row)
-                except Exception as error:
-                    failed = True
-                    # The exception type only: driver messages can quote rows (key names) and logs outlive a purge.
-                    logger.warning("trace tombstone failed (%s); the purge is left for a retry", type(error).__name__)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + max(0.0, timeout)  # one budget for the drain and the lane together
+            drained = await self.drain(backend, timeout=max(0.0, deadline - loop.time()))
+            # A drain that used the whole budget still leaves the lane a short, bounded wait, so the tombstone is attempted.
+            held = await _acquire(state.sem, max(FINISH_PURGE_LANE_MIN_WAIT, deadline - loop.time()))
+            rows = 0
+            failed = not held
+            try:
+                if held:
+                    try:
+                        for ledger_row in await backend.trace_purge_rows(digests=[digest], committed_only=True):
+                            rows += await _finish_ledger_row(backend, ledger_row)
+                    except Exception as error:
+                        failed = True
+                        # The exception type only: driver messages can quote rows (key names) and logs outlive a purge.
+                        logger.warning("trace tombstone failed (%s); the purge is left for a retry", type(error).__name__)
+            finally:
+                if held:
+                    state.sem.release()
+            if failed or not drained:
+                raise ValueError("trace_cleanup_incomplete")
+            finished = True
+            return rows
         finally:
-            if held:
-                state.sem.release()
-        if failed or not drained:
-            if not state.released and not state.closing:
+            if not finished and not state.released and not state.closing:
                 self._arm(state)  # the next seal round runs the sweep, so an unretried purge still finishes
-            raise ValueError("trace_cleanup_incomplete")
-        return rows
 
     async def purge_key(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> int:
         """`mark_purge`, `commit_purge` and `finish_purge` in one call (the caller has removed the key's data by now); returns how many stored rows were rewritten."""
