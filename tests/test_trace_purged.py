@@ -585,6 +585,8 @@ async def test_a_ledger_error_before_a_write_refuses_it_and_is_counted(kind, tmp
 
     assert manager.trace_recorder.ledger_failure_total == 3
     assert (await backend.load(KEY)).value == "private note"  # nothing was written by any of them
+    plane = await manager.get_plane(project_id)
+    assert plane.agm_engine.belief_state.get_belief(KEY).value == "private note"  # and no belief was revised in memory
     messages = " ".join(r.getMessage() for r in caplog.records if r.name == "bilinc.cloud.runtime")
     assert "RuntimeError" in messages and "DETAIL" not in messages and "jane" not in messages
     assert all(r.exc_info is None for r in caplog.records if r.name == "bilinc.cloud.runtime")

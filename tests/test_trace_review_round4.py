@@ -358,7 +358,25 @@ async def test_a_plane_open_that_fails_caches_nothing_and_leaks_nothing(tmp_path
         if state["fail"]:
             raise RuntimeError("open failed")
 
+    created = []
     monkeypatch.setattr(runtime_module.StatePlane, "init", failing_init)
+    real_attach = manager.trace_recorder.attach
+
+    async def recording_attach(backend, **kwargs):
+        created.append(backend)
+        await real_attach(backend, **kwargs)
+        raise RuntimeError("open failed")  # after `attach` registered the store's exclusion
+
+    state["fail"] = False
+    monkeypatch.setattr(manager.trace_recorder, "attach", recording_attach)
+    with pytest.raises(RuntimeError, match="open failed"):
+        await manager.get_plane(project_id)
+    assert manager._planes == {}
+    assert created[0]._conn is None  # the file backend's connection was closed, not leaked
+    assert manager.trace_recorder._exclusions == {}  # and the recorder forgot the store
+
+    monkeypatch.setattr(manager.trace_recorder, "attach", real_attach)
+    state["fail"] = True
     with pytest.raises(RuntimeError, match="open failed"):
         await manager.get_plane(project_id)
     assert manager._planes == {}
@@ -462,3 +480,24 @@ async def test_a_backend_open_that_times_out_on_the_migration_lock_leaves_no_poo
         await holder.close()
     await backend.init()  # nothing was left behind: the same backend opens now
     await close_backend("postgres", backend)
+
+
+@pytest.mark.asyncio
+@needs_postgres
+async def test_a_mutation_queued_behind_a_project_purge_opens_the_project_afresh(tmp_path, monkeypatch):
+    monkeypatch.setenv("BILINC_PURGE_ENABLED", "1")
+    manager = manager_for("postgres", tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")  # the plane is cached
+    lock = await manager._project_mutation_lock(project_id)
+    await lock.acquire()
+    purge = asyncio.create_task(manager.purge_project(project_id))  # queues first ...
+    await asyncio.sleep(0.1)
+    commit = asyncio.create_task(manager.commit(project_id, key="k", value="v"))  # ... and this one resolves the cached plane
+    await asyncio.sleep(0.1)
+    lock.release()
+
+    assert (await purge)["purged"] is True  # the purge closed and dropped that plane
+    assert (await commit)["success"] is True  # the commit did not use the closed backend: it opened the project again
+    await drop_schemas(manager)
+    await manager.close()

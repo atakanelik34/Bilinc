@@ -1063,6 +1063,22 @@ class TraceRecorder:
         finally:
             self._drop_exclusion(backend)  # also for a store that never had trace state (no pepper, nothing recorded)
 
+    def forget_store(self, backend: Any) -> None:
+        """Drop everything registered for a store that never finished opening: its exclusion, its seal state and timer.
+
+        No final seal (there is nothing to seal) and no await: for the cleanup of a plane open that failed, timed out or
+        was cancelled, which may have got as far as `attach`.
+        """
+        state = self._seals.pop(id(backend), None)
+        if state is not None:
+            state.released = True
+            state.closing = True
+            timer, state.timer = state.timer, None
+            if timer is not None:
+                timer.cancel()
+            self._discard_queue(state)
+        self._drop_exclusion(backend)
+
     def _drop_exclusion(self, backend: Any) -> None:
         entry = self._exclusions.get(id(backend))
         if entry is not None and entry[0] is backend:

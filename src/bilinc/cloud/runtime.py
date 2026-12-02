@@ -238,6 +238,10 @@ def _serialized_project_mutation(
             lock = await self._project_mutation_lock(project_id)
             await lock.acquire(PROJECT_LOCK_WAIT)
             try:
+                if plane is not None and self._planes.get(self.normalize_project_id(project_id)) is not plane:
+                    # A mutation that ran while this one queued (a purge of the whole project, say) closed and dropped the
+                    # plane resolved above: its backend is closed. Open the project afresh (bounded, as above).
+                    plane = await self._plane_before_lock(project_id)
                 guard = getattr(getattr(plane, "backend", None), "project_mutation_guard", None)
                 if guard is None:
                     result = await inner(self, project_id, *args, **kwargs)
@@ -904,6 +908,7 @@ class ProjectRuntimeManager:
     async def _discard_unopened(self, plane: StatePlane) -> None:
         """Release what a plane open that did not finish had created (best effort; never raises, never masks the open's own error)."""
         backend = getattr(plane, "backend", None)
+        self.trace_recorder.forget_store(backend)  # an open that got as far as `attach` left its exclusion and timer registered
         self._terminate_pool(backend)
         try:
             if getattr(backend, "pool", None) is None:  # no pool to terminate: a file backend holds its connection open
@@ -1845,6 +1850,10 @@ class ProjectRuntimeManager:
         except ValueError as exc:
             raise ValueError("invalid_request") from exc
 
+        # Before anything of the belief state is touched: a refused stamp (`audit_store_unavailable`) leaves the in-memory
+        # belief exactly as it was, like the stored entry.
+        await self._stamp_trace_before_write(plane, key)
+
         # The backend is the source of truth. A rollback restores entries in
         # the backend only, so the in-memory belief and its entrenchment can
         # still reflect a newer, more entrenched value that would make AGM
@@ -1895,7 +1904,6 @@ class ProjectRuntimeManager:
                 "state_version": state_version(plane),
             }
 
-        await self._stamp_trace_before_write(plane, key)  # before the write: the key's new rows keep the name
         if not await plane.backend.save(winning):
             raise ValueError("invalid_request")
         await plane._project_claims_for_entry(winning)
