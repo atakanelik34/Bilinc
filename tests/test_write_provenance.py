@@ -75,8 +75,52 @@ async def test_secret_in_a_label_is_rejected_before_any_write(tmp_path):
     project_id = str(uuid4())
     await manager.commit(project_id, key="k", value=1)
     with pytest.raises(ValueError, match="secret_detected"):
-        await manager.confirm(project_id, key="k", source="ghp_" + "a1B2c3D4e5" * 4)
+        await manager.revise(project_id, key="k", value=2, source="ghp_" + "a1B2c3D4e5" * 4)
+    with pytest.raises(ValueError, match="secret_detected"):
+        await manager.revise(project_id, key="k", value=2, session_id="ghp_" + "a1B2c3D4e5" * 4)
     assert await write_events(manager, project_id) == []
+    await manager.close()
+
+
+SECRET = "ghp_" + "a1B2c3D4e5" * 4
+
+
+@pytest.mark.asyncio
+async def test_confirm_and_forget_drop_a_secret_shaped_label_instead_of_failing(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+
+    confirmed = await manager.confirm(project_id, key="k", source=SECRET, session_id="s-ok")
+    assert confirmed["success"] is True
+    assert confirmed["warnings"] == [{"code": "label_dropped", "rule": confirmed["warnings"][0]["rule"], "field": "source"}]
+
+    # the label can also arrive inside the trace attribution; the other label survives
+    forgotten = await manager.forget(
+        project_id, key="k", reason="obsolete", session_id=SECRET, trace={**TRACE, "source": SECRET}
+    )
+    assert forgotten["success"] is True and forgotten["removed"] is True
+    assert {item["field"] for item in forgotten["warnings"]} == {"source", "session_id"}
+    assert all(item["code"] == "label_dropped" for item in forgotten["warnings"])
+    assert SECRET not in repr(forgotten)
+
+    rows = await write_events(manager, project_id)
+    assert [row["payload"]["op"] for row in rows] == ["confirm", "forget"]
+    assert rows[0]["source"] is None and rows[0]["session_id"] == "s-ok"
+    assert rows[1]["source"] is None and rows[1]["session_id"] == "s-trace"  # the trace default survives
+    stored = repr(rows) + repr(await audit_metadata(manager, project_id, "k"))
+    assert "ghp_" not in stored
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_purge_with_a_secret_shaped_label_still_purges(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value="v")
+    result = await manager.forget(project_id, key="k", reason="erasure", purge=True, source=SECRET)
+    assert result["success"] is True and result["purged"]["audit_rows"] > 0
+    assert result["warnings"][0]["code"] == "label_dropped"
     await manager.close()
 
 

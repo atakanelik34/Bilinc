@@ -189,6 +189,37 @@ def _write_labels(
     return who, source or who.get("source") or None, session_id or who.get("session_id") or None
 
 
+def _forgiving_write_labels(
+    trace: Any, source: str | None, session_id: str | None
+) -> tuple[dict[str, Any], str | None, str | None, list[dict[str, str]]]:
+    """Like `_write_labels`, for forget and confirm, which must always stay possible.
+
+    A secret-shaped `source` or `session_id` (explicit or inside `trace`) is dropped, not rejected: it is
+    never stored or echoed, and the response carries a `label_dropped` warning naming only the field and rule.
+    """
+    if trace is not None and hasattr(trace, "model_dump"):
+        trace = trace.model_dump()
+    who = dict(trace) if isinstance(trace, dict) else {}
+    warnings: list[dict[str, str]] = []
+
+    def clean(name: str, value: Any) -> Any:
+        if not value or not scanning_enabled():
+            return value or None
+        rejection = scan_write(key="", value=None, labels={name: value}).rejection
+        if rejection is None:
+            return value
+        logger.warning("Dropped a secret-shaped %s label: rule=%s", name, rejection.rule)
+        warnings.append({"code": "label_dropped", "rule": rejection.rule, "field": name})
+        return None
+
+    for name in ("source", "session_id"):
+        if name in who:
+            who[name] = clean(name, who[name])
+    source = clean("source", source)
+    session_id = clean("session_id", session_id)
+    return who, source or who.get("source") or None, session_id or who.get("session_id") or None, warnings
+
+
 def _redaction_warnings(scan: ScanResult) -> list[dict[str, str]]:
     return [{"code": "secret_redacted", "rule": item.rule, "field": item.field} for item in scan.redactions]
 
@@ -1258,9 +1289,8 @@ class ProjectRuntimeManager:
         from bilinc.core.models import MemoryEntry
 
         reason, warnings = _scrub_reason(reason)
-        who, source, session_id = _write_labels(trace, source, session_id)
-        if source or session_id:
-            _scan_write(key=key, value=None, labels={"source": source, "session_id": session_id})
+        who, source, session_id, label_warnings = _forgiving_write_labels(trace, source, session_id)
+        warnings = [*warnings, *label_warnings]
         plane = await self.get_plane(project_id)
         if not plane.backend:
             raise ValueError("invalid_request")
@@ -1472,9 +1502,8 @@ class ProjectRuntimeManager:
         history, not cryptographic erasure: key names and value hashes remain.
         """
         reason, warnings = _scrub_reason(reason)
-        who, source, session_id = _write_labels(trace, source, session_id)
-        if source or session_id:
-            _scan_write(key=key, value=None, labels={"source": source, "session_id": session_id})
+        who, source, session_id, label_warnings = _forgiving_write_labels(trace, source, session_id)
+        warnings = [*warnings, *label_warnings]
         normalized = self.normalize_project_id(project_id)
         plane = await self.get_plane(normalized)
         if not plane.backend:
