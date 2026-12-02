@@ -112,6 +112,42 @@ def derive_trace_salt(pepper: bytes, scope: str) -> bytes:
     return hmac.new(pepper, b"bilinc-trace-salt:" + str(scope).encode("utf-8"), hashlib.sha256).digest()
 
 
+#: Name of the one `trace_meta` row that holds the pepper fingerprint.
+PEPPER_CHECK_NAME = "pepper_check"
+
+
+def pepper_fingerprint(pepper: bytes) -> str:
+    """`HMAC-SHA256(pepper, "bilinc-trace-pepper-check:v1")` as hex: stored per store to notice a rotated or wrong pepper.
+
+    A one-way commitment: it is not the pepper and not any salt, so a copy of the store cannot be used to recover
+    either. It says nothing about key names, and a store compares it with its own pepper when it opens.
+    """
+    return hmac.new(pepper, b"bilinc-trace-pepper-check:v1", hashlib.sha256).hexdigest()
+
+
+def pepper_verdict(
+    *, stored: Optional[str], current: str, row_matches: Optional[bool], ledger_rows: bool
+) -> tuple[bool, bool]:
+    """Whether the current pepper is the store's, and whether the fingerprint must now be written: `(ok, write)`.
+
+    - A stored fingerprint decides alone: equal is ok, different is a mismatch (nothing is written).
+    - None stored (a store from before fingerprints, or a fresh one): a stored digest row that recomputes under the
+      current salt is ok and the fingerprint is written; one that does not is a mismatch.
+    - No verifiable digest row either: a store whose purge ledger already has rows cannot be shown to match (its
+      digests are all tombstoned or absent), so it fails closed; a fresh or legacy-only store with an empty ledger
+      is ok and the fingerprint is written.
+    """
+    if stored is not None:
+        return hmac.compare_digest(stored, current), False
+    if row_matches is True:
+        return True, True
+    if row_matches is False:
+        return False, False
+    if ledger_rows:
+        return False, False
+    return True, True
+
+
 def key_digest(salt: bytes, key: str) -> str:
     """`HMAC-SHA256(salt, key)` as hex: what the event hash commits to instead of a key name.
 

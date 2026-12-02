@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 
 from bilinc.cloud.runtime import ProjectRuntimeManager
-from bilinc.core.trace import PEPPER_ENV, derive_trace_salt, trace_pepper
+from bilinc.core.trace import PEPPER_ENV, derive_trace_salt, pepper_fingerprint, trace_pepper
 from bilinc.storage.sqlite import SQLiteBackend
 
 PEPPER_HEX = "ab" * 32
@@ -33,6 +33,13 @@ def test_the_pepper_is_hex_and_at_least_32_bytes(monkeypatch):
     assert trace_pepper() is None
 
 
+def test_the_fingerprint_is_an_hmac_of_the_pepper_over_a_fixed_label():
+    pepper = bytes.fromhex(PEPPER_HEX)
+    assert pepper_fingerprint(pepper) == hmac.new(pepper, b"bilinc-trace-pepper-check:v1", hashlib.sha256).hexdigest()
+    assert pepper_fingerprint(b"\x01" * 32) != pepper_fingerprint(pepper)
+    assert PEPPER_HEX not in pepper_fingerprint(pepper)
+
+
 def test_the_salt_is_an_hmac_of_the_pepper_over_the_project_scope():
     pepper = bytes.fromhex(PEPPER_HEX)
     salt = derive_trace_salt(pepper, "bilinc_p_1")
@@ -49,8 +56,10 @@ async def test_the_backend_derives_its_salt_and_stores_none(tmp_path):
     await first.init()
     assert first.trace_salt == derive_trace_salt(pepper, "bilinc_p_a")
     conn = first._get_conn()
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    assert "trace_meta" not in tables
+    # the only thing kept about the pepper is a one-way fingerprint of it
+    meta = conn.execute("SELECT name, value FROM trace_meta").fetchall()
+    assert [tuple(row) for row in meta] == [("pepper_check", pepper_fingerprint(pepper))]
+    assert pepper_fingerprint(pepper) != first.trace_salt.hex() and pepper.hex() not in meta[0][1]
     await first.close()
     blob = (tmp_path / "a.db").read_bytes()
     assert first.trace_salt not in blob and first.trace_salt.hex().encode() not in blob
@@ -168,8 +177,8 @@ async def test_postgres_salt_is_derived_per_schema_and_not_stored():
         assert first.trace_salt == derive_trace_salt(pepper, schema) == second.trace_salt
         assert other.trace_salt != first.trace_salt
         async with first.pool.acquire() as conn:
-            present = await conn.fetchval("SELECT to_regclass('trace_meta')")
-        assert present is None
+            meta = [tuple(r) for r in await conn.fetch("SELECT name, value FROM trace_meta")]
+        assert meta == [("pepper_check", pepper_fingerprint(pepper))]  # a one-way fingerprint, not the pepper or a salt
     finally:
         async with second.pool.acquire() as conn:
             await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')

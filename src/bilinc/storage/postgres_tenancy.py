@@ -24,6 +24,7 @@ TENANT_TABLES = (
     "memory_events",
     "trace_events",
     "trace_purged",
+    "trace_meta",
     "audit_log",
 )
 

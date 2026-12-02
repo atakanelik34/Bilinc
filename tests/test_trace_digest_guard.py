@@ -398,3 +398,139 @@ async def test_the_recall_log_refuses_instead_of_listing_unscrubbed_rows_when_th
         async with dropper.pool.acquire() as conn:
             await conn.execute(f'DROP SCHEMA "{dropper.schema}" CASCADE')
         await dropper.close()
+
+
+# --- the pepper fingerprint: a store that holds no digest row to compare must not pass a wrong pepper ---
+
+
+async def meta_values(kind, backend):
+    if kind == "postgres":
+        async with backend.pool.acquire() as conn:
+            return [tuple(r) for r in await conn.fetch("SELECT name, value FROM trace_meta")]
+    return [tuple(r) for r in backend._get_conn().execute("SELECT name, value FROM trace_meta").fetchall()]
+
+
+async def drop_fingerprint(kind, backend):
+    """A store as an earlier version left it: no fingerprint row."""
+    if kind == "postgres":
+        async with backend.pool.acquire() as conn:
+            await conn.execute("DELETE FROM trace_meta")
+        return
+    backend._get_conn().execute("DELETE FROM trace_meta")
+    backend._get_conn().commit()
+
+
+def reopened(kind, tmp_path, backend):
+    return new_backend(kind, tmp_path, schema=backend.schema if kind == "postgres" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_new_store_keeps_a_fingerprint_of_the_pepper_and_never_the_pepper(kind, tmp_path):
+    from bilinc.core.trace import pepper_fingerprint, trace_pepper
+
+    backend = new_backend(kind, tmp_path)
+    await backend.init()
+
+    [(name, value)] = await meta_values(kind, backend)
+    assert (name, value) == ("pepper_check", pepper_fingerprint(trace_pepper()))
+    assert trace_pepper().hex() not in value and backend.trace_salt.hex() not in value
+    again = reopened(kind, tmp_path, backend)
+    await again.init()
+    assert again.trace_pepper_mismatch is False and await meta_values(kind, again) == [(name, value)]
+    await again.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_store_with_only_tombstoned_rows_still_notices_a_rotated_pepper_and_is_not_backfilled(kind, tmp_path, monkeypatch):
+    backend = new_backend(kind, tmp_path)
+    await backend.init()
+    await backend.append_trace_events([write(backend.trace_salt, KEY, 1.0)])
+    await backend.tombstone_trace_key(KEY)  # no digest-bearing row is left to compare
+    await insert_legacy(kind, backend, [write(backend.trace_salt, "old-key", 2.0)])
+    monkeypatch.setenv(PEPPER_ENV, OTHER_PEPPER)
+
+    rotated = reopened(kind, tmp_path, backend)
+    await rotated.init()
+
+    assert rotated.trace_pepper_mismatch is True and rotated.trace_salt is None
+    assert [v for v in (await digests_of(kind, rotated)).values() if v != (None, None)] == []  # nothing stamped under the wrong salt
+    await rotated.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_store_without_a_fingerprint_but_with_a_digest_row_is_verified_and_gets_one(kind, tmp_path, monkeypatch):
+    backend = new_backend(kind, tmp_path)
+    await backend.init()
+    await backend.append_trace_events([write(backend.trace_salt, KEY, 1.0)])
+    await drop_fingerprint(kind, backend)
+
+    again = reopened(kind, tmp_path, backend)
+    await again.init()
+    assert again.trace_pepper_mismatch is False and len(await meta_values(kind, again)) == 1  # verified, fingerprint written
+
+    await drop_fingerprint(kind, backend)
+    monkeypatch.setenv(PEPPER_ENV, OTHER_PEPPER)
+    wrong = reopened(kind, tmp_path, backend)
+    await wrong.init()
+    assert wrong.trace_pepper_mismatch is True
+    assert await meta_values(kind, wrong) == []  # a wrong pepper never becomes the store's fingerprint
+    await wrong.close()
+    await again.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_store_without_a_fingerprint_a_digest_row_or_a_ledger_fails_closed_when_the_ledger_has_rows(kind, tmp_path):
+    backend = new_backend(kind, tmp_path)
+    await backend.init()
+    await backend.mark_trace_purged(KEY)  # the ledger has a row, but no stored digest can show the pepper is right
+    await insert_legacy(kind, backend, [write(backend.trace_salt, "old-key", 2.0)])
+    await drop_fingerprint(kind, backend)
+
+    again = reopened(kind, tmp_path, backend)
+    await again.init()
+
+    assert again.trace_pepper_mismatch is True and again.trace_salt is None
+    assert await meta_values(kind, again) == []
+    assert [v for v in (await digests_of(kind, again)).values()] == [(None, None)]  # and no backfill
+    await again.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_legacy_only_store_with_an_empty_ledger_gets_a_fingerprint_and_its_backfill(kind, tmp_path):
+    backend = new_backend(kind, tmp_path)
+    await backend.init()
+    await insert_legacy(kind, backend, [write(backend.trace_salt, "old-key", 2.0)])
+    await drop_fingerprint(kind, backend)
+
+    again = reopened(kind, tmp_path, backend)
+    await again.init()
+
+    assert again.trace_pepper_mismatch is False and again.trace_salt is not None
+    assert len(await meta_values(kind, again)) == 1
+    assert [v[0] for v in (await digests_of(kind, again)).values()] == [key_digest(again.trace_salt, "old-key")]
+    await again.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_stored_fingerprint_decides_before_any_row_is_looked_at(kind, tmp_path, monkeypatch):
+    backend = new_backend(kind, tmp_path)
+    await backend.init()  # an empty store: nothing to compare but the fingerprint
+    monkeypatch.setenv(PEPPER_ENV, OTHER_PEPPER)
+
+    rotated = reopened(kind, tmp_path, backend)
+    await rotated.init()
+
+    assert rotated.trace_pepper_mismatch is True and rotated.trace_salt is None
+    await rotated.close()
+    await close_backend(kind, backend)

@@ -19,7 +19,14 @@ from typing import Any, Dict, List, Optional
 
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.event_ledger import MemoryEvent, create_memory_event, event_from_dict, stable_json
-from bilinc.core.trace import PEPPER_ENV, derive_trace_salt, trace_pepper
+from bilinc.core.trace import (
+    PEPPER_CHECK_NAME,
+    PEPPER_ENV,
+    derive_trace_salt,
+    pepper_fingerprint,
+    pepper_verdict,
+    trace_pepper,
+)
 from bilinc.storage.backend import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -83,6 +90,8 @@ class SQLiteBackend(StorageBackend):
         #: True when the stored digests were made with another pepper than the current one (see `_check_trace_pepper`):
         #: the salt is then withheld (`trace_salt` stays None) so no trace row is written and no purge is attempted.
         self.trace_pepper_mismatch: bool = False
+        #: `pepper_fingerprint` of the current pepper (see `_check_trace_pepper`); None without a pepper.
+        self._trace_fingerprint: Optional[str] = None
 
     @property
     def audit_db_path(self) -> str:
@@ -98,6 +107,7 @@ class SQLiteBackend(StorageBackend):
         pepper = trace_pepper()
         scope = self.trace_scope or str(self.db_path.resolve())
         self.trace_salt = derive_trace_salt(pepper, scope) if pepper else None
+        self._trace_fingerprint = pepper_fingerprint(pepper) if pepper else None
         if pepper is None and self.trace_scope is not None:
             # Only a hosted store (the runtime sets a scope) is meant to trace; local MCP/CLI use is not a misconfiguration.
             logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
@@ -106,17 +116,52 @@ class SQLiteBackend(StorageBackend):
     _TRACE_BACKFILL_BATCH = 500
 
     def _check_trace_pepper(self) -> None:
-        """Compare one stored key digest with the digest of its name under the current salt; on a mismatch withhold the salt.
+        """Decide whether the current pepper is the one this store's trace data was made with; on a mismatch withhold the salt.
 
         A rotated or wrong `BILINC_TRACE_PEPPER` gives another salt, so every stored digest would silently miss: a
-        purge would find nothing and report success. The store is then trace-unready: `trace_salt` is None (no rows
-        are written, tombstones refuse) and `trace_pepper_mismatch` is True (a purge answers `trace_pepper_mismatch`).
+        purge would find nothing and report success, and the backfill would stamp digests under the wrong salt for
+        good. The store keeps a fingerprint of its pepper (`pepper_fingerprint`, one `trace_meta` row, never the pepper
+        or a salt) and compares it when it opens. A store without one (older, or fresh) is verified through one stored
+        digest row and then gets the fingerprint; with no verifiable row and a purge ledger that already has rows it
+        fails closed (see `pepper_verdict`). On a mismatch the store is trace-unready: `trace_salt` is None (no rows are
+        written, tombstones refuse, no digest is backfilled) and `trace_pepper_mismatch` is True (a purge answers
+        `trace_pepper_mismatch`).
         """
+        self.trace_pepper_mismatch = False
+        if self.trace_salt is None or self._trace_fingerprint is None:
+            return
+        c = self._get_conn()
+        found = c.execute("SELECT value FROM trace_meta WHERE name = ?", (PEPPER_CHECK_NAME,)).fetchone()
+        stored = found[0] if found else None
+        row_matches = None
+        ledger_rows = False
+        if stored is None:
+            row_matches = self._stored_digest_matches_salt()
+            if row_matches is None:
+                ledger_rows = c.execute("SELECT 1 FROM trace_purged LIMIT 1").fetchone() is not None
+        ok, write = pepper_verdict(
+            stored=stored, current=self._trace_fingerprint, row_matches=row_matches, ledger_rows=ledger_rows
+        )
+        if write:
+            c.execute("INSERT OR IGNORE INTO trace_meta (name, value) VALUES (?, ?)", (PEPPER_CHECK_NAME, self._trace_fingerprint))
+            c.commit()
+            # Another worker may have written its own first: the stored value decides, whoever got there first.
+            winner = c.execute("SELECT value FROM trace_meta WHERE name = ?", (PEPPER_CHECK_NAME,)).fetchone()
+            ok = winner is not None and winner[0] == self._trace_fingerprint
+        if not ok:
+            self.trace_pepper_mismatch = True
+            self.trace_salt = None
+            logger.warning(
+                "%s does not match this trace log (a rotated or wrong pepper, or a store whose pepper cannot be "
+                "verified): trace is disabled for this store until the original pepper is restored (scope %s)",
+                PEPPER_ENV,
+                self.trace_scope or "local",
+            )
+
+    def _stored_digest_matches_salt(self) -> Optional[bool]:
+        """Whether one stored key digest recomputes from its name under the current salt; None when no row can tell."""
         from bilinc.core.trace import stored_digest_matches_salt
 
-        self.trace_pepper_mismatch = False
-        if self.trace_salt is None:
-            return
         c = self._get_conn()
         row = c.execute("SELECT payload, key_digest, result_key_digests FROM trace_events WHERE key_digest IS NOT NULL LIMIT 1").fetchone()
         if row is None:
@@ -124,19 +169,11 @@ class SQLiteBackend(StorageBackend):
                 "SELECT payload, key_digest, result_key_digests FROM trace_events WHERE result_key_digests IS NOT NULL LIMIT 1"
             ).fetchone()
         if row is None:
-            return
+            return None
         results = json.loads(row["result_key_digests"]) if row["result_key_digests"] else None
-        if stored_digest_matches_salt(json.loads(row["payload"] or "{}"), row["key_digest"], results, self.trace_salt) is False:
-            self.trace_pepper_mismatch = True
-            self.trace_salt = None
-            logger.warning(
-                "%s does not match the key digests stored in the trace log (a rotated or wrong pepper): trace is "
-                "disabled for this store until the original pepper is restored (scope %s)",
-                PEPPER_ENV,
-                self.trace_scope or "local",
-            )
+        return stored_digest_matches_salt(json.loads(row["payload"] or "{}"), row["key_digest"], results, self.trace_salt)
 
-    def _backfill_trace_digests(self) -> int:
+    def _backfill_trace_digests(self, c: "sqlite3.Connection") -> int:
         """Fill `key_digest` / `result_key_digests` of rows stored before those columns existed, in batches.
 
         Runs when the store opens, with the same logic as an insert (`row_key_digests`). Only rows with both columns NULL
@@ -147,7 +184,6 @@ class SQLiteBackend(StorageBackend):
         """
         from bilinc.core.trace import row_key_digests
 
-        c = self._get_conn()
         pending = "key_digest IS NULL AND result_key_digests IS NULL"
         if self.trace_salt is None:
             if not self.trace_pepper_mismatch and self.trace_scope is not None and c.execute(f"SELECT 1 FROM trace_events WHERE {pending} LIMIT 1").fetchone():
@@ -356,11 +392,13 @@ class SQLiteBackend(StorageBackend):
         for column in ("rewritten_at", "cleaned_at"):
             if column not in purged_columns:
                 self._conn.execute(f"ALTER TABLE trace_purged ADD COLUMN {column} REAL")
+        # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
+        self._conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self._conn.commit()
         # Rows stored before the digest columns existed get them now (after the pepper check: a pepper that does not
         # match the stored digests must not stamp new digests over the old data).
         self._check_trace_pepper()
-        self._backfill_trace_digests()
+        self._backfill_trace_digests(self._get_conn())
 
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS claims (
