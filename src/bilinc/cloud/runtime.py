@@ -533,7 +533,14 @@ def _recall_log_item(row: dict[str, Any]) -> dict[str, Any]:
             continue
         if item.get("purged"):
             results.append(
-                {"key": None, "entry_version": None, "rank": item.get("rank"), "score": item.get("score"), "purged": True}
+                {
+                    "key": None,
+                    "entry_version": None,
+                    "rank": item.get("rank"),
+                    "score": item.get("score"),
+                    "claim_status": None,
+                    "purged": True,
+                }
             )
         else:
             results.append(
