@@ -255,8 +255,8 @@ class SQLiteBackend(StorageBackend):
         )
         self._conn.commit()
 
-        # Keys purged from the trace log, by keyed digest only (spec 12): every writer and every seal checks it. Rows
-        # are permanent; `rewritten_at` is stamped when the key is written again (NULL while the purge is the last
+        # Keys purged from the trace log, by keyed digest only (spec 12): every writer and every seal checks it. A row
+        # stays once a purge has happened (only removed to undo a mark whose purge failed with the key alive); `rewritten_at` is stamped when the key is written again (NULL while the purge is the last
         # word), `cleaned_at` once the tombstone of the rows written before the purge has finished (NULL until then).
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS trace_purged ("
@@ -1181,9 +1181,15 @@ class SQLiteBackend(StorageBackend):
         until_at: Optional[float] = None,
         limit: Optional[int] = None,
         newest_first: bool = False,
+        ids: Optional[List[str]] = None,
     ) -> List[dict]:
+        if ids is not None and not ids:
+            return []
         clauses: list[str] = []
         params: list[object] = []
+        if ids is not None:
+            clauses.append(f"id IN ({', '.join('?' for _ in ids)})")
+            params.extend(ids)
         if kind is not None:
             clauses.append("kind = ?")
             params.append(kind)
@@ -1353,8 +1359,8 @@ class SQLiteBackend(StorageBackend):
             for row in self._rows_naming_trace_digest(digest)
         )
 
-    async def mark_trace_purged(self, key: str) -> None:
-        """Record that `key` was purged from the trace log (its digest only).
+    async def mark_trace_purged(self, key: str) -> float:
+        """Record that `key` was purged from the trace log (its digest only); returns the `purged_at` it wrote.
 
         A repeated purge refreshes the time and clears `rewritten_at` and `cleaned_at`: the purge is the last word
         again and its tombstone is unfinished until `mark_trace_cleaned` says otherwise.
@@ -1364,12 +1370,32 @@ class SQLiteBackend(StorageBackend):
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
         c = self._get_conn()
+        purged_at = time.time()
         c.execute(
             "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at) VALUES (?, ?, NULL, NULL) "
             "ON CONFLICT(digest) DO UPDATE SET purged_at = excluded.purged_at, rewritten_at = NULL, cleaned_at = NULL",
-            (key_digest(self.trace_salt, key), time.time()),
+            (key_digest(self.trace_salt, key), purged_at),
         )
         c.commit()
+        return purged_at
+
+    async def restore_trace_purged(self, digest: str, previous: Optional[dict], purged_at: float) -> bool:
+        """Undo a `mark_trace_purged` whose purge did not happen: put the ledger row back the way it was.
+
+        `previous` is the row as `trace_purge_rows` returned it before the mark (None when there was none: the row is
+        deleted). Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never
+        undone. Returns whether the row was restored.
+        """
+        c = self._get_conn()
+        if previous is None:
+            count = c.execute("DELETE FROM trace_purged WHERE digest = ? AND purged_at = ?", (digest, float(purged_at))).rowcount
+        else:
+            count = c.execute(
+                "UPDATE trace_purged SET purged_at = ?, rewritten_at = ?, cleaned_at = ? WHERE digest = ? AND purged_at = ?",
+                (previous["purged_at"], previous["rewritten_at"], previous["cleaned_at"], digest, float(purged_at)),
+            ).rowcount
+        c.commit()
+        return bool(count)
 
     async def mark_trace_rewritten(self, key: str) -> int:
         """The key was written again: rows written from now on keep its name. Returns the ledger rows stamped.

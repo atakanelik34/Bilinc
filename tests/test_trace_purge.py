@@ -154,7 +154,9 @@ async def test_purge_retry_after_a_failed_trace_tombstone_still_clears_the_key(k
     assert retry["purged"]["trace_events"] >= 3  # revise, the recall, and the first purge's own write event
     assert mentions(await raw_rows(backend, kind), key) == []
 
-    # Fully purged now: a third purge is memory_not_found as before.
+    # Fully purged now: a third purge is an idempotent success (the ledger row is the evidence), a never-seen key is not.
+    third = await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
+    assert third["success"] is True and third["removed"] is False and mentions(await raw_rows(backend, kind), key) == []
     with pytest.raises(ValueError, match="memory_not_found"):
-        await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
+        await manager.forget(project_id, key="never-existed", reason="erasure request", purge=True, trace=TRACE)
     await manager.close()

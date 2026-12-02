@@ -397,7 +397,8 @@ class PostgresBackend(StorageBackend):
                     ON trace_events USING GIN (result_key_digests);
             """)
             # Keys purged from the trace log, by keyed digest only (spec 12): every worker's writer and every seal
-            # checks it, so no key name has to be remembered in memory. Rows are permanent; `rewritten_at` is stamped
+            # checks it, so no key name has to be remembered in memory. A row stays once a purge has happened (it is only removed to undo
+            # a mark whose purge failed with the key alive); `rewritten_at` is stamped
             # when the key is written again (NULL while the purge is the last word); `cleaned_at` is stamped once the
             # tombstone of the rows written before the purge has finished (NULL until then).
             await conn.execute("""
@@ -1524,11 +1525,17 @@ class PostgresBackend(StorageBackend):
         until_at: Optional[float] = None,
         limit: Optional[int] = None,
         newest_first: bool = False,
+        ids: Optional[List[str]] = None,
     ) -> List[dict]:
+        if ids is not None and not ids:
+            return []
         if not self._initialized:
             await self.init()
         clauses: list[str] = []
         params: list[object] = []
+        if ids is not None:
+            params.append(list(ids))
+            clauses.append(f"id = ANY(${len(params)}::text[])")
         if kind is not None:
             params.append(kind)
             clauses.append(f"kind = ${len(params)}")
@@ -1619,7 +1626,7 @@ class PostgresBackend(StorageBackend):
         "payload = jsonb_set(jsonb_set(payload, '{key}', to_jsonb($2::text)), '{purged}', 'true'::jsonb), "
         "ref_id = CASE WHEN kind = 'write' THEN $2::text ELSE ref_id END, "
         "key_digest = NULL "
-        "WHERE key_digest = $1::text AND ($3::double precision IS NULL OR at < $3::double precision)"
+        "WHERE key_digest = $1::text AND ($3::double precision IS NULL OR at < $3::double precision) RETURNING id"
     )
     #: Recall rows found by containment in `result_key_digests` (GIN index), which is aligned with `payload->'results'`:
     #: the items at the matching positions get the marker and `purged`, the others are carried over in order, and the
@@ -1631,7 +1638,7 @@ class PostgresBackend(StorageBackend):
         "FROM jsonb_array_elements(payload->'results') WITH ORDINALITY AS results(item, position))), "
         "result_key_digests = array_replace(result_key_digests, $1::text, NULL) "
         "WHERE result_key_digests @> ARRAY[$1::text] "
-        "AND ($3::double precision IS NULL OR at < $3::double precision)"
+        "AND ($3::double precision IS NULL OR at < $3::double precision) RETURNING id"
     )
     #: Whether any row still names the key (the same two index paths as the tombstone, read-only).
     _NAMES_KEY_SQL = (
@@ -1666,9 +1673,10 @@ class PostgresBackend(StorageBackend):
         cutoff = None if before is None else float(before)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                writes = await conn.execute(self._TOMBSTONE_WRITES_SQL, digest, marker, cutoff)
-                recalls = await conn.execute(self._TOMBSTONE_RECALLS_SQL, digest, marker, cutoff)
-        return int(writes.split()[-1]) + int(recalls.split()[-1])
+                writes = await conn.fetch(self._TOMBSTONE_WRITES_SQL, digest, marker, cutoff)
+                recalls = await conn.fetch(self._TOMBSTONE_RECALLS_SQL, digest, marker, cutoff)
+        # A row can name the key in both slots and be touched by both statements: count distinct rows.
+        return len({record["id"] for record in (*writes, *recalls)})
 
     async def has_trace_key(self, key: str) -> bool:
         """Whether any stored trace row still names `key` (read-only; tombstoned rows do not count)."""
@@ -1681,8 +1689,8 @@ class PostgresBackend(StorageBackend):
         async with self.pool.acquire() as conn:
             return bool(await conn.fetchval(self._NAMES_KEY_SQL, key_digest(self.trace_salt, key)))
 
-    async def mark_trace_purged(self, key: str) -> None:
-        """Record that `key` was purged from the trace log (its digest only).
+    async def mark_trace_purged(self, key: str) -> float:
+        """Record that `key` was purged from the trace log (its digest only); returns the `purged_at` it wrote.
 
         A repeated purge refreshes the time and clears `rewritten_at` and `cleaned_at`: the purge is the last word
         again and its tombstone is unfinished until `mark_trace_cleaned` says otherwise.
@@ -1693,13 +1701,41 @@ class PostgresBackend(StorageBackend):
             await self.init()
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
+        purged_at = time.time()
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at) VALUES ($1, $2, NULL, NULL) "
                 "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL, cleaned_at = NULL",
                 key_digest(self.trace_salt, key),
-                time.time(),
+                purged_at,
             )
+        return purged_at
+
+    async def restore_trace_purged(self, digest: str, previous: Optional[dict], purged_at: float) -> bool:
+        """Undo a `mark_trace_purged` whose purge did not happen: put the ledger row back the way it was.
+
+        `previous` is the row as `trace_purge_rows` returned it before the mark (None when there was none: the row is
+        deleted). Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never
+        undone. Returns whether the row was restored.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            if previous is None:
+                result = await conn.execute(
+                    "DELETE FROM trace_purged WHERE digest = $1 AND purged_at = $2", digest, float(purged_at)
+                )
+            else:
+                result = await conn.execute(
+                    "UPDATE trace_purged SET purged_at = $3, rewritten_at = $4, cleaned_at = $5 "
+                    "WHERE digest = $1 AND purged_at = $2",
+                    digest,
+                    float(purged_at),
+                    previous["purged_at"],
+                    previous["rewritten_at"],
+                    previous["cleaned_at"],
+                )
+        return int(result.split()[-1]) > 0
 
     async def mark_trace_rewritten(self, key: str) -> int:
         """The key was written again: rows written from now on keep its name. Returns the ledger rows stamped.

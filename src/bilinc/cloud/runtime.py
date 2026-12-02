@@ -39,7 +39,7 @@ from bilinc.cloud.trace_log import LEDGER_METHODS, PRUNE_MIN_DAYS, TraceRecorder
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
-from bilinc.core.trace import build_recall_event, build_write_event, new_trace_id
+from bilinc.core.trace import build_recall_event, build_write_event, key_digest, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
 from bilinc.storage.sqlite import SQLiteBackend
@@ -1545,10 +1545,10 @@ class ProjectRuntimeManager:
         version: str | None,
         who: dict[str, Any],
         labels: dict[str, str | None],
-    ) -> bool:
+    ) -> str | None:
         """Log a `server_observed` write event after a successful write. Best effort: never raises, never waits.
 
-        Returns whether the row was queued (a full queue, a missing pepper or a build error drops it).
+        Returns the row's id when it was queued, else None (a full queue, a missing pepper or a build error drops it).
 
         The row's `source` is the connection's (the client's own is only `claimed_source`); its `session_id` is the
         connection's, else the caller's, and a differing client value is kept as `claimed_session_id`.
@@ -1557,7 +1557,7 @@ class ProjectRuntimeManager:
             salt = _trace_salt(plane)
             if salt is None:
                 self.trace_recorder.count_drop()  # no pepper: nothing to build, nothing to log per write
-                return False
+                return None
             row = build_write_event(
                 op=op,
                 key=key,
@@ -1569,11 +1569,11 @@ class ProjectRuntimeManager:
                 claimed_session_id=labels["claimed_session_id"],
                 salt=salt,
             )
-            return self.trace_recorder.record(getattr(plane, "backend", None), row)
+            return row["id"] if self.trace_recorder.record(getattr(plane, "backend", None), row) else None
         except Exception as error:
             logger.warning("write trace event could not be built (%s)", type(error).__name__)
             self.trace_recorder.count_drop()
-            return False
+            return None
 
     async def _stamp_trace_rewrite(self, plane: Any, key: str) -> None:
         """A key that was written again keeps its name in the trace rows built from now on: stamp its purge-ledger row.
@@ -1729,7 +1729,8 @@ class ProjectRuntimeManager:
         reviewable. With ``purge`` the key's stored values are also removed
         from the audit trail and from every snapshot of the project, behind a
         PURGE receipt that keeps the hash chain verifiable. A purge also works
-        on a key that was forgotten earlier. It is removal from storage and
+        on a key that was forgotten earlier, and a repeated purge of a purged key answers success again (its purge-ledger row
+        is the evidence), so a retry never turns into ``memory_not_found``. It is removal from storage and
         history, not cryptographic erasure: key names and value hashes remain.
         """
         reason, warnings = _scrub_reason(reason)
@@ -1763,14 +1764,13 @@ class ProjectRuntimeManager:
         if existing is None and not (
             (plane.enable_audit and plane.audit and plane.audit.has_purgeable_rows(key))
             or any(key in _snapshot_entries(payload) for _, payload in snapshot_files)
-            or await self._trace_names_key(plane, key)
+            or await self._trace_knows_key(plane, key)
         ):
-            # Decided read-only, before the ledger is touched: nothing left to purge and no trace row names the key,
-            # so it is really unknown and the permanent ledger does not grow.
+            # Decided read-only, before the ledger is touched: nothing left to purge, no trace row names the key and the
+            # ledger never saw it, so it is really unknown and the permanent ledger does not grow.
             raise ValueError("memory_not_found")
         # The ledger first: from here on every writer and seal scrubs the key's name, whatever happens next.
-        if purge:
-            await self.trace_recorder.mark_purge(plane.backend, key)
+        mark = await self.trace_recorder.mark_purge(plane.backend, key) if purge else None
 
         removed = False
         response: dict[str, Any] = {}
@@ -1799,14 +1799,15 @@ class ProjectRuntimeManager:
             }
             if purge:
                 response["purged"] = await self._purge_key(plane, key, reason, snapshot_files)
+                await self._reassert_purge(plane, key)
         except BaseException:
             if purge:
-                await self._keep_live_key_named(plane, key)
+                await self._settle_failed_purge(plane, key, mark)
             raise
-        recorded = False
+        purge_event_id = None
         if removed or purge:
             # One event per call: a purge supersedes the plain forget it contains.
-            recorded = self._record_write_event(
+            purge_event_id = self._record_write_event(
                 plane,
                 op="purge" if purge else "forget",
                 key=key,
@@ -1817,29 +1818,78 @@ class ProjectRuntimeManager:
         if purge:
             # Land the queue, then tombstone what is stored (raises `trace_cleanup_incomplete` unless both finished).
             # The purge's own write event was stored already tombstoned (the ledger has the key), so it is counted
-            # with the rows the tombstone rewrote, and only when the drain finished: then it is stored.
+            # with the rows the tombstone rewrote, and only when the store really has it (a full queue or a refused
+            # insert drops it).
             trace_rows = await self.trace_recorder.finish_purge(plane.backend, key, timeout=TRACE_DRAIN_TIMEOUT)
-            response["purged"]["trace_events"] = trace_rows + (1 if recorded else 0)
+            stored = await self._trace_event_stored(plane, purge_event_id)
+            response["purged"]["trace_events"] = trace_rows + (1 if stored else 0)
         if warnings:
             response["warnings"] = warnings
         response["state_version"] = state_version(plane)
         return response
 
     @staticmethod
-    async def _trace_names_key(plane: Any, key: str) -> bool:
-        """Whether a stored trace row still names the key (read-only; False on a store without a trace log)."""
-        lookup = getattr(getattr(plane, "backend", None), "has_trace_key", None)
-        return bool(await lookup(key)) if lookup is not None else False
+    async def _trace_knows_key(plane: Any, key: str) -> bool:
+        """Whether the trace log still has evidence of the key (read-only; False on a store without a trace log).
 
-    async def _keep_live_key_named(self, plane: Any, key: str) -> None:
-        """A purge whose removal failed left the key alive: stamp its ledger row so its new trace rows keep the name.
+        A stored row that names it, or its purge-ledger row in any state: a purge whose tombstone has been finished
+        (by the background sweep, say) leaves no row naming the key, and a retry of the 503 must still succeed.
+        """
+        backend = getattr(plane, "backend", None)
+        lookup = getattr(backend, "has_trace_key", None)
+        if lookup is not None and await lookup(key):
+            return True
+        ledger_rows = getattr(backend, "trace_purge_rows", None)
+        salt = getattr(backend, "trace_salt", None)
+        if ledger_rows is None or not isinstance(salt, bytes):
+            return False
+        return bool(await ledger_rows(digests=[key_digest(salt, key)]))
+
+    @staticmethod
+    async def _trace_event_stored(plane: Any, event_id: str | None) -> bool:
+        """Whether the trace event with this id is in the store now. A store that cannot be asked counts it as stored
+        (it was queued and the drain finished); a failed look never fails a purge that already removed the data."""
+        if event_id is None:
+            return False
+        lookup = getattr(getattr(plane, "backend", None), "list_trace_events", None)
+        if lookup is None:
+            return True
+        try:
+            return bool(await lookup(ids=[event_id]))
+        except Exception as error:
+            logger.warning("purge trace event could not be looked up (%s)", type(error).__name__)
+            return True
+
+    async def _reassert_purge(self, plane: Any, key: str) -> None:
+        """The data is removed: record the purge in the ledger once more (stamp and `cleaned_at` cleared).
+
+        A commit of the key on another worker between the first mark and the removal stamps `rewritten_at`; left
+        alone, the purge's own event and every row built after that stamp would keep the name. Re-asserting makes the
+        purge the last word again. If the ledger cannot be written the cleanup is unfinished (retryable: the data is
+        gone and a repeat finds the ledger row as evidence).
+        """
+        mark = getattr(plane.backend, "mark_trace_purged", None)
+        if mark is None or getattr(plane.backend, "trace_salt", None) is None:
+            return
+        try:
+            await mark(key)
+        except Exception as error:
+            # The exception type only: driver messages can quote the key name and logs outlive a purge.
+            logger.warning("trace purge ledger could not be re-asserted after the removal (%s)", type(error).__name__)
+            raise ValueError("trace_cleanup_incomplete") from error
+
+    async def _settle_failed_purge(self, plane: Any, key: str, mark: Any) -> None:
+        """A purge failed. If the key is still alive it was never purged: put the ledger row back exactly as it was
+        (or remove it when there was none), so its history is not tombstoned later by a seal's sweep.
 
         Best effort (never masks the removal's own error). A key that is already gone keeps its purge in force, so
         stragglers are still scrubbed and a retry finishes the job.
         """
+        if mark is None:
+            return
         try:
             if await plane.backend.load(key) is not None:
-                await self._stamp_trace_rewrite(plane, key)
+                await self.trace_recorder.restore_purge(plane.backend, mark)
         except Exception as error:
             logger.warning("trace purge ledger could not be reconciled after a failed purge (%s)", type(error).__name__)
 

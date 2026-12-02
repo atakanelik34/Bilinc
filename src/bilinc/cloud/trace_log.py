@@ -19,9 +19,10 @@ skipped because another worker holds the Postgres seal lock re-arms the timer th
 
 Purges (spec 12) are durable and shared: `mark_purge` records the key's digest in the project's `trace_purged` table
 before anything is removed, and `finish_purge` tombstones what is stored. The writer checks that table before every
-insert and a seal checks it before it hashes, so a row still in flight in any worker never keeps a purged name. Rows
-of the table are permanent: writing the key again only stamps `rewritten_at`, and a row naming the key is scrubbed
-when `rewritten_at` is NULL or the row is older than it (`ledger_scrubs`), so a straggler built before the key came
+insert and a seal checks it before it hashes, so a row still in flight in any worker never keeps a purged name. A
+row of the table stays once a purge has happened (the one case it goes is the undo of a mark whose purge failed with
+the key still alive, see `restore_purge`): writing the key again only stamps `rewritten_at`, and a row naming the key
+is scrubbed when `rewritten_at` is NULL or the row is older than it (`ledger_scrubs`), so a straggler built before the key came
 back is still scrubbed while rows built after it keep the name. A new purge of the key clears the stamp again.
 """
 
@@ -70,6 +71,7 @@ DRAIN_TIMEOUT = 5.0
 #: What a backend must offer for purges to be safe: the ledger writes and reads, and the read-only name lookup.
 LEDGER_METHODS = (
     "mark_trace_purged",
+    "restore_trace_purged",
     "mark_trace_rewritten",
     "trace_purged_digests",
     "has_trace_key",
@@ -474,6 +476,17 @@ class _SealState:
     closing: bool = False
 
 
+@dataclass(frozen=True)
+class PurgeMark:
+    """What `mark_purge` did to the ledger, so a purge that did not happen can be undone exactly."""
+
+    digest: str
+    #: The `purged_at` the mark wrote (the restore only touches a row that still carries it).
+    purged_at: float
+    #: The ledger row as it was before the mark (`{digest, purged_at, rewritten_at, cleaned_at}`), None if there was none.
+    previous: dict[str, Any] | None
+
+
 class TraceRecorder:
     def __init__(
         self,
@@ -571,21 +584,33 @@ class TraceRecorder:
         """Rewrite rows that name a purged key to the tombstone form, just before they are stored (see `scrub_rows`)."""
         return await scrub_rows(backend, batch)
 
-    async def mark_purge(self, backend: Any, key: str) -> bool:
-        """Record the purge in the project's ledger; call it before anything is removed. False when the backend has no trace log.
+    async def mark_purge(self, backend: Any, key: str) -> PurgeMark | None:
+        """Record the purge in the project's ledger; call it before anything is removed. None when the backend has no trace log.
 
         From then on every writer (this process or another worker) stores rows for the key already tombstoned and
-        every seal tombstones what slipped in. A hosted backend that has a trace log but no ledger raises
-        `purge_unsupported` (the purge cannot be made safe); no pepper raises `trace_pepper_unavailable`.
+        every seal tombstones what slipped in. The ledger row as it was is kept in the returned mark, so a purge that
+        then fails with the key still alive can put it back (`restore_purge`). A hosted backend that has a trace log
+        but no ledger raises `purge_unsupported` (the purge cannot be made safe); no pepper raises
+        `trace_pepper_unavailable`.
         """
         if getattr(backend, "tombstone_trace_key", None) is None:
-            return False
-        if getattr(backend, "trace_salt", None) is None:
+            return None
+        salt = getattr(backend, "trace_salt", None)
+        if salt is None:
             raise ValueError("trace_pepper_unavailable")  # no pepper: never touch trace rows with a raw key
         if any(getattr(backend, name, None) is None for name in LEDGER_METHODS):
             raise ValueError("purge_unsupported")
-        await backend.mark_trace_purged(key)
-        return True
+        digest = key_digest(salt, key)
+        existing = await backend.trace_purge_rows(digests=[digest])
+        purged_at = await backend.mark_trace_purged(key)
+        return PurgeMark(digest=digest, purged_at=float(purged_at), previous=dict(existing[0]) if existing else None)
+
+    async def restore_purge(self, backend: Any, mark: PurgeMark) -> bool:
+        """Undo `mark_purge` for a purge that did not happen (the key is still alive): the ledger row goes back exactly as it was.
+
+        Only the row this mark wrote is touched; a purge another worker recorded since stays. Returns whether the row was restored.
+        """
+        return bool(await backend.restore_trace_purged(mark.digest, mark.previous, mark.purged_at))
 
     async def finish_purge(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> int:
         """Drain the queue, then tombstone every stored row naming `key` under the trace lane.
