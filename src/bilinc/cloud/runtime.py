@@ -2059,6 +2059,11 @@ class ProjectRuntimeManager:
         if mark is None:
             return
         try:
+            # A failed removal on SQLite can leave a transaction open on the shared connection, which the ledger write
+            # below would commit: drop it first (the removal is all or nothing, and it did not finish).
+            discard = getattr(plane.backend, "discard_open_transaction", None)
+            if discard is not None:
+                discard()
             if await plane.backend.load(key) is not None:
                 await self.trace_recorder.restore_purge(plane.backend, mark)
         except Exception as error:

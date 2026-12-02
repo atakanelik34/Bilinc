@@ -587,16 +587,34 @@ class SQLiteBackend(StorageBackend):
 
     async def delete(self, key: str) -> bool:
         conn = self._get_conn()
-        conn.execute("DELETE FROM claims WHERE memory_key = ?", (key,))
-        touched = self._entity_ids_for_memory_key(conn, key)
-        conn.execute("DELETE FROM entity_mentions WHERE memory_key = ?", (key,))
-        self._prune_orphan_entities(conn, touched)
-        # Vectors are derived from the value; they go with it, not on the daemon's next pass.
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_embeddings'").fetchone():
-            conn.execute("DELETE FROM memory_embeddings WHERE memory_key = ?", (key,))
-        r = conn.execute("DELETE FROM memories WHERE key = ?", (key,))
-        conn.commit()
+        # Several statements, one transaction: a failure part way (the connection is shared) must not leave the
+        # earlier DELETEs open for the next commit on this connection to make permanent.
+        try:
+            conn.execute("DELETE FROM claims WHERE memory_key = ?", (key,))
+            touched = self._entity_ids_for_memory_key(conn, key)
+            conn.execute("DELETE FROM entity_mentions WHERE memory_key = ?", (key,))
+            self._prune_orphan_entities(conn, touched)
+            # Vectors are derived from the value; they go with it, not on the daemon's next pass.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_embeddings'").fetchone():
+                conn.execute("DELETE FROM memory_embeddings WHERE memory_key = ?", (key,))
+            r = conn.execute("DELETE FROM memories WHERE key = ?", (key,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         return r.rowcount > 0
+
+    def discard_open_transaction(self) -> bool:
+        """Roll back a transaction that a failed call left open on the shared connection; returns whether there was one.
+
+        A defensive call for failure handling, so that the next commit on this connection cannot make half of a
+        failed change permanent.
+        """
+        conn = self._get_conn()
+        if not conn.in_transaction:
+            return False
+        conn.rollback()
+        return True
 
     async def delete_entity_mentions_for_memory_key(self, memory_key: str, prune: bool = True) -> int:
         """Delete a memory's mentions; ``prune=False`` leaves orphaned entities for the caller.

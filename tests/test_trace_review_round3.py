@@ -301,3 +301,43 @@ def test_both_sides_derive_the_project_lock_key_from_the_schema_name(kind):
         postgres_chain_lock.project_mutation_unlock_sql(),
     ):
         assert "current_schema" not in sql and "$1" in sql
+
+
+# --- 5: a SQLite delete that fails part way leaves nothing half done ---
+
+
+def derived_counts(backend, key):
+    conn = backend._get_conn()
+    return {
+        table: conn.execute(f"SELECT count(*) FROM {table} WHERE memory_key = ?", (key,)).fetchone()[0]
+        for table in ("claims", "entity_mentions")
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_failed_delete_leaves_the_claims_mentions_and_embeddings_of_the_key_in_place(tmp_path, monkeypatch):
+    manager = manager_for("sqlite", tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    key = "customer:Jane Doe:note"
+    await manager.commit(project_id, key=key, value="Jane Doe from Berlin works at Acme Corp and prefers email.")
+    backend = (await manager.get_plane(project_id)).backend
+    conn = backend._get_conn()
+    conn.execute("CREATE TABLE IF NOT EXISTS memory_embeddings (memory_key TEXT, vector BLOB)")
+    conn.execute("INSERT INTO memory_embeddings (memory_key, vector) VALUES (?, ?)", (key, b"\x00"))
+    conn.commit()
+    before = derived_counts(backend, key)
+    assert sum(before.values()) > 0
+    conn.execute(
+        "CREATE TRIGGER no_delete BEFORE DELETE ON memories BEGIN SELECT RAISE(ABORT, 'store hiccup'); END"
+    )  # the last DELETE of backend.delete fails
+    conn.commit()
+
+    with pytest.raises(Exception):
+        await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
+
+    assert derived_counts(backend, key) == before  # the earlier DELETEs were rolled back, not left open
+    assert conn.execute("SELECT count(*) FROM memory_embeddings WHERE memory_key = ?", (key,)).fetchone()[0] == 1
+    assert not conn.in_transaction
+    assert await backend.load(key) is not None  # alive, so the purge was undone, not half done
+    assert await backend.trace_purge_rows() == []  # and its ledger row went back (restore) without committing a delete
+    await manager.close()
