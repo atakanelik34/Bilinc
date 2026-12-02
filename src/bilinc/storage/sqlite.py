@@ -244,10 +244,14 @@ class SQLiteBackend(StorageBackend):
         )
         self._conn.commit()
 
-        # Keys purged from the trace log, by keyed digest only (spec 12): every writer and every seal checks it.
+        # Keys purged from the trace log, by keyed digest only (spec 12): every writer and every seal checks it. Rows
+        # are permanent; `rewritten_at` is stamped when the key is written again (NULL while the purge is the last word).
         self._conn.execute(
-            "CREATE TABLE IF NOT EXISTS trace_purged (digest TEXT PRIMARY KEY, purged_at REAL NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS trace_purged ("
+            "digest TEXT PRIMARY KEY, purged_at REAL NOT NULL, rewritten_at REAL)"
         )
+        if "rewritten_at" not in {row[1] for row in self._conn.execute("PRAGMA table_info(trace_purged)")}:
+            self._conn.execute("ALTER TABLE trace_purged ADD COLUMN rewritten_at REAL")
         self._conn.commit()
 
         self._conn.execute("""
@@ -1245,10 +1249,12 @@ class SQLiteBackend(StorageBackend):
             raise
         return deleted
 
-    async def tombstone_trace_key(self, key: str) -> int:
+    async def tombstone_trace_key(self, key: str, before: Optional[float] = None) -> int:
         """Replace a purged key's name in recall results and write events; stored event hashes stay.
 
-        Returns the number of rows rewritten. Write rows also get their `ref_id` (`key@version`) replaced.
+        With `before`, only rows written before that time (`at`) are rewritten: the key was written again then, and
+        its newer rows keep the name. Returns the number of rows rewritten. Write rows also get their `ref_id`
+        (`key@version`) replaced.
         """
         from bilinc.core.trace import tombstone_marker, tombstone_payload
 
@@ -1256,19 +1262,10 @@ class SQLiteBackend(StorageBackend):
         salt = self.trace_salt
         if salt is None:
             raise ValueError("trace_pepper_unavailable")
-        # Payloads are stored with json.dumps (ASCII escapes), so search for the key as JSON text.
-        # Escape the LIKE escape character first, then the wildcards. LIKE only narrows; the exact match
-        # is made on the parsed payload (a key that merely contains this one must not be touched).
-        needle = json.dumps(key)[1:-1]
-        pattern = "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-        rows = c.execute(
-            "SELECT id, kind, payload FROM trace_events WHERE kind IN ('recall', 'write') AND payload LIKE ? ESCAPE '\\'",
-            (pattern,),
-        ).fetchall()
         marker = tombstone_marker(salt, key)
         writes: list[tuple] = []
         recalls: list[tuple] = []
-        for row in rows:
+        for row in self._rows_naming_trace_key(key, before):
             updated, hit = tombstone_payload(json.loads(row["payload"] or "{}"), key, salt)
             if not hit:
                 continue
@@ -1289,39 +1286,80 @@ class SQLiteBackend(StorageBackend):
             raise
         return len(writes) + len(recalls)
 
+    def _rows_naming_trace_key(self, key: str, before: Optional[float] = None) -> list:
+        """Recall and write rows whose payload may still name `key` (only rows older than `before`, when given)."""
+        # Payloads are stored with json.dumps (ASCII escapes), so search for the key as JSON text.
+        # Escape the LIKE escape character first, then the wildcards. LIKE only narrows; the exact match
+        # is made on the parsed payload (a key that merely contains this one must not be touched).
+        needle = json.dumps(key)[1:-1]
+        pattern = "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        sql = "SELECT id, kind, payload FROM trace_events WHERE kind IN ('recall', 'write') AND payload LIKE ? ESCAPE '\\'"
+        params: list = [pattern]
+        if before is not None:
+            sql += " AND at < ?"
+            params.append(float(before))
+        return self._get_conn().execute(sql, params).fetchall()
+
+    async def has_trace_key(self, key: str) -> bool:
+        """Whether any stored trace row still names `key` (read-only; tombstoned rows do not count)."""
+        from bilinc.core.trace import tombstone_payload
+
+        salt = self.trace_salt
+        if salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        return any(
+            tombstone_payload(json.loads(row["payload"] or "{}"), key, salt)[1]
+            for row in self._rows_naming_trace_key(key)
+        )
+
     async def mark_trace_purged(self, key: str) -> None:
-        """Record that `key` was purged from the trace log (its digest only); repeating it refreshes the time."""
+        """Record that `key` was purged from the trace log (its digest only).
+
+        A repeated purge refreshes the time and clears `rewritten_at`: the purge is the last word again.
+        """
         from bilinc.core.trace import key_digest
 
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
         c = self._get_conn()
         c.execute(
-            "INSERT INTO trace_purged (digest, purged_at) VALUES (?, ?) "
-            "ON CONFLICT(digest) DO UPDATE SET purged_at = excluded.purged_at",
+            "INSERT INTO trace_purged (digest, purged_at, rewritten_at) VALUES (?, ?, NULL) "
+            "ON CONFLICT(digest) DO UPDATE SET purged_at = excluded.purged_at, rewritten_at = NULL",
             (key_digest(self.trace_salt, key), time.time()),
         )
         c.commit()
 
-    async def unmark_trace_purged(self, key: str) -> None:
-        """Forget a key's purge record (the key was written again). A no-op when there is none."""
+    async def mark_trace_rewritten(self, key: str) -> int:
+        """The key was written again: rows written from now on keep its name. Returns the ledger rows stamped.
+
+        One UPDATE. Only the first write after a purge stamps (a later one must not move the stamp forward, or it
+        would scrub this life's earlier rows); a key that was never purged has no row and nothing happens; a row is
+        never deleted.
+        """
         from bilinc.core.trace import key_digest
 
         if self.trace_salt is None:
-            return  # no pepper, so nothing was ever recorded
+            return 0  # no pepper, so nothing was ever recorded
         c = self._get_conn()
-        c.execute("DELETE FROM trace_purged WHERE digest = ?", (key_digest(self.trace_salt, key),))
+        count = c.execute(
+            "UPDATE trace_purged SET rewritten_at = ? WHERE digest = ? AND rewritten_at IS NULL",
+            (time.time(), key_digest(self.trace_salt, key)),
+        ).rowcount
         c.commit()
+        return int(count or 0)
 
-    async def trace_purged_digests(self, digests: List[str]) -> set:
-        """Which of these key digests were purged (in chunks that stay under SQLite's variable limit)."""
-        found: set = set()
+    async def trace_purged_digests(self, digests: List[str]) -> Dict[str, Optional[float]]:
+        """The ledger rows for these key digests as `{digest: rewritten_at or None}` (chunked under SQLite's variable limit)."""
+        found: Dict[str, Optional[float]] = {}
         wanted = list(digests)
         c = self._get_conn()
         for start in range(0, len(wanted), self._TRACE_STAMP_CHUNK):
             chunk = wanted[start : start + self._TRACE_STAMP_CHUNK]
             marks = ", ".join("?" for _ in chunk)
-            found.update(row[0] for row in c.execute(f"SELECT digest FROM trace_purged WHERE digest IN ({marks})", chunk))
+            found.update(
+                (row[0], row[1])
+                for row in c.execute(f"SELECT digest, rewritten_at FROM trace_purged WHERE digest IN ({marks})", chunk)
+            )
         return found
 
     async def list_memory_events(

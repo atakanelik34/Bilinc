@@ -1,11 +1,13 @@
 """The durable purge ledger (`trace_purged`): one table, shared by every worker of a project.
 
-A purge records the key's digest first, then tombstones what is stored. Writers check the table before they insert,
-seals check it before they hash, and a key written again clears its digest, so no in-process memory is needed.
+A purge records the key's digest first, removes the data, then tombstones what is stored. Writers check the table
+before they insert and seals check it before they hash. Rows are permanent: a key written again stamps
+`rewritten_at`, and from then on only rows older than that stamp are scrubbed, so no in-process memory is needed.
 
 SQLite always; the Postgres variants run only when BILINC_TEST_POSTGRES_DSN is set.
 """
 
+import logging
 import os
 import time
 import uuid
@@ -13,6 +15,7 @@ from uuid import uuid4
 
 import pytest
 
+from bilinc.cloud import runtime as runtime_module
 from bilinc.cloud.runtime import ProjectRuntimeManager
 from bilinc.cloud.trace_log import TraceRecorder, seal_pending, verify_trace_seal
 from bilinc.core.trace import build_recall_event, build_write_event, canonical_event_hash, key_digest, tombstone_marker
@@ -61,9 +64,9 @@ async def purged_rows(kind, backend):
     """Everything the ledger holds, as text: every column of every row."""
     if kind == "postgres":
         async with backend.pool.acquire() as conn:
-            records = await conn.fetch("SELECT digest, purged_at FROM trace_purged")
+            records = await conn.fetch("SELECT digest, purged_at, rewritten_at FROM trace_purged")
         return [tuple(r) for r in records]
-    return [tuple(r) for r in backend._get_conn().execute("SELECT digest, purged_at FROM trace_purged").fetchall()]
+    return [tuple(r) for r in backend._get_conn().execute("SELECT digest, purged_at, rewritten_at FROM trace_purged").fetchall()]
 
 
 async def stored_text(kind, backend):
@@ -95,7 +98,7 @@ def manager_for(kind, tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_the_ledger_stores_digests_only_and_answers_a_batch_in_one_lookup(kind, tmp_path):
+async def test_the_ledger_stores_digests_only_is_permanent_and_answers_a_batch_in_one_lookup(kind, tmp_path):
     backend = await open_backend(kind, tmp_path)
     salt = backend.trace_salt
     await backend.mark_trace_purged(KEY)
@@ -104,14 +107,85 @@ async def test_the_ledger_stores_digests_only_and_answers_a_batch_in_one_lookup(
     rows = await purged_rows(kind, backend)
     assert [row[0] for row in rows] == [key_digest(salt, KEY)]
     assert KEY not in repr(rows) and "jane" not in repr(rows)
+    assert rows[0][2] is None  # the purge is the last word
     wanted = [key_digest(salt, KEY), key_digest(salt, "other")]
-    assert await backend.trace_purged_digests(wanted) == {key_digest(salt, KEY)}
-    assert await backend.trace_purged_digests([]) == set()
-    assert await backend.trace_purged_digests([key_digest(salt, f"k{i}") for i in range(1500)]) == set()
+    assert await backend.trace_purged_digests(wanted) == {key_digest(salt, KEY): None}
+    assert await backend.trace_purged_digests([]) == {}
+    assert await backend.trace_purged_digests([key_digest(salt, f"k{i}") for i in range(1500)]) == {}
 
-    await backend.unmark_trace_purged(KEY)
-    assert await backend.trace_purged_digests(wanted) == set()
-    await backend.unmark_trace_purged(KEY)  # nothing to clear is fine
+    before = time.time()
+    await backend.mark_trace_rewritten(KEY)  # the key was written again: stamped, never deleted
+    [(digest, purged_at, rewritten_at)] = await purged_rows(kind, backend)
+    assert digest == key_digest(salt, KEY) and rewritten_at >= before
+    assert (await backend.trace_purged_digests(wanted))[key_digest(salt, KEY)] == rewritten_at
+    await backend.mark_trace_rewritten(KEY)  # a later write must not move the stamp forward
+    assert (await purged_rows(kind, backend))[0][2] == rewritten_at
+    await backend.mark_trace_rewritten("never-purged")  # nothing to stamp, and no row is created
+    assert len(await purged_rows(kind, backend)) == 1
+
+    await backend.mark_trace_purged(KEY)  # a new purge of the same key is the last word again
+    [(_, newer_purged_at, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is None and newer_purged_at >= purged_at
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_trace_lookup_by_name_is_read_only_and_ignores_tombstoned_rows(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    assert await backend.has_trace_key(KEY) is False
+    await backend.append_trace_event(recall_row(backend, at=1.0))
+    await backend.append_trace_event(
+        build_write_event(op="revise", key="customer:jane@acme.com:note:2", entry_version="v1", at=2.0, attribution=TRACE, salt=backend.trace_salt)
+    )
+    assert await backend.has_trace_key(KEY) is True
+    assert await backend.has_trace_key("customer:jane") is False  # exact names only
+    assert await backend.has_trace_key(KEY) is True  # looking changed nothing
+    await backend.tombstone_trace_key(KEY)
+    assert await backend.has_trace_key(KEY) is False
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_writer_scrubs_only_rows_older_than_the_rewrite(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    salt = backend.trace_salt
+    recorder = TraceRecorder(seal_interval=3600)
+    await backend.mark_trace_purged(KEY)
+    await backend.mark_trace_rewritten(KEY)
+    now = time.time()
+    older, newer = recall_row(backend, at=now - 60), recall_row(backend, at=now + 60)
+
+    recorder.record(backend, older)
+    recorder.record(backend, newer)
+    assert await recorder.drain(backend) is True
+
+    stored = {r["id"]: r for r in await backend.list_trace_events()}
+    assert stored[older["id"]]["payload"]["results"][0]["key"] == tombstone_marker(salt, KEY)  # a straggler built before
+    assert stored[newer["id"]]["payload"]["results"][0]["key"] == KEY  # built after the key came back
+    assert all(canonical_event_hash(r, salt) == r["event_hash"] for r in stored.values())
+    await recorder.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_seal_scrubs_only_rows_older_than_the_rewrite_and_still_verifies(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    salt = backend.trace_salt
+    await backend.mark_trace_purged(KEY)
+    await backend.mark_trace_rewritten(KEY)
+    now = time.time()
+    older, newer = recall_row(backend, at=now - 60), recall_row(backend, at=now + 60)
+    await backend.append_trace_events([older, newer])  # stored without any check
+
+    seal_id = await seal_pending(backend)
+
+    stored = {r["id"]: r for r in await backend.list_trace_events()}
+    assert stored[older["id"]]["payload"]["results"][0]["key"] == tombstone_marker(salt, KEY)
+    assert stored[newer["id"]]["payload"]["results"][0]["key"] == KEY
+    assert await verify_trace_seal(backend, seal_id) == {"checked": 2, "ok": True, "tombstoned": 1}
     await close_backend(kind, backend)
 
 
@@ -219,9 +293,8 @@ async def test_a_failed_ledger_lookup_fails_the_seal_and_leaves_the_rows_unseale
     await close_backend(kind, backend)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
-async def test_a_purge_marks_the_digest_first_and_a_failed_tombstone_fails_it_before_any_removal(kind, tmp_path, monkeypatch):
+async def seeded(kind, tmp_path, monkeypatch):
+    """A project whose KEY has a commit, a revise (write event) and a recall (recall row) behind it, all stored, none sealed."""
     manager = manager_for(kind, tmp_path, monkeypatch)
     project_id = str(uuid4())
     await manager.commit(project_id, key=KEY, value="private note about the customer")
@@ -229,7 +302,28 @@ async def test_a_purge_marks_the_digest_first_and_a_failed_tombstone_fails_it_be
     await manager.recall(project_id, query="customer note", profile="balanced", trace=TRACE)
     await manager.trace_recorder.drain()
     plane = await manager.get_plane(project_id)
-    backend = plane.backend
+    return manager, project_id, plane, plane.backend
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_purge_of_an_unknown_key_leaves_no_ledger_row(kind, tmp_path, monkeypatch):
+    manager = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")
+    backend = (await manager.get_plane(project_id)).backend
+
+    with pytest.raises(ValueError, match="memory_not_found"):
+        await manager.forget(project_id, key="no-such-key", reason="erasure request", purge=True, trace=TRACE)
+
+    assert await purged_rows(kind, backend) == []  # a rejected request must not grow the permanent ledger
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_failed_tombstone_leaves_the_data_removed_and_a_retry_finishes_it(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     salt = backend.trace_salt
     real = backend.tombstone_trace_key
     calls = []
@@ -242,16 +336,17 @@ async def test_a_purge_marks_the_digest_first_and_a_failed_tombstone_fails_it_be
 
     monkeypatch.setattr(backend, "tombstone_trace_key", failing_once)
 
-    with pytest.raises(RuntimeError, match="store hiccup"):
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
         await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
-    # nothing was removed, so the same call can be sent again
-    assert await backend.load(KEY) is not None
-    assert [row[0] for row in await purged_rows(kind, backend)] == [key_digest(salt, KEY)]  # marked before the failure
+    # the data is already gone; the ledger guarantees writers and seals scrub whatever is left
+    assert await backend.load(KEY) is None
+    assert [row[0] for row in await purged_rows(kind, backend)] == [key_digest(salt, KEY)]
+    assert (await purged_rows(kind, backend))[0][2] is None
 
     retry = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
 
-    assert retry["success"] is True and retry["removed"] is True
-    assert retry["purged"]["trace_events"] >= 3  # revise, the recall and the purge's own event
+    assert retry["success"] is True and retry["removed"] is False
+    assert retry["purged"]["trace_events"] >= 3  # revise, the recall and the first purge's own event
     assert "trace_pending" not in retry["purged"]
     assert KEY not in await stored_text(kind, backend)
     await manager.close()
@@ -259,18 +354,135 @@ async def test_a_purge_marks_the_digest_first_and_a_failed_tombstone_fails_it_be
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_key_written_again_clears_its_digest_and_keeps_its_name_in_new_rows(kind, tmp_path, monkeypatch):
-    manager = manager_for(kind, tmp_path, monkeypatch)
-    project_id = str(uuid4())
-    await manager.commit(project_id, key=KEY, value="private note")
-    await manager.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
-    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
-    backend = (await manager.get_plane(project_id)).backend
+async def test_a_busy_trace_lane_answers_trace_cleanup_incomplete_and_the_retry_finishes(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    monkeypatch.setattr(runtime_module, "TRACE_DRAIN_TIMEOUT", 0.05)
+    lane = manager.trace_recorder._state(backend).sem
+    await lane.acquire()  # a long seal holds the trace lane
+
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    assert await backend.load(KEY) is None  # removed already, and the answer says the cleanup is unfinished
+    assert (await purged_rows(kind, backend))[0][2] is None  # the purge stays the last word
+    lane.release()
+    assert await manager.trace_recorder.drain(backend) is True
+
+    retry = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    assert retry["success"] is True
+    assert KEY not in await stored_text(kind, backend)
+    assert not lane.locked()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_removal_that_fails_on_a_live_key_keeps_its_new_rows_named(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     salt = backend.trace_salt
-    assert len(await purged_rows(kind, backend)) == 1
+
+    async def broken(name):
+        raise RuntimeError("store hiccup")
+
+    monkeypatch.setattr(plane, "forget", broken)
+    with pytest.raises(RuntimeError, match="store hiccup"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    assert await backend.load(KEY) is not None  # nothing was removed
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is not None, "the key lives on: rows from now on keep its name"
+
+    await manager.revise(project_id, key=KEY, value="still here", trace=TRACE)
+    await manager.recall(project_id, query="still here", profile="balanced", trace=TRACE)
+    await manager.trace_recorder.drain(backend)
+    seal_id = await manager.trace_recorder.seal(backend)  # rows from before the stamp lose the name here, newer ones keep it
+
+    rows = await backend.list_trace_events()
+    named = [r for r in rows if r["kind"] == "write" and r["payload"].get("key") == KEY]
+    assert len(named) == 1 and not named[0]["payload"].get("purged") and named[0]["at"] > rewritten_at
+    assert any(item["key"] == KEY for r in rows if r["kind"] == "recall" and r["at"] > rewritten_at for item in r["payload"]["results"])
+    assert all(canonical_event_hash(r, salt) == r["event_hash"] for r in rows)
+    assert (await verify_trace_seal(backend, seal_id))["ok"] is True
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_removal_that_fails_after_the_key_is_gone_keeps_the_purge_in_force(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+
+    async def broken(name):
+        raise RuntimeError("store hiccup")
+
+    monkeypatch.setattr(backend, "purge_memory_event_payloads", broken)
+    with pytest.raises(RuntimeError, match="store hiccup"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    assert await backend.load(KEY) is None
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is None  # the key is gone: its stragglers are still scrubbed
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_straggler_built_before_the_key_came_back_is_still_scrubbed(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    salt = backend.trace_salt
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    straggler = recall_row(backend, at=time.time())  # a recall that read the key before the purge, still in flight
 
     await manager.commit(project_id, key=KEY, value="a brand new note")  # the same name, new data
-    assert await purged_rows(kind, backend) == []
+    manager.trace_recorder.record(backend, straggler)
+    await manager.recall(project_id, query="brand new note", profile="balanced", trace=TRACE)
+    await manager.trace_recorder.drain(backend)
+
+    stored = {r["id"]: r for r in await backend.list_trace_events()}
+    assert stored[straggler["id"]]["payload"]["results"][0]["key"] == tombstone_marker(salt, KEY)
+    fresh = [r for r in stored.values() if r["kind"] == "recall" and r["at"] > stored[straggler["id"]]["at"] and r["id"] != straggler["id"]]
+    assert any(item["key"] == KEY for r in fresh for item in r["payload"]["results"])  # new rows keep the name
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_purge_event_still_queued_when_the_purge_gives_up_is_scrubbed_after_an_immediate_recommit(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    salt = backend.trace_salt
+    monkeypatch.setattr(runtime_module, "TRACE_DRAIN_TIMEOUT", 0.05)
+    lane = manager.trace_recorder._state(backend).sem
+    await lane.acquire()
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)  # its own event is queued
+
+    await manager.commit(project_id, key=KEY, value="a brand new note")  # the key is back before the event lands
+    await manager.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
+    lane.release()
+    assert await manager.trace_recorder.drain(backend) is True
+
+    marker = tombstone_marker(salt, KEY)
+    writes = [r for r in await backend.list_trace_events() if r["kind"] == "write"]
+    assert "purge" in [r["payload"]["op"] for r in writes if r["payload"].get("key") == marker]  # the straggler: scrubbed
+    assert not any(r["payload"]["op"] == "purge" and r["payload"].get("key") == KEY for r in writes)
+
+    seal_id = await manager.trace_recorder.seal(backend)  # the unfinished cleanup is finished by the next seal
+    writes = [r for r in await backend.list_trace_events() if r["kind"] == "write"]
+    assert [r["payload"]["op"] for r in writes if r["payload"].get("key") == KEY] == ["revise"]  # only the new life's
+    assert (await verify_trace_seal(backend, seal_id))["ok"] is True
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_key_written_again_stamps_the_ledger_and_keeps_its_name_in_new_rows(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    salt = backend.trace_salt
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is None
+
+    await manager.commit(project_id, key=KEY, value="a brand new note")  # the same name, new data
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is not None  # stamped, the row stays
     await manager.recall(project_id, query="brand new note", profile="balanced", trace=TRACE)
     await manager.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
     await manager.confirm(project_id, key=KEY, trace=TRACE)
@@ -281,17 +493,19 @@ async def test_a_key_written_again_clears_its_digest_and_keeps_its_name_in_new_r
     new_writes = [r for r in rows if r["kind"] == "write" and r["payload"].get("key") == KEY]
     assert {r["payload"]["op"] for r in new_writes} == {"revise", "confirm"}
     assert not any(r["payload"].get("purged") for r in new_writes)
-    recalls = [r for r in rows if r["kind"] == "recall" and r["at"] > new_writes[0]["at"] - 5]
-    assert any(item["key"] == KEY for r in recalls for item in r["payload"]["results"])
     old = [r for r in rows if r["kind"] == "write" and r["payload"].get("key") == marker]
     assert len(old) == 2  # the first revise and the purge's own event stay tombstoned
     assert all(canonical_event_hash(r, salt) == r["event_hash"] for r in rows)
+
+    await manager.forget(project_id, key=KEY, reason="again", purge=True, trace=TRACE)  # a second purge scrubs it all
+    assert (await purged_rows(kind, backend))[0][2] is None
+    assert KEY not in await stored_text(kind, backend)
     await manager.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_confirm_and_revise_clear_the_digest_before_they_write(kind, tmp_path, monkeypatch):
+async def test_confirm_and_revise_stamp_the_ledger_after_they_write(kind, tmp_path, monkeypatch):
     manager = manager_for(kind, tmp_path, monkeypatch)
     project_id = str(uuid4())
     await manager.commit(project_id, key=KEY, value="private note")
@@ -299,21 +513,24 @@ async def test_confirm_and_revise_clear_the_digest_before_they_write(kind, tmp_p
     await backend.mark_trace_purged(KEY)  # as if a purge on another worker had just been recorded
 
     await manager.confirm(project_id, key=KEY, trace=TRACE)
-    assert await purged_rows(kind, backend) == []
+    [(_, _, stamped)] = await purged_rows(kind, backend)
+    assert stamped is not None
 
     await backend.mark_trace_purged(KEY)
     await manager.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
-    assert await purged_rows(kind, backend) == []
+    [(_, _, stamped)] = await purged_rows(kind, backend)
+    assert stamped is not None
     await manager.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_revise_of_a_missing_key_leaves_the_digest_alone(kind, tmp_path, monkeypatch):
+async def test_a_write_that_fails_leaves_the_ledger_alone(kind, tmp_path, monkeypatch):
     manager = manager_for(kind, tmp_path, monkeypatch)
     project_id = str(uuid4())
     await manager.commit(project_id, key="seed", value="v")
-    backend = (await manager.get_plane(project_id)).backend
+    plane = await manager.get_plane(project_id)
+    backend = plane.backend
     await backend.mark_trace_purged(KEY)
 
     with pytest.raises(ValueError, match="memory_not_found"):
@@ -321,7 +538,65 @@ async def test_a_revise_of_a_missing_key_leaves_the_digest_alone(kind, tmp_path,
     with pytest.raises(ValueError, match="memory_not_found"):
         await manager.confirm(project_id, key=KEY, trace=TRACE)
 
-    assert len(await purged_rows(kind, backend)) == 1  # nothing was written, so the protection stays
+    async def failing(**kwargs):
+        raise RuntimeError("store hiccup")
+
+    monkeypatch.setattr(plane, "commit_with_agm_async", failing)
+    with pytest.raises(RuntimeError, match="store hiccup"):
+        await manager.commit(project_id, key=KEY, value="x")
+
+    [(_, _, stamped)] = await purged_rows(kind, backend)
+    assert stamped is None  # nothing was written, so the protection stays whole
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_ledger_error_after_a_successful_write_is_counted_and_never_fails_the_write(kind, tmp_path, monkeypatch, caplog):
+    manager = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    backend = (await manager.get_plane(project_id)).backend
+
+    async def broken(key):
+        raise RuntimeError("DETAIL " + key)
+
+    monkeypatch.setattr(backend, "mark_trace_rewritten", broken)
+    with caplog.at_level(logging.DEBUG, logger="bilinc.cloud.runtime"):
+        committed = await manager.commit(project_id, key=KEY, value="private note")
+        revised = await manager.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
+        confirmed = await manager.confirm(project_id, key=KEY, trace=TRACE)
+
+    assert committed["success"] and revised["success"] and confirmed["success"]
+    assert manager.trace_recorder.ledger_failure_total == 3
+    messages = " ".join(r.getMessage() for r in caplog.records if r.name == "bilinc.cloud.runtime")
+    assert "RuntimeError" in messages and "DETAIL" not in messages and "jane" not in messages
+    assert all(r.exc_info is None for r in caplog.records if r.name == "bilinc.cloud.runtime")
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_purged_trace_events_counts_the_tombstoned_rows_plus_the_purge_event(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)  # revise + recall name the key
+
+    result = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    assert result["purged"]["trace_events"] == 3  # the revise row, the recall row, and the purge's own stored event
+    assert not any(row["payload"].get("key") == KEY for row in await backend.list_trace_events() if row["kind"] == "write")
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_backend_without_the_ledger_refuses_the_purge_before_removing_anything(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    monkeypatch.setattr(type(backend), "mark_trace_rewritten", None)
+
+    with pytest.raises(ValueError, match="purge_unsupported"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    assert await backend.load(KEY) is not None
+    assert await purged_rows(kind, backend) == []
     await manager.close()
 
 
@@ -349,3 +624,11 @@ async def test_after_a_purge_the_ledger_holds_no_key_names_and_every_seal_verifi
         assert (await verify_trace_seal(backend, seal_id))["ok"] is True
     assert await backend.list_trace_events(unsealed_only=True) == []
     await manager.close()
+
+
+def test_the_purge_errors_are_public_with_a_status():
+    from bilinc.cloud.service import _ERROR_STATUS, _PUBLIC_RUNTIME_ERRORS
+
+    assert {"trace_cleanup_incomplete", "purge_unsupported"} <= _PUBLIC_RUNTIME_ERRORS
+    assert _ERROR_STATUS["trace_cleanup_incomplete"] == 503  # retryable: the data is gone, a repeat finishes the tombstone
+    assert _ERROR_STATUS["purge_unsupported"] == 501

@@ -219,6 +219,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "purge_blocked",
         "audit_store_unavailable",
         "trace_pepper_unavailable",
+        "trace_cleanup_incomplete",
     }
 )
 
@@ -236,6 +237,8 @@ _ERROR_STATUS = {
     "purge_blocked": 409,
     "audit_store_unavailable": 503,
     "trace_pepper_unavailable": 503,
+    # forget(purge): the data is removed, the trace tombstone did not finish in time. Retryable: a repeat finishes it.
+    "trace_cleanup_incomplete": 503,
 }
 
 

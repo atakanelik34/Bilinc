@@ -225,8 +225,9 @@ async def test_a_queued_row_is_scrubbed_even_when_the_purge_cannot_wait_for_it(t
 
     async with recorder._state(backend).sem:  # a long seal holds the trace lane
         recorder.record(backend, queued)
-        # neither the drain nor the lane frees up within the timeout: the purge goes ahead; the ledger holds the key
-        assert await recorder.purge_key(backend, KEY, timeout=0.05) == 0
+        # neither the drain nor the lane frees up within the timeout: the purge says so; the ledger holds the key
+        with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+            await recorder.purge_key(backend, KEY, timeout=0.05)
     assert await recorder.drain(backend) is True
 
     [row] = await backend.list_trace_events()
@@ -255,7 +256,8 @@ async def test_a_batch_already_past_the_ledger_check_when_the_lane_times_out_is_
     recorder.record(backend, queued)
     await asyncio.sleep(0.05)  # the writer has taken the row and is inside the hung insert
 
-    assert await recorder.purge_key(backend, KEY, timeout=0.05) == 0  # the lane never freed: nothing stored to rewrite yet
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):  # the lane never freed: nothing stored to rewrite yet
+        await recorder.purge_key(backend, KEY, timeout=0.05)
     gate.set()
     assert await recorder.drain(backend) is True  # the batch lands with the name ...
     [row] = await backend.list_trace_events()
@@ -281,8 +283,9 @@ async def test_a_purge_that_gets_the_lane_rewrites_what_is_stored_and_never_leak
     )
     assert await recorder.purge_key(backend, KEY) == 1
     assert not recorder._state(backend).sem.locked(), "the lane is released again"
-    async with recorder._state(backend).sem:  # a busy lane: the purge waits its timeout, then goes ahead without it
-        assert await recorder.purge_key(backend, KEY, timeout=0.05) == 0
+    async with recorder._state(backend).sem:  # a busy lane: the purge waits its timeout, then says it is unfinished
+        with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+            await recorder.purge_key(backend, KEY, timeout=0.05)
     assert recorder._state(backend).sem.locked() is False
     await recorder.close()
 
@@ -302,27 +305,3 @@ async def test_a_purge_cancelled_while_it_waits_for_the_lane_leaves_the_lane_fre
     sem.release()
     assert sem.locked() is False and sem._value == 1, "no permit was left taken by the cancelled waiter"
     await recorder.close()
-
-
-@pytest.mark.asyncio
-async def test_a_straggler_recorded_after_the_key_came_back_keeps_the_name(tmp_path):
-    """Accepted gap (documented on `_clear_trace_purge`): a recall that read the key before the purge but is recorded
-    after the key was written again shows the key as it is now; everything written before the purge stays tombstoned."""
-    manager = ProjectRuntimeManager(tmp_path)
-    project_id = str(uuid4())
-    await manager.commit(project_id, key=KEY, value="private note")
-    await manager.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
-    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
-    backend = (await manager.get_plane(project_id)).backend
-    salt = backend.trace_salt
-    straggler = build_recall_event(query="q", profile="p", results=[{"key": KEY}], at=time.time(), attribution=None, salt=salt)
-
-    await manager.commit(project_id, key=KEY, value="a brand new note")
-    manager.trace_recorder.record(backend, straggler)
-    await manager.trace_recorder.drain(backend)
-
-    stored = {r["id"]: r for r in await backend.list_trace_events()}
-    assert stored[straggler["id"]]["payload"]["results"][0]["key"] == KEY
-    old = [r for r in stored.values() if r["kind"] == "write" and r["payload"].get("purged")]
-    assert len(old) == 2  # the first revise and the purge's own event stay tombstoned
-    await manager.close()

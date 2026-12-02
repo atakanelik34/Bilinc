@@ -392,13 +392,16 @@ class PostgresBackend(StorageBackend):
                     ON trace_events USING GIN (payload jsonb_path_ops) WHERE kind = 'recall';
             """)
             # Keys purged from the trace log, by keyed digest only (spec 12): every worker's writer and every seal
-            # checks it, so no key name has to be remembered in memory.
+            # checks it, so no key name has to be remembered in memory. Rows are permanent; `rewritten_at` is stamped
+            # when the key is written again (NULL while the purge is the last word).
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS trace_purged (
                     digest TEXT PRIMARY KEY,
-                    purged_at DOUBLE PRECISION NOT NULL
+                    purged_at DOUBLE PRECISION NOT NULL,
+                    rewritten_at DOUBLE PRECISION
                 )
             """)
+            await conn.execute("ALTER TABLE trace_purged ADD COLUMN IF NOT EXISTS rewritten_at DOUBLE PRECISION")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -1588,7 +1591,7 @@ class PostgresBackend(StorageBackend):
         "UPDATE trace_events SET "
         "payload = jsonb_set(jsonb_set(payload, '{key}', to_jsonb($2::text)), '{purged}', 'true'::jsonb), "
         "ref_id = $2::text "
-        "WHERE kind = 'write' AND payload->>'key' = $1::text"
+        "WHERE kind = 'write' AND payload->>'key' = $1::text AND ($3::double precision IS NULL OR at < $3::double precision)"
     )
     #: Recall rows: every `results` item with that key gets the marker and `purged`; the other items are
     #: carried over in order. The containment test in WHERE uses the GIN index.
@@ -1598,13 +1601,22 @@ class PostgresBackend(StorageBackend):
         "THEN item || jsonb_build_object('key', $2::text, 'purged', true) ELSE item END ORDER BY position) "
         "FROM jsonb_array_elements(payload->'results') WITH ORDINALITY AS results(item, position))) "
         "WHERE kind = 'recall' "
-        "AND payload @> jsonb_build_object('results', jsonb_build_array(jsonb_build_object('key', $1::text)))"
+        "AND payload @> jsonb_build_object('results', jsonb_build_array(jsonb_build_object('key', $1::text))) "
+        "AND ($3::double precision IS NULL OR at < $3::double precision)"
+    )
+    #: Whether any row still names the key (the same two index paths as the tombstone, read-only).
+    _NAMES_KEY_SQL = (
+        "SELECT EXISTS (SELECT 1 FROM trace_events WHERE kind = 'write' AND payload->>'key' = $1::text) "
+        "OR EXISTS (SELECT 1 FROM trace_events WHERE kind = 'recall' "
+        "AND payload @> jsonb_build_object('results', jsonb_build_array(jsonb_build_object('key', $1::text))))"
     )
 
-    async def tombstone_trace_key(self, key: str) -> int:
+    async def tombstone_trace_key(self, key: str, before: Optional[float] = None) -> int:
         """Replace a purged key's name in recall results and write events; stored event hashes stay.
 
-        Returns the number of rows rewritten. Write rows also get their `ref_id` (`key@version`) replaced.
+        With `before`, only rows written before that time (`at`) are rewritten: the key was written again then, and
+        its newer rows keep the name. Returns the number of rows rewritten. Write rows also get their `ref_id`
+        (`key@version`) replaced.
         Two set-based UPDATEs in one transaction, both found through an index: the cost does not grow with
         the number of rows that do not name the key, and there is no per-row round trip.
         """
@@ -1615,14 +1627,25 @@ class PostgresBackend(StorageBackend):
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
         marker = tombstone_marker(self.trace_salt, key)
+        cutoff = None if before is None else float(before)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                writes = await conn.execute(self._TOMBSTONE_WRITES_SQL, key, marker)
-                recalls = await conn.execute(self._TOMBSTONE_RECALLS_SQL, key, marker)
+                writes = await conn.execute(self._TOMBSTONE_WRITES_SQL, key, marker, cutoff)
+                recalls = await conn.execute(self._TOMBSTONE_RECALLS_SQL, key, marker, cutoff)
         return int(writes.split()[-1]) + int(recalls.split()[-1])
 
+    async def has_trace_key(self, key: str) -> bool:
+        """Whether any stored trace row still names `key` (read-only; tombstoned rows do not count)."""
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            return bool(await conn.fetchval(self._NAMES_KEY_SQL, key))
+
     async def mark_trace_purged(self, key: str) -> None:
-        """Record that `key` was purged from the trace log (its digest only); repeating it refreshes the time."""
+        """Record that `key` was purged from the trace log (its digest only).
+
+        A repeated purge refreshes the time and clears `rewritten_at`: the purge is the last word again.
+        """
         from bilinc.core.trace import key_digest
 
         if not self._initialized:
@@ -1631,32 +1654,44 @@ class PostgresBackend(StorageBackend):
             raise ValueError("trace_pepper_unavailable")
         async with self.pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO trace_purged (digest, purged_at) VALUES ($1, $2) "
-                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at",
+                "INSERT INTO trace_purged (digest, purged_at, rewritten_at) VALUES ($1, $2, NULL) "
+                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL",
                 key_digest(self.trace_salt, key),
                 time.time(),
             )
 
-    async def unmark_trace_purged(self, key: str) -> None:
-        """Forget a key's purge record (the key was written again). A no-op when there is none."""
+    async def mark_trace_rewritten(self, key: str) -> int:
+        """The key was written again: rows written from now on keep its name. Returns the ledger rows stamped.
+
+        One UPDATE. Only the first write after a purge stamps (a later one must not move the stamp forward, or it
+        would scrub this life's earlier rows); a key that was never purged has no row and nothing happens; a row is
+        never deleted.
+        """
         from bilinc.core.trace import key_digest
 
         if self.trace_salt is None:
-            return  # no pepper, so nothing was ever recorded
+            return 0  # no pepper, so nothing was ever recorded
         if not self._initialized:
             await self.init()
         async with self.pool.acquire() as conn:
-            await conn.execute("DELETE FROM trace_purged WHERE digest = $1", key_digest(self.trace_salt, key))
+            result = await conn.execute(
+                "UPDATE trace_purged SET rewritten_at = $2 WHERE digest = $1 AND rewritten_at IS NULL",
+                key_digest(self.trace_salt, key),
+                time.time(),
+            )
+        return int(result.split()[-1])
 
-    async def trace_purged_digests(self, digests: List[str]) -> set:
-        """Which of these key digests were purged: one query for the whole list."""
+    async def trace_purged_digests(self, digests: List[str]) -> Dict[str, Optional[float]]:
+        """The ledger rows for these key digests as `{digest: rewritten_at or None}`: one query for the whole list."""
         if not digests:
-            return set()
+            return {}
         if not self._initialized:
             await self.init()
         async with self.pool.acquire() as conn:
-            records = await conn.fetch("SELECT digest FROM trace_purged WHERE digest = ANY($1::text[])", list(digests))
-        return {record["digest"] for record in records}
+            records = await conn.fetch(
+                "SELECT digest, rewritten_at FROM trace_purged WHERE digest = ANY($1::text[])", list(digests)
+            )
+        return {record["digest"]: record["rewritten_at"] for record in records}
 
     async def delete_claims_for_memory_key(self, memory_key: str) -> int:
         if not self._initialized:

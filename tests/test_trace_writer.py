@@ -4,6 +4,7 @@ SQLite always; the Postgres variants run only when BILINC_TEST_POSTGRES_DSN is s
 """
 
 import asyncio
+import logging
 import os
 import time
 import uuid
@@ -491,9 +492,39 @@ async def test_a_cancel_inside_the_trace_phases_of_a_plane_close_still_terminate
 
 
 @pytest.mark.asyncio
-async def test_a_slow_final_seal_in_a_plane_close_is_waited_for_only_until_the_budget_and_never_cancelled(tmp_path):
+async def test_the_final_seal_of_a_plane_close_is_waited_for_before_the_pool_closes(tmp_path):
     manager = ProjectRuntimeManager(tmp_path)
-    manager._close_timeout = 0.3  # trace phases get a third of it
+    manager._close_timeout = 1.2  # the drain/seal phase budget is 0.4 s; the storage-close budget (1.2 s) takes a 0.45 s seal
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")
+    plane = await manager.get_plane(project_id)
+    backend = plane.backend
+    manager.trace_recorder.record(backend, row(backend, 1.0))
+    await manager.trace_recorder.drain(backend)
+    events = []
+    real_append, real_close = backend.append_memory_event, backend.close
+
+    async def slow_append(**kwargs):
+        await asyncio.sleep(0.45)
+        events.append("seal appended")
+        return await real_append(**kwargs)
+
+    async def recording_close():
+        events.append("pool closed")
+        return await real_close()
+
+    backend.append_memory_event = slow_append
+    backend.close = recording_close
+
+    await manager._close_plane(plane)
+
+    assert events == ["seal appended", "pool closed"], "the pool is closed only after the final seal finished"
+
+
+@pytest.mark.asyncio
+async def test_a_final_seal_that_outlasts_the_close_budget_is_not_cancelled_by_the_wait_and_the_close_says_so(tmp_path, caplog):
+    manager = ProjectRuntimeManager(tmp_path)
+    manager._close_timeout = 0.3
     project_id = str(uuid4())
     await manager.commit(project_id, key="seed", value="v")
     plane = await manager.get_plane(project_id)
@@ -515,12 +546,14 @@ async def test_a_slow_final_seal_in_a_plane_close_is_waited_for_only_until_the_b
     backend.append_memory_event = slow_append
 
     started = asyncio.get_running_loop().time()
-    await manager._close_plane(plane)
-    assert asyncio.get_running_loop().time() - started < 2, "the close stopped waiting at the budget"
+    with caplog.at_level(logging.WARNING, logger="bilinc.cloud.runtime"):
+        await manager._close_plane(plane)
+    assert asyncio.get_running_loop().time() - started < 2, "the close stopped waiting inside its budget"
+    assert any("still running when the plane's pool closed" in r.getMessage() for r in caplog.records)
     gate.set()
     await manager.trace_recorder.drain()
 
-    assert events == ["resumed"], "the seal was left to finish, not cancelled mid-way"
+    assert events == ["resumed"], "waiting ran out; the seal itself was not cancelled by it"
 
 
 async def _record(sink):

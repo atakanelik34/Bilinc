@@ -35,7 +35,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from bilinc.cloud.project_settings import load_project_settings
-from bilinc.cloud.trace_log import PRUNE_MIN_DAYS, TraceRecorder, verify_trace_seal
+from bilinc.cloud.trace_log import LEDGER_METHODS, PRUNE_MIN_DAYS, TraceRecorder, verify_trace_seal
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
@@ -810,13 +810,19 @@ class ProjectRuntimeManager:
     async def _close_plane(self, plane: StatePlane) -> None:
         """Close what a plane holds; never raises. The same routine serves eviction, purge and shutdown.
 
-        A cancellation (``_await_closing`` gives a straggler twice ``_close_timeout``) landing in any phase still
-        terminates the pool and closes the audit trail before it is let through.
+        The storage close has one budget (``_close_timeout``): the final trace seal is waited for inside it, then the
+        pool is closed with what is left. A seal still running when the pool must close is ended by that close (a
+        graceful close waits for its connections, a terminate does not) and says so in a log line; its rows stay
+        unsealed and join the next seal. A cancellation (``_await_closing`` gives a straggler twice ``_close_timeout``)
+        landing in any phase still terminates the pool and closes the audit trail before it is let through.
         """
         backend = getattr(plane, "backend", None)
         schema = getattr(backend, "schema", None)
+        seal: asyncio.Task | None = None
         try:
-            await self._close_trace(backend)
+            seal = await self._close_trace(backend)
+            deadline = asyncio.get_running_loop().time() + self._close_timeout
+            await self._await_final_seal(seal, deadline)
             if self._indexer is not None and schema:
                 self._indexer.forget_tenant(schema)
             close = getattr(backend, "close", None)
@@ -824,38 +830,56 @@ class ProjectRuntimeManager:
                 try:
                     result = close()
                     if inspect.isawaitable(result):
-                        await asyncio.wait_for(result, self._close_timeout)
+                        await asyncio.wait_for(result, max(0.0, deadline - asyncio.get_running_loop().time()))
                 except Exception as exc:
                     logger.warning("Closing a plane's storage failed: %s", type(exc).__name__)
+                    self._warn_if_seal_running(seal)
                     self._terminate_pool(backend)
+            self._warn_if_seal_running(seal)
             await self._close_audit(plane)
             if self._indexer is not None and schema:
                 self._indexer.forget_tenant(schema)  # a pass still running may have written leftovers meanwhile
         except asyncio.CancelledError:
+            self._warn_if_seal_running(seal)
             self._terminate_pool(backend)
             await self._close_audit(plane)  # best effort, then let the cancellation through
             if self._indexer is not None and schema:
                 self._indexer.forget_tenant(schema)
             raise
 
-    async def _close_trace(self, backend: Any) -> None:
-        """Land this store's pending trace writes and seal them, in a combined budget well under ``_close_timeout``.
+    async def _close_trace(self, backend: Any) -> asyncio.Task | None:
+        """Land this store's pending trace writes (within a third of the close timeout, at most ``TRACE_CLOSE_PHASE_TIMEOUT``), then start the final seal.
 
-        The drain and the final seal get a third of the close timeout each (at most ``TRACE_CLOSE_PHASE_TIMEOUT``),
-        so the storage close that follows always has time left before ``_await_closing`` cancels the whole close.
+        Returns the tracked final-seal task; ``_close_plane`` waits for it inside the storage-close budget.
         """
         budget = min(TRACE_CLOSE_PHASE_TIMEOUT, self._close_timeout / 3)
-        if not await self.trace_recorder.drain(backend, timeout=budget):
-            # What is still queued must not be written onto the pool that is about to close: count it as dropped.
-            dropped = self.trace_recorder.abandon(backend)
-            logger.warning("Pending trace writes did not finish before the plane closed (%d dropped)", dropped)
         try:
-            # Waiting stops at the budget; the seal itself is never cancelled (not between its ledger append and its stamps).
-            if not await self.trace_recorder.seal_and_release_within(backend, budget):
-                logger.warning("Final trace seal still running when the plane closed; it is left to finish")
+            if not await self.trace_recorder.drain(backend, timeout=budget):
+                # What is still queued must not be written onto the pool that is about to close: count it as dropped.
+                dropped = self.trace_recorder.abandon(backend)
+                logger.warning("Pending trace writes did not finish before the plane closed (%d dropped)", dropped)
+            return self.trace_recorder.start_final_seal(backend)
         except Exception as error:
             # The exception type only: driver messages can quote rows (key names) and logs outlive a purge.
-            logger.warning("Final trace seal did not finish before the plane closed (%s)", type(error).__name__)
+            logger.warning("Final trace seal could not start before the plane closed (%s)", type(error).__name__)
+            return None
+
+    async def _await_final_seal(self, seal: asyncio.Task | None, deadline: float) -> None:
+        """Wait for the final seal until half of what is left of the storage-close budget has gone; the pool close gets the rest."""
+        if seal is None:
+            return
+        loop = asyncio.get_running_loop()
+        done, _ = await asyncio.wait({seal}, timeout=max(0.0, (deadline - loop.time()) / 2))
+        if done and not seal.cancelled() and seal.exception() is not None:
+            # The exception type only: driver messages can quote rows (key names) and logs outlive a purge.
+            logger.warning("Final trace seal did not finish before the plane closed (%s)", type(seal.exception()).__name__)
+
+    @staticmethod
+    def _warn_if_seal_running(seal: asyncio.Task | None) -> None:
+        if seal is not None and not seal.done():
+            logger.warning(
+                "Final trace seal was still running when the plane's pool closed; its rows stay unsealed for the next seal"
+            )
 
     @staticmethod
     async def _close_audit(plane: StatePlane) -> None:
@@ -966,7 +990,6 @@ class ProjectRuntimeManager:
                 raise ValueError("invalid_request")
             if await plane.backend.load(key) is not None:
                 raise ValueError("memory_exists")
-        await self._clear_trace_purge(plane, key)  # the key is written again: its new rows keep the name
         result = await plane.commit_with_agm_async(
             key=key,
             value=value,
@@ -985,6 +1008,8 @@ class ProjectRuntimeManager:
             ttl=ttl,
         )
         success = bool(getattr(result, "success", False))
+        if success:
+            await self._stamp_trace_rewrite(plane, key)  # the key is written again: its new rows keep the name
         response = {
             "success": success,
             "operation": getattr(getattr(result, "operation", None), "value", None),
@@ -1412,7 +1437,6 @@ class ProjectRuntimeManager:
 
         previous_state = previous.to_dict()
         self._assert_expected_version(previous_state, expected_version)
-        await self._clear_trace_purge(plane, key)
         response = await self._revise_loaded(
             plane,
             key=key,
@@ -1422,6 +1446,8 @@ class ProjectRuntimeManager:
             strategy=strategy,
             audit_metadata={"reason": scan.reason, **_provenance(labels)},
         )
+        if response.get("success"):
+            await self._stamp_trace_rewrite(plane, key)  # before the write event is built: its row keeps the name
         # A revision the AGM engine refused, or one that left the entry as it was, is not a write.
         if response.get("success") and response.get("entry_version") != entry_version(previous_state):
             self._record_write_event(
@@ -1466,7 +1492,6 @@ class ProjectRuntimeManager:
 
         previous_state = previous.to_dict()
         self._assert_expected_version(previous_state, expected_version)
-        await self._clear_trace_purge(plane, key)
 
         next_state = dict(previous_state)
         next_state["updated_at"] = time.time()
@@ -1499,6 +1524,7 @@ class ProjectRuntimeManager:
             "entry_version": entry_version(saved_state),
             "state_version": state_version(plane),
         }
+        await self._stamp_trace_rewrite(plane, key)  # before the write event is built: its row keeps the name
         self._record_write_event(
             plane, op="confirm", key=key, version=response["entry_version"], who=who, labels=labels
         )
@@ -1545,17 +1571,28 @@ class ProjectRuntimeManager:
             self.trace_recorder.count_drop()
             return False
 
-    @staticmethod
-    async def _clear_trace_purge(plane: Any, key: str) -> None:
-        """A key that is written again stops being a purged name: drop its purge-ledger row BEFORE the write.
+    async def _stamp_trace_rewrite(self, plane: Any, key: str) -> None:
+        """A key that was written again keeps its name in the trace rows built from now on: stamp its purge-ledger row.
 
-        Rows written from now on keep the name. Rows written before the purge were tombstoned by it; a recall that read
-        the key before the purge but is recorded after this write keeps the name too (accepted: it shows the key as it
-        is now). A no-op on stores without the ledger. Raises when the store fails: the write is not made then.
+        Runs after the write succeeded and never fails it: the ledger row is only stamped (never deleted), by one UPDATE
+        that takes effect for the first write after a purge and does nothing for a key that was never purged. If the
+        stamp fails, the error type is logged and counted (`trace_recorder.ledger_failure_total`); the key's new trace
+        rows are then scrubbed as if it were still purged, which only hides names. Rows built before the stamp stay
+        scrubbed, so a straggler of the purge is never revived.
         """
-        unmark = getattr(getattr(plane, "backend", None), "unmark_trace_purged", None)
-        if unmark is not None:
-            await unmark(key)
+        stamp = getattr(getattr(plane, "backend", None), "mark_trace_rewritten", None)
+        if stamp is None:
+            return
+        try:
+            await stamp(key)
+        except Exception as error:
+            self.trace_recorder.ledger_failure_total += 1
+            # The exception type only: driver messages can quote the key name and logs outlive a purge.
+            logger.warning(
+                "trace purge ledger stamp after a write failed (%s; trace_ledger_failure_total=%d)",
+                type(error).__name__,
+                self.trace_recorder.ledger_failure_total,
+            )
 
     async def _revise_loaded(
         self,
@@ -1703,10 +1740,14 @@ class ProjectRuntimeManager:
         ):
             # Refuse before anything changes rather than report a purge the audit trail did not do.
             raise ValueError("purge_unsupported")
-        if purge and hasattr(plane.backend, "tombstone_trace_key") and getattr(plane.backend, "trace_salt", None) is None:
-            # No pepper, so the trace log cannot be tombstoned: refuse before anything changes rather than
-            # leave key names in trace rows (or write them anywhere raw).
-            raise ValueError("trace_pepper_unavailable")
+        if purge and hasattr(plane.backend, "tombstone_trace_key"):
+            if getattr(plane.backend, "trace_salt", None) is None:
+                # No pepper, so the trace log cannot be tombstoned: refuse before anything changes rather than
+                # leave key names in trace rows (or write them anywhere raw).
+                raise ValueError("trace_pepper_unavailable")
+            if any(getattr(plane.backend, name, None) is None for name in LEDGER_METHODS):
+                # Without the durable ledger a purge cannot be made safe for rows in flight: refuse up front.
+                raise ValueError("purge_unsupported")
 
         # Read every snapshot before changing anything, so an unreadable one stops the purge up front.
         snapshot_files = self._snapshot_files(normalized, strict=True) if purge else []
@@ -1715,42 +1756,49 @@ class ProjectRuntimeManager:
             raise ValueError("memory_not_found")
         if existing is not None:
             self._assert_expected_version(existing.to_dict(), expected_version)
-        # Trace first: the key's digest goes into the purge ledger and the stored trace rows are tombstoned before
-        # anything else is removed, so a failure here leaves the key whole and the same call can simply be repeated.
-        trace_rows = await self._purge_trace(plane, key) if purge else 0
         if existing is None and not (
             (plane.enable_audit and plane.audit and plane.audit.has_purgeable_rows(key))
             or any(key in _snapshot_entries(payload) for _, payload in snapshot_files)
-            or trace_rows
+            or await self._trace_names_key(plane, key)
         ):
-            # Nothing left to purge, and no trace row named the key either: the key is really unknown.
+            # Decided read-only, before the ledger is touched: nothing left to purge and no trace row names the key,
+            # so it is really unknown and the permanent ledger does not grow.
             raise ValueError("memory_not_found")
+        # The ledger first: from here on every writer and seal scrubs the key's name, whatever happens next.
+        if purge:
+            await self.trace_recorder.mark_purge(plane.backend, key)
 
         removed = False
-        if existing is not None:
-            removed = await plane.forget(key)
-            if plane.enable_audit and plane.audit:
-                # A second, value-free entry so the reason is auditable without
-                # duplicating the memory payload.
-                plane.audit.log(
-                    OpType.FORGET,
-                    key,
-                    metadata={
-                        "reason": reason,
-                        "origin": "bilinc_cloud",
-                        "deleted": bool(removed),
-                        **_provenance(labels),
-                    },
-                )
+        response: dict[str, Any] = {}
+        try:
+            if existing is not None:
+                removed = await plane.forget(key)
+                if plane.enable_audit and plane.audit:
+                    # A second, value-free entry so the reason is auditable without
+                    # duplicating the memory payload.
+                    plane.audit.log(
+                        OpType.FORGET,
+                        key,
+                        metadata={
+                            "reason": reason,
+                            "origin": "bilinc_cloud",
+                            "deleted": bool(removed),
+                            **_provenance(labels),
+                        },
+                    )
 
-        response: dict[str, Any] = {
-            "success": bool(removed) or purge,
-            "key": key,
-            "removed": bool(removed),
-            "reason_recorded": True,
-        }
-        if purge:
-            response["purged"] = await self._purge_key(plane, key, reason, snapshot_files)
+            response = {
+                "success": bool(removed) or purge,
+                "key": key,
+                "removed": bool(removed),
+                "reason_recorded": True,
+            }
+            if purge:
+                response["purged"] = await self._purge_key(plane, key, reason, snapshot_files)
+        except BaseException:
+            if purge:
+                await self._keep_live_key_named(plane, key)
+            raise
         recorded = False
         if removed or purge:
             # One event per call: a purge supersedes the plain forget it contains.
@@ -1763,23 +1811,33 @@ class ProjectRuntimeManager:
                 labels=labels,
             )
         if purge:
-            # The purge's own write event is stored already tombstoned (the ledger has the key), so it is counted
-            # with the rows the tombstone rewrote. Landed before we answer, so a write of the same key right after the
-            # purge (which clears the ledger row) cannot find it still queued.
-            await self.trace_recorder.drain(plane.backend, timeout=TRACE_DRAIN_TIMEOUT)
+            # Land the queue, then tombstone what is stored (raises `trace_cleanup_incomplete` unless both finished).
+            # The purge's own write event was stored already tombstoned (the ledger has the key), so it is counted
+            # with the rows the tombstone rewrote, and only when the drain finished: then it is stored.
+            trace_rows = await self.trace_recorder.finish_purge(plane.backend, key, timeout=TRACE_DRAIN_TIMEOUT)
             response["purged"]["trace_events"] = trace_rows + (1 if recorded else 0)
         if warnings:
             response["warnings"] = warnings
         response["state_version"] = state_version(plane)
         return response
 
-    async def _purge_trace(self, plane: StatePlane, key: str) -> int:
-        """Record the purge in the project's trace purge ledger, land pending trace writes, tombstone every stored row naming the key.
+    @staticmethod
+    async def _trace_names_key(plane: Any, key: str) -> bool:
+        """Whether a stored trace row still names the key (read-only; False on a store without a trace log)."""
+        lookup = getattr(getattr(plane, "backend", None), "has_trace_key", None)
+        return bool(await lookup(key)) if lookup is not None else False
 
-        Returns the rows rewritten. Writers of every worker check the ledger before they insert, and every seal
-        checks it before it hashes, so rows still in flight elsewhere cannot keep the name (see `TraceRecorder.purge_key`).
+    async def _keep_live_key_named(self, plane: Any, key: str) -> None:
+        """A purge whose removal failed left the key alive: stamp its ledger row so its new trace rows keep the name.
+
+        Best effort (never masks the removal's own error). A key that is already gone keeps its purge in force, so
+        stragglers are still scrubbed and a retry finishes the job.
         """
-        return await self.trace_recorder.purge_key(plane.backend, key, timeout=TRACE_DRAIN_TIMEOUT)
+        try:
+            if await plane.backend.load(key) is not None:
+                await self._stamp_trace_rewrite(plane, key)
+        except Exception as error:
+            logger.warning("trace purge ledger could not be reconciled after a failed purge (%s)", type(error).__name__)
 
     def _snapshot_files(self, project_id: str, *, strict: bool = False) -> list[tuple[Path, dict[str, Any]]]:
         """Load the project's snapshot files.
