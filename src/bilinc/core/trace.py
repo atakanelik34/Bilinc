@@ -332,6 +332,25 @@ def tombstone_payload(payload: dict[str, Any], key: str, salt: bytes) -> tuple[d
     return (out, True) if changed else (payload, False)
 
 
+def named_keys(row: dict[str, Any]) -> list[str]:
+    """The key names a trace row still carries: a write event's `payload.key` and every recall result's `key`.
+
+    Slots already tombstoned (`purged` set) are skipped, so a row with no names left returns an empty list.
+    """
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return []
+    names = []
+    if isinstance(payload.get("key"), str) and not payload.get("purged"):
+        names.append(payload["key"])
+    results = payload.get("results")
+    if isinstance(results, list):
+        names.extend(
+            item["key"] for item in results if isinstance(item, dict) and isinstance(item.get("key"), str) and not item.get("purged")
+        )
+    return names
+
+
 def scrub_purged_keys(row: dict[str, Any], purged: Any, salt: bytes) -> dict[str, Any]:
     """Rewrite a not-yet-stored row so it names no key whose commitment digest is in `purged`.
 

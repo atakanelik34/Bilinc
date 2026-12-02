@@ -145,12 +145,13 @@ async def test_purge_retry_after_a_failed_trace_tombstone_still_clears_the_key(k
 
     with pytest.raises(RuntimeError, match="store hiccup"):
         await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
-    assert mentions(await raw_rows(backend, kind), key)  # the failed purge left key names behind
+    assert mentions(await raw_rows(backend, kind), key)  # the failed purge left key names behind ...
+    assert await backend.load(key) is not None  # ... and removed nothing else, so the call can be repeated
 
     retry = await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
 
-    assert retry["success"] is True and retry["removed"] is False
-    assert retry["purged"]["trace_events"] >= 3  # revise, the recall, and the first purge's write event
+    assert retry["success"] is True and retry["removed"] is True
+    assert retry["purged"]["trace_events"] >= 3  # revise, the recall, and the purge's own write event
     assert mentions(await raw_rows(backend, kind), key) == []
 
     # Fully purged now: a third purge is memory_not_found as before.

@@ -394,7 +394,7 @@ async def test_trace_failure_logs_carry_the_exception_type_only(tmp_path, caplog
 
 
 @pytest.mark.asyncio
-async def test_a_row_recorded_between_abandon_and_the_writer_exiting_is_not_leaked(tmp_path):
+async def test_a_row_recorded_after_abandon_is_dropped_and_counted_without_starting_a_writer(tmp_path):
     backend = SQLiteBackend(str(tmp_path / "gap.db"))
     await backend.init()
     gate = asyncio.Event()
@@ -404,14 +404,34 @@ async def test_a_row_recorded_between_abandon_and_the_writer_exiting_is_not_leak
     await asyncio.sleep(0.05)  # in the hung insert
 
     assert recorder.abandon(backend) == 1
-    recorder.record(backend, row(backend, 2.0, key="gap"))  # the cancelled writer has not exited yet
+    state = recorder._state(backend)
+    assert state.closing is True
+    assert recorder.record(backend, row(backend, 2.0, key="gap")) is False  # the store is closing
+    assert state.writer is None, "no new writer for a closing store"
     await asyncio.sleep(0.05)  # the cancelled writer exits
     gate.set()
     await recorder.seal_and_release(backend)  # what a plane close does after an abandoned drain
 
     assert recorder._queued == 0, "the process-wide queue count does not leak"
-    stored = await backend.list_trace_events()
-    assert len(stored) + recorder.drop_total == 2, "every row is either stored or counted as dropped"
+    assert recorder.drop_total == 2 and await backend.list_trace_events() == []
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_releasing_a_store_cancels_a_writer_that_is_still_alive(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "alive.db"))
+    await backend.init()
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    recorder.record(backend, row(backend, 1.0, key="late"))  # a row that arrives while the final seal runs
+    writer = recorder._state(backend).writer
+    assert writer is not None
+
+    await recorder.seal_and_release(backend)
+    await asyncio.sleep(0)
+
+    assert writer.done(), "no writer outlives the store it writes to"
+    assert recorder.drop_total == 1 and await backend.list_trace_events() == []
+    assert id(backend) not in recorder._seals
     await backend.close()
 
 
@@ -465,6 +485,42 @@ async def test_a_cancel_inside_the_trace_phases_of_a_plane_close_still_terminate
     assert terminated == [True], "the pool is terminated even though the cancel landed inside a trace phase"
     assert audit_closed == [True]
     backend.pool = None
+    if phase == "seal":
+        hung.set()  # the left-running seal finishes
+        await manager.trace_recorder.drain()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_final_seal_in_a_plane_close_is_waited_for_only_until_the_budget_and_never_cancelled(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    manager._close_timeout = 0.3  # trace phases get a third of it
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")
+    plane = await manager.get_plane(project_id)
+    backend = plane.backend
+    manager.trace_recorder.record(backend, row(backend, 1.0))
+    await manager.trace_recorder.drain(backend)
+    gate, events = asyncio.Event(), []
+    real = backend.append_memory_event
+
+    async def slow_append(**kwargs):
+        try:
+            await gate.wait()  # the seal is between deciding to seal and writing the ledger event
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
+        events.append("resumed")
+        return await real(**kwargs)
+
+    backend.append_memory_event = slow_append
+
+    started = asyncio.get_running_loop().time()
+    await manager._close_plane(plane)
+    assert asyncio.get_running_loop().time() - started < 2, "the close stopped waiting at the budget"
+    gate.set()
+    await manager.trace_recorder.drain()
+
+    assert events == ["resumed"], "the seal was left to finish, not cancelled mid-way"
 
 
 async def _record(sink):

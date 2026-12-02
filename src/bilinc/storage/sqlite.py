@@ -244,6 +244,12 @@ class SQLiteBackend(StorageBackend):
         )
         self._conn.commit()
 
+        # Keys purged from the trace log, by keyed digest only (spec 12): every writer and every seal checks it.
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS trace_purged (digest TEXT PRIMARY KEY, purged_at REAL NOT NULL)"
+        )
+        self._conn.commit()
+
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS claims (
                 id TEXT PRIMARY KEY,
@@ -1282,6 +1288,41 @@ class SQLiteBackend(StorageBackend):
             c.rollback()
             raise
         return len(writes) + len(recalls)
+
+    async def mark_trace_purged(self, key: str) -> None:
+        """Record that `key` was purged from the trace log (its digest only); repeating it refreshes the time."""
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        c = self._get_conn()
+        c.execute(
+            "INSERT INTO trace_purged (digest, purged_at) VALUES (?, ?) "
+            "ON CONFLICT(digest) DO UPDATE SET purged_at = excluded.purged_at",
+            (key_digest(self.trace_salt, key), time.time()),
+        )
+        c.commit()
+
+    async def unmark_trace_purged(self, key: str) -> None:
+        """Forget a key's purge record (the key was written again). A no-op when there is none."""
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            return  # no pepper, so nothing was ever recorded
+        c = self._get_conn()
+        c.execute("DELETE FROM trace_purged WHERE digest = ?", (key_digest(self.trace_salt, key),))
+        c.commit()
+
+    async def trace_purged_digests(self, digests: List[str]) -> set:
+        """Which of these key digests were purged (in chunks that stay under SQLite's variable limit)."""
+        found: set = set()
+        wanted = list(digests)
+        c = self._get_conn()
+        for start in range(0, len(wanted), self._TRACE_STAMP_CHUNK):
+            chunk = wanted[start : start + self._TRACE_STAMP_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            found.update(row[0] for row in c.execute(f"SELECT digest FROM trace_purged WHERE digest IN ({marks})", chunk))
+        return found
 
     async def list_memory_events(
         self,

@@ -391,6 +391,14 @@ class PostgresBackend(StorageBackend):
                 CREATE INDEX IF NOT EXISTS idx_trace_events_recall_results
                     ON trace_events USING GIN (payload jsonb_path_ops) WHERE kind = 'recall';
             """)
+            # Keys purged from the trace log, by keyed digest only (spec 12): every worker's writer and every seal
+            # checks it, so no key name has to be remembered in memory.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS trace_purged (
+                    digest TEXT PRIMARY KEY,
+                    purged_at DOUBLE PRECISION NOT NULL
+                )
+            """)
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -1612,6 +1620,43 @@ class PostgresBackend(StorageBackend):
                 writes = await conn.execute(self._TOMBSTONE_WRITES_SQL, key, marker)
                 recalls = await conn.execute(self._TOMBSTONE_RECALLS_SQL, key, marker)
         return int(writes.split()[-1]) + int(recalls.split()[-1])
+
+    async def mark_trace_purged(self, key: str) -> None:
+        """Record that `key` was purged from the trace log (its digest only); repeating it refreshes the time."""
+        from bilinc.core.trace import key_digest
+
+        if not self._initialized:
+            await self.init()
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO trace_purged (digest, purged_at) VALUES ($1, $2) "
+                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at",
+                key_digest(self.trace_salt, key),
+                time.time(),
+            )
+
+    async def unmark_trace_purged(self, key: str) -> None:
+        """Forget a key's purge record (the key was written again). A no-op when there is none."""
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            return  # no pepper, so nothing was ever recorded
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            await conn.execute("DELETE FROM trace_purged WHERE digest = $1", key_digest(self.trace_salt, key))
+
+    async def trace_purged_digests(self, digests: List[str]) -> set:
+        """Which of these key digests were purged: one query for the whole list."""
+        if not digests:
+            return set()
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch("SELECT digest FROM trace_purged WHERE digest = ANY($1::text[])", list(digests))
+        return {record["digest"] for record in records}
 
     async def delete_claims_for_memory_key(self, memory_key: str) -> int:
         if not self._initialized:

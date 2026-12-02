@@ -16,6 +16,10 @@ event, 500 rows or 60 s after the first unsealed write, and once more when a sto
 Sealing runs in background tasks under a per-store lock and never fails or delays a recall; a
 failed seal is counted in `seal_failure_total` and retried, the rows simply stay unsealed. A round
 skipped because another worker holds the Postgres seal lock re-arms the timer the same way.
+
+Purges (spec 12) are durable and shared: `purge_key` records the key's digest in the project's `trace_purged` table
+and tombstones what is stored. The writer checks that table before every insert and a seal checks it before it
+hashes, so a row still in flight in any worker never keeps a purged name. Writing the key again clears its row.
 """
 
 from __future__ import annotations
@@ -24,12 +28,11 @@ import asyncio
 import collections
 import json
 import logging
-import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 from bilinc.core.event_ledger import EventOperation
-from bilinc.core.trace import batch_hash, canonical_event_hash, key_digest, scrub_purged_keys
+from bilinc.core.trace import batch_hash, canonical_event_hash, key_digest, named_keys, scrub_purged_keys
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +64,6 @@ CLOSE_TIMEOUT = 10.0
 WRITE_BATCH = 100
 #: How long `drain` waits by default; callers on a request path must never wait longer.
 DRAIN_TIMEOUT = 5.0
-#: Purged keys remembered per store (by digest) so a row recorded after the purge cannot bring the name back.
-PURGED_TTL = 900.0
-PURGED_MAX = 4096
-#: How long a follow-up tombstone waits for the trace lane (a batch that was in flight when a purge timed out).
-TOMBSTONE_FOLLOWUP_TIMEOUT = 120.0
 
 
 async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int, bool]:
@@ -130,6 +128,7 @@ async def _finish_interrupted_seal(backend: Any) -> tuple[str, int] | None:
     ]
     if len(rest) != missing:
         return None
+    await _tombstone_purged_rows(backend, rest)
     covered = sorted([*stamped, *rest], key=lambda row: (row["at"], row["id"]))
     if (
         covered[0]["id"] != body.get("from_id")
@@ -152,6 +151,7 @@ async def _seal_batch_locked(backend: Any, limit: int) -> tuple[str | None, int]
         rows = await backend.list_trace_events(unsealed_only=True, limit=limit)
         if not rows:
             return finished
+    await _tombstone_purged_rows(backend, rows)  # before the batch is hashed and sealed
     payload = {
         "from_id": rows[0]["id"],
         "to_id": rows[-1]["id"],
@@ -186,6 +186,57 @@ def _event_payload(event: Any) -> dict[str, Any]:
     body = event.payload_json
     body = json.loads(body) if isinstance(body, str) else (body or {})
     return body if isinstance(body, dict) else {}
+
+
+async def _purged_among(backend: Any, rows: list[dict[str, Any]]) -> tuple[set[str], dict[str, str]]:
+    """Which of the key names these rows carry were purged: `(purged digests, digest -> name)`.
+
+    The ledger (`trace_purged`, one table per project) is the only record of a purge, so this works for rows written
+    by any worker. One lookup for the whole list. Raises when the store cannot answer: callers fail closed.
+    """
+    lookup = getattr(backend, "trace_purged_digests", None)
+    salt = getattr(backend, "trace_salt", None)
+    if lookup is None or not isinstance(salt, bytes):
+        return set(), {}
+    names: dict[str, str] = {}
+    for row in rows:
+        for name in named_keys(row):
+            names.setdefault(key_digest(salt, name), name)
+    if not names:
+        return set(), {}
+    return set(await lookup(list(names))), names
+
+
+async def _tombstone_purged_rows(backend: Any, rows: list[dict[str, Any]]) -> None:
+    """Rewrite stored rows that name a purged key before they are sealed (a worker that never saw the purge may have written them).
+
+    The stored `event_hash` commits to the key's digest, not its name, so tombstoning does not change what the seal hashes.
+    """
+    purged, names = await _purged_among(backend, rows)
+    for digest in purged:
+        await backend.tombstone_trace_key(names[digest])
+
+
+async def _acquire(sem: asyncio.Semaphore, timeout: float) -> bool:
+    """Take the semaphore if it frees up within `timeout`; True when held (the caller releases it).
+
+    Not `wait_for(sem.acquire())`: on Python 3.10/3.11 a timeout racing a successful acquire can leave the permit
+    taken with nobody to release it. Here the acquire is its own task, so it either finished (held) or was cancelled
+    (not held), and a cancel of the caller while it waits cannot strand a permit either.
+    """
+    task = asyncio.ensure_future(sem.acquire())
+    try:
+        await asyncio.wait({task}, timeout=max(0.0, timeout))
+    except BaseException:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if not task.cancelled() and task.exception() is None:
+            sem.release()
+        raise
+    if not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    return not task.cancelled() and task.exception() is None
 
 
 def _prune_chunks(batches: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -359,13 +410,8 @@ class _SealState:
     enqueued: int = 0
     done: int = 0
     waiters: list = field(default_factory=list)
-    #: `key_digest` -> monotonic time of a purge done in this process; bounded by PURGED_TTL and PURGED_MAX.
-    purged: dict = field(default_factory=dict)
-    #: `key_digest` -> wall time the key was written again (commit/revise/confirm) after its purge. Only rows built
-    #: before that time are scrubbed for the digest; always a subset of `purged`.
-    rewritten: dict = field(default_factory=dict)
-    #: Follow-up tombstones waiting for the lane; cancelled when the store's rows are abandoned or it closes.
-    followups: set = field(default_factory=set)
+    #: Set once the store's rows were abandoned or it is closing: new rows are dropped (and counted), no writer starts.
+    closing: bool = False
 
 
 class TraceRecorder:
@@ -393,19 +439,23 @@ class TraceRecorder:
         # Strong references to seal tasks: the event loop keeps only weak ones to running tasks.
         self._tasks: dict[asyncio.Task, Any] = {}
 
-    def record(self, backend: Any, row: dict[str, Any]) -> None:
-        """Queue the row for the store's writer and return at once; never awaits the store. A full queue drops and counts the row."""
+    def record(self, backend: Any, row: dict[str, Any]) -> bool:
+        """Queue the row for the store's writer and return at once; never awaits the store.
+
+        A full queue, or a store that is closing, drops and counts the row. Returns whether it was queued.
+        """
         if backend is None or not hasattr(backend, "append_trace_event"):
-            return
+            return False
         state = self._state(backend)
-        if len(state.queue) >= self.max_queue or self._queued >= self.max_total:
+        if state.closing or len(state.queue) >= self.max_queue or self._queued >= self.max_total:
             self.count_drop()
-            return
+            return False
         state.queue.append(row)
         self._queued += 1
         state.enqueued += 1
         if state.writer is None:
             state.writer = asyncio.get_running_loop().create_task(self._run_writer(state))
+        return True
 
     def count_drop(self, count: int = 1) -> None:
         self.drop_total += count
@@ -417,6 +467,9 @@ class TraceRecorder:
 
     def _forget(self, task: asyncio.Task) -> None:
         self._tasks.pop(task, None)
+        if not task.cancelled() and task.exception() is not None:
+            # Reaped, so a task nobody awaits (a seal left to finish) leaves one line instead of an "unretrieved" warning.
+            logger.warning("trace task failed (%s)", type(task.exception()).__name__)
 
     async def _run_writer(self, state: _SealState) -> None:
         """The store's one writer: take up to WRITE_BATCH queued rows, insert them, repeat until the queue is empty."""
@@ -427,7 +480,18 @@ class TraceRecorder:
                     batch = [state.queue.popleft() for _ in range(min(len(state.queue), WRITE_BATCH))]
                     self._queued -= len(batch)
                     try:
-                        batch = self._scrub(state, batch)
+                        try:
+                            batch = await self._scrub(state.backend, batch)
+                        except Exception as error:
+                            # Cannot tell whether a row names a purged key: storing it could bring a purged name
+                            # back, so the batch is dropped. The exception type only (drivers can quote rows).
+                            self.count_drop(len(batch))
+                            logger.warning(
+                                "trace batch dropped: purge ledger lookup failed (%s; trace_drop_total=%d)",
+                                type(error).__name__,
+                                self.drop_total,
+                            )
+                            continue
                         stored = await self._insert(state.backend, batch)
                         if stored:
                             # Before the batch counts as done, so a drain that returns already sees the seal task / timer.
@@ -438,120 +502,43 @@ class TraceRecorder:
             if state.writer is asyncio.current_task():  # `abandon` may have handed the slot to a newer writer
                 state.writer = None
 
-    def _scrub(self, state: _SealState, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Rewrite rows that name a key purged in this process to the tombstone form, just before they are stored.
-
-        A key that was written again after its purge (`note_rewritten`) is only scrubbed in rows built before that.
-        """
-        salt = getattr(state.backend, "trace_salt", None)
-        if not state.purged or not isinstance(salt, bytes):
-            return batch
-        cutoff = time.monotonic() - PURGED_TTL
-        for digest in [d for d, at in state.purged.items() if at < cutoff]:
-            self._forget_purged(state, digest)
-        if not state.rewritten:
-            return [scrub_purged_keys(row, state.purged, salt) for row in batch]
-        scrubbed = []
-        for row in batch:
-            at = row.get("at")
-            live = {
-                digest: seen
-                for digest, seen in state.purged.items()
-                if digest not in state.rewritten or (isinstance(at, (int, float)) and at < state.rewritten[digest])
-            }
-            scrubbed.append(scrub_purged_keys(row, live, salt))
-        return scrubbed
-
     @staticmethod
-    def _forget_purged(state: _SealState, digest: str) -> None:
-        state.purged.pop(digest, None)
-        state.rewritten.pop(digest, None)
+    async def _scrub(backend: Any, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Rewrite rows that name a purged key to the tombstone form, just before they are stored.
 
-    def note_purged(self, backend: Any, key: str) -> None:
-        """Remember that `key` was purged in this process: rows still to be written are stored tombstoned.
-
-        Closes the race where a recall computed its results before a purge but is recorded after it. Only this
-        process knows; another worker's queued rows are not covered (see `tombstone_key`).
+        The purge ledger is read per batch (one query), so a purge by any worker is seen. A key written again
+        after its purge has no ledger row any more and keeps its name.
         """
-        salt = getattr(backend, "trace_salt", None)
-        if not isinstance(salt, bytes):
-            return
-        state = self._state(backend)
-        digest = key_digest(salt, key)
-        state.rewritten.pop(digest, None)  # a new purge covers every row built so far, whatever a rewrite said
-        state.purged[digest] = time.monotonic()
-        while len(state.purged) > PURGED_MAX:
-            self._forget_purged(state, next(iter(state.purged)))
+        purged, _ = await _purged_among(backend, batch)
+        if not purged:
+            return batch
+        return [scrub_purged_keys(row, purged, backend.trace_salt) for row in batch]
 
-    def note_rewritten(self, backend: Any, key: str) -> None:
-        """Remember that `key` was written again after a purge: rows built from now on keep its name.
+    async def purge_key(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> int:
+        """Record the purge, then tombstone every stored row that names `key`; returns how many rows were rewritten.
 
-        Without this, a recall or write event for the re-created key would be stored tombstoned for the rest of
-        PURGED_TTL. Rows built before this call (a straggler from before the purge) are still scrubbed. Call it
-        before building the row that records the write. A no-op for a key this process has not purged.
-        """
-        salt = getattr(backend, "trace_salt", None)
-        state = self._seals.get(id(backend))
-        if state is None or not state.purged or not isinstance(salt, bytes):
-            return
-        digest = key_digest(salt, key)
-        if digest in state.purged:
-            state.rewritten.setdefault(digest, time.time())  # the first rewrite counts; later ones must not re-scrub rows built after it
-
-    async def tombstone_key(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> tuple[int, bool]:
-        """Land the queued rows, then tombstone every stored row that names `key`; returns `(rows rewritten, pending)`.
-
-        The key is remembered (`note_purged`) while the trace lane is held, so no insert is in flight when the
-        tombstone statement runs and every row written afterwards by this process is rewritten on its way in.
-        If the queue does not drain or the lane stays busy within `timeout`, the purge goes ahead anyway:
-        the remembered key still scrubs whatever is written later. A batch the writer had already scrubbed (it
-        names the key) and is still inserting when the lane timed out would commit after the statement, so in
-        that case a follow-up tombstone waits for the lane and runs again once that batch is stored, and
-        `pending` is True: the trace part of the purge is not finished yet. Not covered: a row queued in ANOTHER
-        worker process (each worker has its own queue), which can still be stored with the name for as long as
-        it takes that worker to write it (seconds, bounded by its drain/seal cadence); a repeated purge of the
-        same key clears it.
+        The digest goes into the project's ledger first, so from then on every writer (this process or another
+        worker) stores rows for the key already tombstoned and every seal tombstones what slipped in. Then the queue
+        is drained (bounded by `timeout`) and the set-based tombstone runs while this store's trace lane is held, so
+        no batch of this process is mid-insert. If the lane stays busy for `timeout` the tombstone runs anyway; a
+        batch that was already past the ledger check can land afterwards with the name, and the next seal removes it.
+        A failure in either step raises: the caller has removed nothing yet and can repeat the purge.
         """
         tombstone = getattr(backend, "tombstone_trace_key", None)
-        if tombstone is None:
-            return 0, False
+        mark = getattr(backend, "mark_trace_purged", None)
+        if tombstone is None or mark is None:
+            return 0
         if getattr(backend, "trace_salt", None) is None:
             raise ValueError("trace_pepper_unavailable")  # no pepper: never touch trace rows with a raw key
+        await mark(key)
         await self.drain(backend, timeout=timeout)
         state = self._state(backend)
-        held = False
+        held = await _acquire(state.sem, timeout)
         try:
-            await asyncio.wait_for(state.sem.acquire(), timeout)
-            held = True
-        except asyncio.TimeoutError:
-            pass
-        try:
-            self.note_purged(backend, key)
-            rows = int(await tombstone(key))
+            return int(await tombstone(key))
         finally:
             if held:
                 state.sem.release()
-        if not held:
-            task = asyncio.get_running_loop().create_task(self._tombstone_when_free(state, key, tombstone))
-            state.followups.add(task)
-            self._tasks[task] = backend
-            task.add_done_callback(lambda done: (self._forget(done), state.followups.discard(done)))
-        return rows, not held
-
-    async def _tombstone_when_free(self, state: _SealState, key: str, tombstone: Callable[[str], Awaitable[Any]]) -> None:
-        """Run the tombstone again once the lane frees, i.e. after any batch that was in flight has been stored."""
-        try:
-            await asyncio.wait_for(state.sem.acquire(), TOMBSTONE_FOLLOWUP_TIMEOUT)
-        except asyncio.TimeoutError:
-            logger.warning("follow-up trace tombstone gave up waiting for the trace lane")
-            return
-        try:
-            if not state.released:
-                await tombstone(key)
-        except Exception as error:
-            logger.warning("follow-up trace tombstone failed (%s)", type(error).__name__)
-        finally:
-            state.sem.release()
 
     async def _insert(self, backend: Any, batch: list[dict[str, Any]]) -> int:
         """Store a batch; returns how many rows were stored. Drops (and counts) what the store refuses.
@@ -587,16 +574,15 @@ class TraceRecorder:
         state = self._seals.get(id(backend))
         if state is None:
             return 0
+        state.closing = True  # a row recorded from now on is dropped, not given a new writer
         pending = state.enqueued - state.done
         queued = len(state.queue)
         state.queue.clear()
         self._queued -= queued
         self._finish(state, queued)  # the cleared rows will never be written: waiters need not wait for them
-        writer, state.writer = state.writer, None  # a row recorded from now on gets a fresh writer, not a dying one
+        writer, state.writer = state.writer, None
         if writer is not None and not writer.done():
             writer.cancel()  # its in-flight batch counts itself done on the way out
-        for task in list(state.followups):
-            task.cancel()  # the batch it waited for will never land
         if pending:
             self.count_drop(pending)
         return pending
@@ -730,6 +716,10 @@ class TraceRecorder:
             await self._seal_state(state)
         finally:
             state.released = True
+            state.closing = True
+            writer, state.writer = state.writer, None
+            if writer is not None and not writer.done():
+                writer.cancel()  # a writer must not outlive the store it writes to
             self._discard_queue(state)  # rows queued with no writer to land them
             timer, state.timer = state.timer, None  # a failed final seal re-armed; the store is going away
             if self._seals.get(id(backend)) is state:
@@ -737,6 +727,20 @@ class TraceRecorder:
             if timer is not None:
                 timer.cancel()
                 await asyncio.gather(timer, return_exceptions=True)
+
+    async def seal_and_release_within(self, backend: Any, timeout: float) -> bool:
+        """`seal_and_release` as a tracked task, waited on for at most `timeout` seconds; True when it finished.
+
+        Running out of time stops the waiting, never the seal: it is not cancelled, so it cannot be cut off between
+        appending the ledger event and stamping the rows. A caller that is cancelled while waiting leaves it running too.
+        """
+        task = asyncio.get_running_loop().create_task(self.seal_and_release(backend))
+        self._tasks[task] = backend
+        task.add_done_callback(self._forget)
+        done, _ = await asyncio.wait({task}, timeout=max(0.0, timeout))
+        if done:
+            task.result()  # a failure is the caller's to log (the exception type only)
+        return bool(done)
 
     async def drain(self, backend: Any = None, timeout: float | None = DRAIN_TIMEOUT) -> bool:
         """Wait until the rows queued so far are stored (all stores, or only `backend`'s), and for the seals already running.
@@ -789,11 +793,9 @@ class TraceRecorder:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout)
         for state in list(self._seals.values()):
-            try:
-                await asyncio.wait_for(self.seal_and_release(state.backend), max(0.0, deadline - loop.time()))
-            except asyncio.TimeoutError:
+            if not await self.seal_and_release_within(state.backend, max(0.0, deadline - loop.time())):
                 self.seal_failure_total += 1
-                logger.warning("final trace seal did not finish before close timed out")
+                logger.warning("final trace seal did not finish before close timed out; it is left to finish")
         for state in list(self._seals.values()):  # whatever a timeout left registered
             state.released = True
             self._discard_queue(state)
