@@ -73,6 +73,7 @@ async def test_a_failing_trace_write_never_fails_recall_and_is_counted(tmp_path)
         raise RuntimeError("disk full")
 
     plane.backend.append_trace_event = broken
+    plane.backend.append_trace_events = lambda rows: broken(rows)  # the batch path fails too; rows then go one by one
     result = await manager.recall(project_id, query="k", profile="balanced")
     await manager.trace_recorder.drain()
     assert result["recall_id"].startswith("rcl_")

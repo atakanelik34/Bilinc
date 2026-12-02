@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import time
 from typing import Any, Iterable, Optional
@@ -161,7 +162,8 @@ def _result_rows(results: Any) -> list[dict[str, Any]]:
                 "key": item["key"],
                 "entry_version": item.get("entry_version"),
                 "rank": len(rows) + 1,
-                "score": float(score) if isinstance(score, (int, float)) else None,
+                # NaN/inf is not valid JSON (the jsonb insert would refuse the whole row).
+                "score": float(score) if isinstance(score, (int, float)) and math.isfinite(score) else None,
                 # Filled by the statements layer (M2); null until then.
                 "claim_status": None,
             }

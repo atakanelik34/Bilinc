@@ -1,8 +1,15 @@
 """Best-effort, non-blocking trace event writes for the hosted runtime.
 
-Recall builds the row, hands it to `record`, and returns. The write runs in a background task,
-so a slow or locked store never delays recall, and a failed write is logged and counted in
-`drop_total` (exported as `trace_drop_total` on /health), never raised.
+Recall builds the row, hands it to `record`, and returns. `record` only appends to a bounded in-memory queue
+(one per store); ONE writer task per store drains it in batches, so a slow or locked store never delays recall
+and trace work never fans out into one task and one pool connection per row. A row that cannot be queued (queue
+full) or stored is counted in `drop_total` (exported as `trace_drop_total` on /health), never raised. A recall
+whose row could not even be built still returns a `recall_id` (the caller must not fail), but the drop is
+counted, so that id may point at nothing; `trace_drop_total` is the measure of how often that happens.
+
+Trace inserts and seals share a per-store semaphore of one, so trace work holds at most one pool connection
+while a seal runs (its lock connection plus one more for the ledger append and stamps) and never more than
+that; the project pool has four, so recalls always have connections left.
 
 Seals (spec 5.2): written rows are sealed into the `memory_events` hash chain as one `trace_seal`
 event, 500 rows or 60 s after the first unsealed write, and once more when a store closes.
@@ -14,6 +21,7 @@ skipped because another worker holds the Postgres seal lock re-arms the timer th
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import logging
 from dataclasses import dataclass, field
@@ -25,6 +33,12 @@ from bilinc.core.trace import batch_hash, canonical_event_hash
 logger = logging.getLogger(__name__)
 
 SEAL_LIMIT = 5000
+#: Rows waiting per store before new ones are dropped (and counted).
+MAX_QUEUE = 10_000
+#: Rows per insert statement.
+WRITE_BATCH = 100
+#: How long `drain` waits by default; callers on a request path must never wait longer.
+DRAIN_TIMEOUT = 5.0
 
 
 async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int, bool]:
@@ -159,13 +173,22 @@ async def verify_trace_seal(backend: Any, seal_id: str) -> dict[str, Any]:
 
 @dataclass
 class _SealState:
-    """Seal bookkeeping for one store. Holds the backend so its id cannot be reused while the state lives."""
+    """Per-store bookkeeping: seal state, the write queue and its single writer. Holds the backend so its id cannot be reused."""
 
     backend: Any
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    #: Serializes trace inserts and seals: one trace job at a time per store.
+    sem: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
     unsealed: int = 0
     timer: asyncio.Task | None = None
     released: bool = False
+    seal_queued: bool = False
+    queue: collections.deque = field(default_factory=collections.deque)
+    writer: asyncio.Task | None = None
+    #: Rows ever accepted into the queue / finished (stored or dropped). FIFO, so `done` only moves forward.
+    enqueued: int = 0
+    done: int = 0
+    waiters: list = field(default_factory=list)
 
 
 class TraceRecorder:
@@ -174,27 +197,36 @@ class TraceRecorder:
         *,
         seal_interval: float = 60.0,
         seal_batch: int = 500,
+        max_queue: int = MAX_QUEUE,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         self.seal_interval = seal_interval
         self.seal_batch = seal_batch
+        self.max_queue = max_queue
         self._sleep = sleep  # injected by tests so no real 60 s wait is needed
         #: Seal attempts that raised; their rows stay unsealed and join the next batch.
         self.seal_failure_total = 0
         self._seals: dict[int, _SealState] = {}
-        #: Rows that never reached the store (write raised, or the row could not be built).
+        #: Rows that never reached the store (queue full, write raised, or the row could not be built).
         self.drop_total = 0
-        # Strong references: the event loop keeps only weak ones to running tasks.
+        # Strong references to seal tasks: the event loop keeps only weak ones to running tasks.
         self._tasks: dict[asyncio.Task, Any] = {}
 
     def record(self, backend: Any, row: dict[str, Any]) -> None:
-        """Schedule the write and return at once; never awaits the store."""
+        """Queue the row for the store's writer and return at once; never awaits the store. A full queue drops and counts the row."""
         if backend is None or not hasattr(backend, "append_trace_event"):
             return
-        self._spawn(backend, self._write(backend, row))
+        state = self._state(backend)
+        if len(state.queue) >= self.max_queue:
+            self.count_drop()
+            return
+        state.queue.append(row)
+        state.enqueued += 1
+        if state.writer is None:
+            state.writer = asyncio.get_running_loop().create_task(self._run_writer(state))
 
-    def count_drop(self) -> None:
-        self.drop_total += 1
+    def count_drop(self, count: int = 1) -> None:
+        self.drop_total += count
 
     def _spawn(self, backend: Any, coroutine) -> None:
         task = asyncio.get_running_loop().create_task(coroutine)
@@ -204,14 +236,55 @@ class TraceRecorder:
     def _forget(self, task: asyncio.Task) -> None:
         self._tasks.pop(task, None)
 
-    async def _write(self, backend: Any, row: dict[str, Any]) -> None:
+    async def _run_writer(self, state: _SealState) -> None:
+        """The store's one writer: take up to WRITE_BATCH queued rows, insert them, repeat until the queue is empty."""
         try:
-            await backend.append_trace_event(row)
-        except Exception:
-            self.count_drop()
-            logger.warning("trace event write failed (trace_drop_total=%d)", self.drop_total, exc_info=True)
-            return
-        await self._after_write(backend)
+            while state.queue:
+                async with state.sem:
+                    # Take the rows only once the lane is free: while a seal holds it they stay in the (bounded) queue.
+                    batch = [state.queue.popleft() for _ in range(min(len(state.queue), WRITE_BATCH))]
+                    try:
+                        stored = await self._insert(state.backend, batch)
+                        if stored:
+                            # Before the batch counts as done, so a drain that returns already sees the seal task / timer.
+                            self._after_write(state, stored)
+                    finally:
+                        self._finish(state, len(batch))
+        finally:
+            state.writer = None
+
+    async def _insert(self, backend: Any, batch: list[dict[str, Any]]) -> int:
+        """Store a batch; returns how many rows were stored. Drops (and counts) what the store refuses.
+
+        A backend with `append_trace_events` takes the batch in one statement; if that raises, or the backend has
+        none, rows go one at a time so a single bad row costs only itself.
+        """
+        bulk = getattr(backend, "append_trace_events", None)
+        if bulk is not None:
+            try:
+                return int(await bulk(batch))
+            except Exception as error:
+                logger.warning("trace batch write failed (%s); retrying row by row", type(error).__name__)
+        stored = 0
+        for row in batch:
+            try:
+                stored += 1 if await backend.append_trace_event(row) else 0
+            except Exception as error:
+                self.count_drop()
+                # The exception type only: driver messages can quote the row (key names) and logs outlive a purge.
+                logger.warning(
+                    "trace event write failed (%s; trace_drop_total=%d)", type(error).__name__, self.drop_total
+                )
+        return stored
+
+    def _finish(self, state: _SealState, count: int) -> None:
+        state.done += count
+        for item in list(state.waiters):
+            target, future = item
+            if state.done >= target:
+                state.waiters.remove(item)
+                if not future.done():
+                    future.set_result(None)
 
     def _state(self, backend: Any) -> _SealState:
         state = self._seals.get(id(backend))
@@ -219,12 +292,13 @@ class TraceRecorder:
             state = self._seals[id(backend)] = _SealState(backend)
         return state
 
-    async def _after_write(self, backend: Any) -> None:
-        """Count the write; seal at `seal_batch` rows, else make sure a timer is running for this store."""
-        state = self._state(backend)
-        state.unsealed += 1
+    def _after_write(self, state: _SealState, stored: int) -> None:
+        """Count stored rows; seal at `seal_batch` rows (as its own task, so the writer keeps draining), else make sure a timer is running."""
+        state.unsealed += stored
         if state.unsealed >= self.seal_batch:
-            await self._seal_state(state)
+            if not state.seal_queued:
+                state.seal_queued = True
+                self._spawn(state.backend, self._seal_state(state))
         elif state.timer is None:
             self._arm(state)
 
@@ -248,6 +322,7 @@ class TraceRecorder:
 
     async def _seal_state(self, state: _SealState) -> str | None:
         async with state.lock:
+            state.seal_queued = False
             if state.released:
                 return None
             timer, state.timer = state.timer, None
@@ -257,22 +332,23 @@ class TraceRecorder:
             state.unsealed = 0
             seal_id: str | None = None
             try:
-                for _ in range(20):  # a backlog larger than SEAL_LIMIT takes several seals
-                    sealed_id, count, skipped = await _seal_batch(state.backend, SEAL_LIMIT)
-                    seal_id = sealed_id or seal_id
-                    if skipped:
-                        # Another worker holds the seal lock. The rows stay unsealed; without a timer they
-                        # would wait for the next write, which may never come, so look again in one interval.
-                        self._arm(state)
-                        break
-                    if count < SEAL_LIMIT:
-                        break
-            except Exception:
+                async with state.sem:  # the writer waits its turn; recalls never touch this
+                    for _ in range(20):  # a backlog larger than SEAL_LIMIT takes several seals
+                        sealed_id, count, skipped = await _seal_batch(state.backend, SEAL_LIMIT)
+                        seal_id = sealed_id or seal_id
+                        if skipped:
+                            # Another worker holds the seal lock. The rows stay unsealed; without a timer they
+                            # would wait for the next write, which may never come, so look again in one interval.
+                            self._arm(state)
+                            break
+                        if count < SEAL_LIMIT:
+                            break
+            except Exception as error:
                 self.seal_failure_total += 1
                 logger.warning(
-                    "trace seal failed (trace_seal_failure_total=%d); rows stay unsealed for the next batch",
+                    "trace seal failed (%s; trace_seal_failure_total=%d); rows stay unsealed for the next batch",
+                    type(error).__name__,
                     self.seal_failure_total,
-                    exc_info=True,
                 )
                 self._arm(state)
             return seal_id
@@ -293,23 +369,47 @@ class TraceRecorder:
                 timer.cancel()
                 await asyncio.gather(timer, return_exceptions=True)
 
-    async def drain(self, backend: Any = None) -> None:
-        """Wait for pending writes (all, or only those aimed at `backend`). Tests call this instead of sleeping."""
-        while True:
-            # A finished task can linger until its done-callback runs; skip it, or this loop would spin
-            # without ever yielding to the event loop.
-            pending = [
-                task
-                for task, owner in list(self._tasks.items())
-                if not task.done() and (backend is None or owner is backend)
-            ]
-            if not pending:
-                return
-            await asyncio.gather(*pending, return_exceptions=True)
+    async def drain(self, backend: Any = None, timeout: float | None = DRAIN_TIMEOUT) -> bool:
+        """Wait until the rows queued so far are stored (all stores, or only `backend`'s), and for the seals already running.
+
+        Only what exists when this is called counts: rows recorded afterwards, however steadily, never extend the
+        wait. Bounded by `timeout` seconds (None waits without limit); returns False if it ran out, True when
+        drained. Timing out cancels nothing: the writer and any seal carry on.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = None if timeout is None else loop.time() + max(0.0, timeout)
+
+        def remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - loop.time())
+
+        states = [state for state in list(self._seals.values()) if backend is None or state.backend is backend]
+        for state, target in [(state, state.enqueued) for state in states]:
+            if state.done >= target:
+                continue
+            future = loop.create_future()
+            state.waiters.append((target, future))
+            try:
+                await asyncio.wait_for(future, remaining())
+            except asyncio.TimeoutError:
+                return False
+            finally:
+                if (target, future) in state.waiters:
+                    state.waiters.remove((target, future))
+        # Seals spawned by those writes are tracked by now. A snapshot, waited on without cancelling.
+        pending = [
+            task
+            for task, owner in list(self._tasks.items())
+            if not task.done() and (backend is None or owner is backend)
+        ]
+        if pending:
+            _, still = await asyncio.wait(pending, timeout=remaining())
+            if still:
+                return False
+        return True
 
     async def close(self) -> None:
         """Land pending writes, then seal every store once more and stop the timers."""
-        await self.drain()
+        await self.drain(timeout=None)
         for state in list(self._seals.values()):
             await self.seal_and_release(state.backend)
-        await self.drain()
+        await self.drain(timeout=None)

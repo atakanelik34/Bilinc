@@ -1106,6 +1106,30 @@ class SQLiteBackend(StorageBackend):
         c.commit()
         return bool(cursor.rowcount)
 
+    async def append_trace_events(self, rows: List[dict]) -> int:
+        """Insert trace events in one transaction; returns how many were stored (rows already present are skipped)."""
+        if not rows:
+            return 0
+        c = self._get_conn()
+        payload_at = self._TRACE_COLUMNS.index("payload")
+        batch = []
+        for row in rows:
+            values = [row.get(column) for column in self._TRACE_COLUMNS]
+            values[payload_at] = json.dumps(row.get("payload") or {}, sort_keys=True)
+            batch.append(values)
+        before = c.total_changes
+        try:
+            c.executemany(
+                f"INSERT OR IGNORE INTO trace_events ({', '.join(self._TRACE_COLUMNS)}) "
+                f"VALUES ({', '.join('?' for _ in self._TRACE_COLUMNS)})",
+                batch,
+            )
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return c.total_changes - before
+
     async def list_trace_events(
         self,
         *,

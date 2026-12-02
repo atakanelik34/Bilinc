@@ -1,0 +1,279 @@
+"""The trace writer is bounded and never starves recall: one writer per store, a capped queue, a bounded drain.
+
+SQLite always; the Postgres variants run only when BILINC_TEST_POSTGRES_DSN is set.
+"""
+
+import asyncio
+import os
+import time
+import uuid
+from uuid import uuid4
+
+import pytest
+
+from bilinc.cloud import runtime as runtime_module
+from bilinc.cloud.runtime import ProjectRuntimeManager
+from bilinc.cloud.trace_log import TraceRecorder
+from bilinc.core.trace import build_recall_event
+from bilinc.storage.sqlite import SQLiteBackend
+
+DSN = os.getenv("BILINC_TEST_POSTGRES_DSN")
+needs_pg = pytest.mark.skipif(not DSN, reason="BILINC_TEST_POSTGRES_DSN not set")
+TRACE = {"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "mcp:Claude Code", "session_id": "s-trace"}
+
+
+class NeverSleep:
+    async def __call__(self, seconds):
+        await asyncio.Event().wait()
+
+
+def row(backend, at, key="k"):
+    return build_recall_event(
+        query="q", profile="balanced", results=[{"key": key}], at=at, attribution=None, salt=backend.trace_salt
+    )
+
+
+def instrument(backend, gate=None):
+    """Count concurrent inserts and statements; optionally hold every insert until `gate` is set."""
+    stats = {"running": 0, "max_running": 0, "statements": 0}
+    real_one, real_many = backend.append_trace_event, getattr(backend, "append_trace_events", None)
+
+    async def tracked(call, *args):
+        stats["running"] += 1
+        stats["max_running"] = max(stats["max_running"], stats["running"])
+        stats["statements"] += 1
+        try:
+            if gate is not None:
+                await gate.wait()
+            return await call(*args)
+        finally:
+            stats["running"] -= 1
+
+    async def one(item):
+        return await tracked(real_one, item)
+
+    backend.append_trace_event = one
+    if real_many is not None:
+
+        async def many(items):
+            return await tracked(real_many, items)
+
+        backend.append_trace_events = many
+    return stats
+
+
+async def sqlite_backend(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "writer.db"))
+    await backend.init()
+    return backend
+
+
+@pytest.mark.asyncio
+async def test_one_writer_batches_many_rows_instead_of_a_task_per_row(tmp_path):
+    backend = await sqlite_backend(tmp_path)
+    stats = instrument(backend)
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    for index in range(250):
+        recorder.record(backend, row(backend, 1.0 + index, key=f"key-{index}"))
+    assert len(recorder._seals) == 1 and recorder._seals[id(backend)].writer is not None  # one writer, not 250 tasks
+
+    assert await recorder.drain(backend) is True
+
+    assert len(await backend.list_trace_events()) == 250
+    assert stats["max_running"] == 1
+    assert stats["statements"] <= 5  # batches of up to 100 rows
+    assert recorder.drop_total == 0
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_a_full_queue_drops_and_counts_the_overflow(tmp_path):
+    backend = await sqlite_backend(tmp_path)
+    gate = asyncio.Event()
+    instrument(backend, gate)
+    recorder = TraceRecorder(seal_interval=3600, max_queue=5, sleep=NeverSleep())
+
+    for index in range(20):
+        recorder.record(backend, row(backend, 1.0 + index, key=f"key-{index}"))
+
+    assert recorder.drop_total == 15  # five fit, the rest were dropped and counted
+    gate.set()
+    assert await recorder.drain(backend) is True
+    assert len(await backend.list_trace_events()) == 5
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_drain_honours_its_timeout_and_cancels_nothing(tmp_path):
+    backend = await sqlite_backend(tmp_path)
+    gate = asyncio.Event()
+    instrument(backend, gate)
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    recorder.record(backend, row(backend, 1.0))
+
+    started = time.monotonic()
+    assert await recorder.drain(backend, timeout=0.05) is False
+    assert time.monotonic() - started < 1.0
+
+    gate.set()  # the write was never cancelled by the timeout
+    assert await recorder.drain(backend, timeout=2) is True
+    assert len(await backend.list_trace_events()) == 1
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_drain_waits_only_for_rows_present_when_it_was_called(tmp_path):
+    backend = await sqlite_backend(tmp_path)
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    stop = False
+
+    async def steady_traffic():
+        index = 0
+        while not stop:
+            recorder.record(backend, row(backend, 1.0 + index, key=f"key-{index}"))
+            index += 1
+            await asyncio.sleep(0)
+
+    producer = asyncio.create_task(steady_traffic())
+    await asyncio.sleep(0.01)
+    started = time.monotonic()
+    assert await recorder.drain(backend, timeout=3) is True
+    assert time.monotonic() - started < 2.0
+    assert not producer.done()  # traffic was still flowing when drain returned
+    stop = True
+    await producer
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_a_bad_row_in_a_batch_costs_only_itself(tmp_path):
+    backend = await sqlite_backend(tmp_path)
+    real = backend.append_trace_events
+
+    async def refuse_batches(items):
+        raise RuntimeError("one row is bad")
+
+    real_one = backend.append_trace_event
+
+    async def refuse_bad(item):
+        if item["payload"]["results"][0]["key"] == "bad":
+            raise RuntimeError("DETAIL: Key (payload)=(bad) is not valid")
+        return await real_one(item)
+
+    backend.append_trace_events = refuse_batches
+    backend.append_trace_event = refuse_bad
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    for index, key in enumerate(["a", "bad", "b"]):
+        recorder.record(backend, row(backend, 1.0 + index, key=key))
+    await recorder.drain(backend)
+
+    assert recorder.drop_total == 1
+    assert [r["payload"]["results"][0]["key"] for r in await backend.list_trace_events()] == ["a", "b"]
+    del real
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_the_failure_log_names_the_error_type_never_its_message(tmp_path, caplog):
+    backend = await sqlite_backend(tmp_path)
+
+    async def leaky(item):
+        raise RuntimeError("DETAIL: JSON data, line 1: customer:jane@acme.com:note")
+
+    backend.append_trace_event = leaky
+    backend.append_trace_events = None
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    with caplog.at_level("WARNING"):
+        recorder.record(backend, row(backend, 1.0))
+        await recorder.drain(backend)
+    assert recorder.drop_total == 1
+    assert "RuntimeError" in caplog.text and "jane@acme.com" not in caplog.text
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_a_non_finite_score_does_not_cost_the_row(tmp_path):
+    backend = await sqlite_backend(tmp_path)
+    item = build_recall_event(
+        query="q", profile="p", results=[{"key": "k", "score": float("nan")}, {"key": "j", "score": float("inf")}],
+        at=1.0, attribution=None, salt=backend.trace_salt,
+    )
+    assert [r["score"] for r in item["payload"]["results"]] == [None, None]
+
+
+@pytest.mark.asyncio
+async def test_recall_log_does_not_wait_out_a_stuck_writer(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_module, "TRACE_DRAIN_TIMEOUT", 0.05)
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="refund.limit", value="$25")
+    backend = (await manager.get_plane(project_id)).backend
+    gate = asyncio.Event()
+    instrument(backend, gate)
+    await manager.recall(project_id, query="refund", profile="balanced", trace=TRACE)
+
+    started = time.monotonic()
+    page = await manager.recall_log(project_id)
+    assert time.monotonic() - started < 2.0
+    assert page["recalls"] == []  # the row is still queued behind the stuck write
+    gate.set()
+    await manager.close()
+
+
+async def pg_manager(tmp_path, monkeypatch):
+    pytest.importorskip("asyncpg")
+    pytest.importorskip("pgvector")
+    monkeypatch.setenv("BILINC_STORAGE_BACKEND", "postgres")
+    monkeypatch.setenv("BILINC_POSTGRES_DSN", DSN)
+    return ProjectRuntimeManager(tmp_path)
+
+
+@pytest.mark.asyncio
+@needs_pg
+async def test_postgres_recalls_never_wait_on_a_busy_trace_lane(tmp_path, monkeypatch):
+    """A seal holds the trace lane (semaphore + a pool connection); 100 concurrent recalls still complete."""
+    manager = await pg_manager(tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="refund.limit", value="$25 per customer")
+    backend = (await manager.get_plane(project_id)).backend
+    stats = instrument(backend)
+    state = manager.trace_recorder._state(backend)
+
+    async with state.sem:  # what a running seal holds
+        async with backend.trace_seal_guard() as acquired:  # ... plus its pool connection
+            assert acquired
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(manager.recall(project_id, query=f"refund {i}", profile="balanced", trace=TRACE) for i in range(100))
+                ),
+                timeout=30,
+            )
+            assert all(item["recall_id"].startswith("rcl_") for item in results)
+            assert stats["statements"] == 0  # nothing was inserted while the lane was busy: recalls did not wait for it
+            assert len(state.queue) == 100
+
+    assert await manager.trace_recorder.drain(backend, timeout=30) is True
+    assert len(await backend.list_trace_events(kind="recall")) == 100
+    assert stats["max_running"] == 1  # trace inserts used one connection at a time
+    assert manager.trace_recorder.drop_total == 0
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@needs_pg
+async def test_postgres_batch_insert_counts_stored_rows_and_skips_duplicates():
+    pytest.importorskip("asyncpg")
+    pytest.importorskip("pgvector")
+    from bilinc.storage.postgres import PostgresBackend
+
+    backend = PostgresBackend(dsn=DSN, schema=f"bilinc_p_{uuid.uuid4().hex}")
+    await backend.init()
+    try:
+        rows = [row(backend, 1.0 + i, key=f"k{i}") for i in range(30)]
+        assert await backend.append_trace_events(rows) == 30
+        assert await backend.append_trace_events(rows[:5] + [row(backend, 99.0)]) == 1  # five duplicates skipped
+        assert await backend.append_trace_events([]) == 0
+    finally:
+        async with backend.pool.acquire() as conn:
+            await conn.execute(f'DROP SCHEMA "{backend.schema}" CASCADE')
+        await backend.close()

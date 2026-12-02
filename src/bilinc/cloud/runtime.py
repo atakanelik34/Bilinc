@@ -52,6 +52,8 @@ logger = logging.getLogger(__name__)
 #: Hermes-contract fields that ride along in entry metadata rather than as
 #: first-class MemoryEntry columns. Mirrors the local MCP server's behavior so
 #: hosted and local entries stay shape-compatible.
+#: Seconds a request may wait for queued trace rows (recall log reads, purge tombstoning).
+TRACE_DRAIN_TIMEOUT = 5.0
 _METADATA_PASSTHROUGH = ("source", "session_id", "canonical", "priority", "ttl")
 
 
@@ -1194,7 +1196,8 @@ class ProjectRuntimeManager:
         list_events = getattr(backend, "list_trace_events", None)
         if list_events is None:
             return {"recalls": [], "next_before": None}
-        await self.trace_recorder.drain(backend)  # writes already handed over show up in the very next read
+        # Writes already handed over show up in the very next read; bounded, never waits on later traffic.
+        await self.trace_recorder.drain(backend, timeout=TRACE_DRAIN_TIMEOUT)
         rows = await list_events(kind="recall", before=before, limit=limit + 1, newest_first=True)
         page = rows[:limit]
         recalls = [_recall_log_item(row) for row in page]
@@ -1697,7 +1700,7 @@ class ProjectRuntimeManager:
         tombstone = getattr(plane.backend, "tombstone_trace_key", None)
         if tombstone is None:
             return 0
-        await self.trace_recorder.drain(plane.backend)
+        await self.trace_recorder.drain(plane.backend, timeout=TRACE_DRAIN_TIMEOUT)
         return int(await tombstone(key))
 
     def _snapshot_files(self, project_id: str, *, strict: bool = False) -> list[tuple[Path, dict[str, Any]]]:

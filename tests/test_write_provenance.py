@@ -210,6 +210,7 @@ async def test_a_failing_trace_store_never_fails_or_delays_the_write(tmp_path):
         raise RuntimeError("store down")
 
     plane.backend.append_trace_event = blocked
+    plane.backend.append_trace_events = lambda rows: blocked(rows)
     result = await asyncio.wait_for(manager.revise(project_id, key="k", value=2, trace=TRACE), timeout=2)
     assert result["success"] is True
     gate.set()

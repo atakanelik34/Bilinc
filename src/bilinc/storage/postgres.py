@@ -1434,6 +1434,39 @@ class PostgresBackend(StorageBackend):
             )
         return result.split()[-1] == "1"
 
+    async def append_trace_events(self, rows: List[dict]) -> int:
+        """Insert trace events in one statement; returns how many were stored (rows already present are skipped).
+
+        All or nothing: one bad row fails the statement, and the caller retries row by row.
+        """
+        if not rows:
+            return 0
+        if not self._initialized:
+            await self.init()
+        width = len(self._TRACE_COLUMNS)
+        groups: list[str] = []
+        values: list = []
+        for index, row in enumerate(rows):
+            offset = index * width
+            groups.append(
+                "("
+                + ", ".join(
+                    f"${offset + i}::jsonb" if column == "payload" else f"${offset + i}"
+                    for i, column in enumerate(self._TRACE_COLUMNS, start=1)
+                )
+                + ")"
+            )
+            row_values = [row.get(column) for column in self._TRACE_COLUMNS]
+            row_values[self._TRACE_COLUMNS.index("payload")] = json.dumps(row.get("payload") or {}, sort_keys=True)
+            values.extend(row_values)
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                f"INSERT INTO trace_events ({', '.join(self._TRACE_COLUMNS)}) VALUES {', '.join(groups)} "
+                "ON CONFLICT DO NOTHING",
+                *values,
+            )
+        return int(result.split()[-1])
+
     async def list_trace_events(
         self,
         *,
