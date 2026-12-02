@@ -429,3 +429,43 @@ async def test_releasing_a_store_counts_rows_still_queued_without_a_writer(tmp_p
 
     assert recorder._queued == 0 and recorder.drop_total == 1
     await backend.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["drain", "seal"])
+async def test_a_cancel_inside_the_trace_phases_of_a_plane_close_still_terminates_the_pool_and_closes_audit(tmp_path, monkeypatch, phase):
+    from types import SimpleNamespace
+
+    manager = ProjectRuntimeManager(tmp_path)  # the default 10 s close timeout: the trace phases must not eat it
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")
+    plane = await manager.get_plane(project_id)
+    backend = plane.backend
+    terminated, audit_closed = [], []
+    backend.pool = SimpleNamespace(terminate=lambda: terminated.append(True))
+    monkeypatch.setattr(ProjectRuntimeManager, "_close_audit", staticmethod(lambda _plane: _record(audit_closed)))
+    if phase == "drain":
+        instrument(backend, asyncio.Event())  # every insert hangs
+        manager.trace_recorder.record(backend, row(backend, 1.0))
+        await asyncio.sleep(0.05)
+    else:
+        hung = asyncio.Event()
+
+        async def stuck_seal(_backend):
+            await hung.wait()
+
+        monkeypatch.setattr(manager.trace_recorder, "seal_and_release", stuck_seal)
+
+    task = asyncio.get_running_loop().create_task(manager._close_plane(plane))
+    await asyncio.sleep(0.1)
+    task.cancel()  # what _await_closing does at twice the close timeout
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert terminated == [True], "the pool is terminated even though the cancel landed inside a trace phase"
+    assert audit_closed == [True]
+    backend.pool = None
+
+
+async def _record(sink):
+    sink.append(True)

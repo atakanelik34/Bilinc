@@ -54,6 +54,8 @@ logger = logging.getLogger(__name__)
 #: hosted and local entries stay shape-compatible.
 #: Seconds a request may wait for queued trace rows (recall log reads, purge tombstoning).
 TRACE_DRAIN_TIMEOUT = 5.0
+#: Most a plane close spends on each trace phase (drain, final seal); also capped at a third of the close timeout.
+TRACE_CLOSE_PHASE_TIMEOUT = 3.0
 _METADATA_PASSTHROUGH = ("source", "session_id", "canonical", "priority", "ttl")
 
 
@@ -807,40 +809,52 @@ class ProjectRuntimeManager:
         task.add_done_callback(lambda finished: self._closing.pop(finished, None))
 
     async def _close_plane(self, plane: StatePlane) -> None:
-        """Close what a plane holds; never raises. The same routine serves eviction, purge and shutdown."""
+        """Close what a plane holds; never raises. The same routine serves eviction, purge and shutdown.
+
+        A cancellation (``_await_closing`` gives a straggler twice ``_close_timeout``) landing in any phase still
+        terminates the pool and closes the audit trail before it is let through.
+        """
         backend = getattr(plane, "backend", None)
         schema = getattr(backend, "schema", None)
-        # Let this store's pending trace writes land before it closes (bounded; best effort).
-        if not await self.trace_recorder.drain(backend, timeout=self._close_timeout):
+        try:
+            await self._close_trace(backend)
+            if self._indexer is not None and schema:
+                self._indexer.forget_tenant(schema)
+            close = getattr(backend, "close", None)
+            if close is not None:
+                try:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await asyncio.wait_for(result, self._close_timeout)
+                except Exception as exc:
+                    logger.warning("Closing a plane's storage failed: %s", type(exc).__name__)
+                    self._terminate_pool(backend)
+            await self._close_audit(plane)
+            if self._indexer is not None and schema:
+                self._indexer.forget_tenant(schema)  # a pass still running may have written leftovers meanwhile
+        except asyncio.CancelledError:
+            self._terminate_pool(backend)
+            await self._close_audit(plane)  # best effort, then let the cancellation through
+            if self._indexer is not None and schema:
+                self._indexer.forget_tenant(schema)
+            raise
+
+    async def _close_trace(self, backend: Any) -> None:
+        """Land this store's pending trace writes and seal them, in a combined budget well under ``_close_timeout``.
+
+        The drain and the final seal get a third of the close timeout each (at most ``TRACE_CLOSE_PHASE_TIMEOUT``),
+        so the storage close that follows always has time left before ``_await_closing`` cancels the whole close.
+        """
+        budget = min(TRACE_CLOSE_PHASE_TIMEOUT, self._close_timeout / 3)
+        if not await self.trace_recorder.drain(backend, timeout=budget):
             # What is still queued must not be written onto the pool that is about to close: count it as dropped.
             dropped = self.trace_recorder.abandon(backend)
             logger.warning("Pending trace writes did not finish before the plane closed (%d dropped)", dropped)
-        # Final seal for this store (never raises past its own handling; bounded like the drain).
         try:
-            await asyncio.wait_for(self.trace_recorder.seal_and_release(backend), self._close_timeout)
+            await asyncio.wait_for(self.trace_recorder.seal_and_release(backend), budget)
         except Exception as error:
             # The exception type only: driver messages can quote rows (key names) and logs outlive a purge.
             logger.warning("Final trace seal did not finish before the plane closed (%s)", type(error).__name__)
-        if self._indexer is not None and schema:
-            self._indexer.forget_tenant(schema)
-        close = getattr(backend, "close", None)
-        if close is not None:
-            try:
-                result = close()
-                if inspect.isawaitable(result):
-                    await asyncio.wait_for(result, self._close_timeout)
-            except asyncio.CancelledError:
-                self._terminate_pool(backend)
-                await self._close_audit(plane)  # best effort, then let the cancellation through
-                if self._indexer is not None and schema:
-                    self._indexer.forget_tenant(schema)
-                raise
-            except Exception as exc:
-                logger.warning("Closing a plane's storage failed: %s", type(exc).__name__)
-                self._terminate_pool(backend)
-        await self._close_audit(plane)
-        if self._indexer is not None and schema:
-            self._indexer.forget_tenant(schema)  # a pass still running may have written leftovers meanwhile
 
     @staticmethod
     async def _close_audit(plane: StatePlane) -> None:
