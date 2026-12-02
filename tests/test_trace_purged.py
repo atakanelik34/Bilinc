@@ -512,7 +512,7 @@ async def test_a_key_written_again_stamps_the_ledger_and_keeps_its_name_in_new_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_confirm_and_revise_stamp_the_ledger_after_they_write(kind, tmp_path, monkeypatch):
+async def test_confirm_and_revise_stamp_the_ledger_when_they_write(kind, tmp_path, monkeypatch):
     manager = manager_for(kind, tmp_path, monkeypatch)
     project_id = str(uuid4())
     await manager.commit(project_id, key=KEY, value="private note")
@@ -532,7 +532,9 @@ async def test_confirm_and_revise_stamp_the_ledger_after_they_write(kind, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_write_that_fails_leaves_the_ledger_alone(kind, tmp_path, monkeypatch):
+async def test_a_write_that_never_reaches_the_key_leaves_the_ledger_alone_and_one_that_fails_after_the_stamp_leaves_only_the_stamp(
+    kind, tmp_path, monkeypatch
+):
     manager = manager_for(kind, tmp_path, monkeypatch)
     project_id = str(uuid4())
     await manager.commit(project_id, key="seed", value="v")
@@ -544,6 +546,8 @@ async def test_a_write_that_fails_leaves_the_ledger_alone(kind, tmp_path, monkey
         await manager.revise(project_id, key=KEY, value="x", trace=TRACE)
     with pytest.raises(ValueError, match="memory_not_found"):
         await manager.confirm(project_id, key=KEY, trace=TRACE)
+    [(_, _, stamped)] = await purged_rows(kind, backend)
+    assert stamped is None  # these never reached a write, so the protection stays whole
 
     async def failing(**kwargs):
         raise RuntimeError("store hiccup")
@@ -553,15 +557,17 @@ async def test_a_write_that_fails_leaves_the_ledger_alone(kind, tmp_path, monkey
         await manager.commit(project_id, key=KEY, value="x")
 
     [(_, _, stamped)] = await purged_rows(kind, backend)
-    assert stamped is None  # nothing was written, so the protection stays whole
+    assert stamped is not None  # stamped before the write, which then failed: the key is absent, so the stamp is harmless
+    assert await backend.load(KEY) is None
     await manager.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_ledger_error_after_a_successful_write_is_counted_and_never_fails_the_write(kind, tmp_path, monkeypatch, caplog):
+async def test_a_ledger_error_before_a_write_refuses_it_and_is_counted(kind, tmp_path, monkeypatch, caplog):
     manager = manager_for(kind, tmp_path, monkeypatch)
     project_id = str(uuid4())
+    await manager.commit(project_id, key=KEY, value="private note")
     backend = (await manager.get_plane(project_id)).backend
 
     async def broken(key):
@@ -569,12 +575,16 @@ async def test_a_ledger_error_after_a_successful_write_is_counted_and_never_fail
 
     monkeypatch.setattr(backend, "mark_trace_rewritten", broken)
     with caplog.at_level(logging.DEBUG, logger="bilinc.cloud.runtime"):
-        committed = await manager.commit(project_id, key=KEY, value="private note")
-        revised = await manager.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
-        confirmed = await manager.confirm(project_id, key=KEY, trace=TRACE)
+        for attempt in (
+            manager.commit(project_id, key=KEY, value="private note 2"),
+            manager.revise(project_id, key=KEY, value="private note 3", trace=TRACE),
+            manager.confirm(project_id, key=KEY, trace=TRACE),
+        ):
+            with pytest.raises(ValueError, match="audit_store_unavailable"):
+                await attempt
 
-    assert committed["success"] and revised["success"] and confirmed["success"]
     assert manager.trace_recorder.ledger_failure_total == 3
+    assert (await backend.load(KEY)).value == "private note"  # nothing was written by any of them
     messages = " ".join(r.getMessage() for r in caplog.records if r.name == "bilinc.cloud.runtime")
     assert "RuntimeError" in messages and "DETAIL" not in messages and "jane" not in messages
     assert all(r.exc_info is None for r in caplog.records if r.name == "bilinc.cloud.runtime")

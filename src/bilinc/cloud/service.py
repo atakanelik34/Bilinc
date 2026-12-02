@@ -330,6 +330,9 @@ def create_app(
             "trace_seal_failure_total": manager.trace_recorder.seal_failure_total,
             # Purges whose tombstone is still unfinished after a sweep attempt failed (retried every seal round).
             "trace_purge_sweep_failure_total": manager.trace_recorder.purge_sweep_failure_total,
+            # Rewrite stamps (made before a write) that could not be made: a refused write, or, with no usable salt, a write that
+            # went ahead unstamped. Alert on > 0.
+            "trace_ledger_failure_total": manager.trace_recorder.ledger_failure_total,
         }
 
     @app.post("/v1/projects/{project_id}/commit")

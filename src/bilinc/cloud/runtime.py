@@ -58,6 +58,9 @@ TRACE_CLOSE_PHASE_TIMEOUT = 3.0
 #: Seconds a durable mutation waits for the project's in-process lock (the cross-process layer on Postgres has its own
 #: 30 s bound, `PostgresBackend.PROJECT_MUTATION_LOCK_WAIT`); a longer wait raises the retryable `audit_store_unavailable`.
 PROJECT_LOCK_WAIT = 30.0
+#: Seconds a durable mutation waits for its project's plane to open (another project's open holding the manager-wide lock,
+#: a held schema-migration lock, a slow connect); a longer wait raises the retryable `audit_store_unavailable`.
+PLANE_OPEN_WAIT = 30.0
 
 
 class _ProjectLock:
@@ -205,9 +208,10 @@ def _serialized_project_mutation(
 ) -> Any:
     """Serialize durable mutations per project without blocking other tenants.
 
-    Two layers, taken in this order: the project's asyncio lock (this process), then, on a backend that offers
-    `project_mutation_guard()` (Postgres), its cross-process lock, so several workers on one database are serialized
-    too. Together they make every durable mutation of a project, and a purge's whole sequence, mutually exclusive; the
+    Three steps, in this order: on Postgres the project's plane is opened first (at most `PLANE_OPEN_WAIT`, before any lock of
+    the project is taken, so a slow open never holds the project's lock); then the project's asyncio lock (this process);
+    then, on a backend that offers `project_mutation_guard()` (Postgres), its cross-process lock, so several workers on
+    one database are serialized too. Together they make every durable mutation of a project, and a purge's whole sequence, mutually exclusive; the
     background purge sweep takes the same exclusion in try mode (`_sweep_exclusion`). Every wait is bounded: the
     in-process lock waits at most `PROJECT_LOCK_WAIT` (30 s) and the cross-process layer at most 30 s (the advisory
     lock, and the pool connection that holds it); either raises the retryable `audit_store_unavailable`. Only the
@@ -227,10 +231,14 @@ def _serialized_project_mutation(
             *args: Any,
             **kwargs: Any,
         ) -> Any:
+            # Before the lock: the open can take long (manager-wide lock held by another project's open, a schema
+            # migration), and nobody may queue behind this project's lock meanwhile. Bounded; a failed or timed-out open
+            # leaves no plane cached (`get_plane`).
+            plane = await self._plane_before_lock(project_id) if cross_process else None
             lock = await self._project_mutation_lock(project_id)
             await lock.acquire(PROJECT_LOCK_WAIT)
             try:
-                guard = await self._cross_process_guard(project_id) if cross_process else None
+                guard = getattr(getattr(plane, "backend", None), "project_mutation_guard", None)
                 if guard is None:
                     result = await inner(self, project_id, *args, **kwargs)
                 else:
@@ -860,21 +868,27 @@ class ProjectRuntimeManager:
                 enable_verification=True,
                 enable_audit=audit_enabled,
             )
-            await plane.init()
-            plane.init_agm()
-            plane.init_knowledge_graph()
+            try:
+                await plane.init()
+                plane.init_agm()
+                plane.init_knowledge_graph()
 
-            if plane.backend and plane.agm_engine:
-                entries = await plane.backend.list_all()
-                plane.agm_engine.load_beliefs_from_entries(entries)
+                if plane.backend and plane.agm_engine:
+                    entries = await plane.backend.list_all()
+                    plane.agm_engine.load_beliefs_from_entries(entries)
 
-            plane.query_encoder = query_encoder
-            if getattr(plane.backend, "trace_pepper_mismatch", False):
-                self.trace_pepper_mismatch_projects.add(normalized)
-            else:
-                self.trace_pepper_mismatch_projects.discard(normalized)  # reopened and matching: the worker's trace comes back
-            # A purge a restart left unfinished is swept without a write; the sweep runs under the mutation exclusion.
-            await self.trace_recorder.attach(plane.backend, exclusion=self._sweep_exclusion(normalized, plane.backend))
+                plane.query_encoder = query_encoder
+                if getattr(plane.backend, "trace_pepper_mismatch", False):
+                    self.trace_pepper_mismatch_projects.add(normalized)
+                else:
+                    self.trace_pepper_mismatch_projects.discard(normalized)  # reopened and matching: the worker's trace comes back
+                # A purge a restart left unfinished is swept without a write; the sweep runs under the mutation exclusion.
+                await self.trace_recorder.attach(plane.backend, exclusion=self._sweep_exclusion(normalized, plane.backend))
+            except BaseException:
+                # A failed, timed-out or cancelled open caches nothing and leaks nothing: the pool and the audit trail
+                # this open created are closed, and the next call opens afresh.
+                await self._discard_unopened(plane)
+                raise
 
             self._planes[normalized] = plane
             self._last_used.setdefault(normalized, self._clock())
@@ -886,6 +900,21 @@ class ProjectRuntimeManager:
             if self._plane_max > 0:
                 self._evict_idle(keep=normalized)
             return plane
+
+    async def _discard_unopened(self, plane: StatePlane) -> None:
+        """Release what a plane open that did not finish had created (best effort; never raises, never masks the open's own error)."""
+        backend = getattr(plane, "backend", None)
+        self._terminate_pool(backend)
+        try:
+            if getattr(backend, "pool", None) is None:  # no pool to terminate: a file backend holds its connection open
+                close = getattr(backend, "close", None)
+                if close is not None:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+        except Exception as error:
+            logger.warning("Releasing a plane open that did not finish raised %s", type(error).__name__)
+        await self._close_audit(plane)
 
     async def _reap_loop(self) -> None:
         while True:
@@ -1071,17 +1100,26 @@ class ProjectRuntimeManager:
         # under asyncio (no await inside), so two callers still get the same lock; `_sweep_exclusion` does the same.
         return self._mutation_locks.setdefault(normalized, _ProjectLock())
 
-    async def _cross_process_guard(self, project_id: str) -> Callable[[], Any] | None:
-        """The backend's cross-process mutation guard, or None (SQLite: one process, the asyncio lock is enough).
+    async def _plane_before_lock(self, project_id: str) -> StatePlane | None:
+        """On Postgres, the project's plane opened before the mutation takes any lock of the project, within `PLANE_OPEN_WAIT`; else None.
 
-        On Postgres this opens the project's plane (every mutation does that straight away anyway), which is why a
-        write that is refused for its content costs a plane open there before the refusal.
+        The Postgres cross-process guard lives on the plane's backend, so every mutation opens the plane straight away
+        there (a write refused for its content costs an open before the refusal). The open of a plane that is not cached
+        yet waits for the manager-wide lock and may migrate the schema; a wait past the bound raises the retryable
+        `audit_store_unavailable`, and the cancelled open leaves nothing cached or half open (`get_plane`). SQLite needs no
+        guard and opens its file lazily in the mutation's body, so a write refused for its content opens nothing.
         """
         normalized = self.normalize_project_id(project_id)
         plane = self._planes.get(normalized)
-        if plane is None and os.getenv("BILINC_STORAGE_BACKEND", "sqlite").lower() == "postgres":
-            plane = await self.get_plane(normalized)
-        return getattr(getattr(plane, "backend", None), "project_mutation_guard", None)
+        if plane is not None:
+            return plane
+        if os.getenv("BILINC_STORAGE_BACKEND", "sqlite").lower() != "postgres":
+            return None
+        await self._semantic_encoder()  # a model load takes seconds and runs once: not part of the bound
+        try:
+            return await asyncio.wait_for(self.get_plane(normalized), PLANE_OPEN_WAIT)
+        except asyncio.TimeoutError as error:
+            raise ValueError("audit_store_unavailable") from error
 
     def _sweep_exclusion(self, normalized: str, backend: Any) -> Callable[[], Any]:
         """The purge sweep's way into the project's mutation exclusion, in try mode (registered with the recorder at attach).
@@ -1149,6 +1187,7 @@ class ProjectRuntimeManager:
                 raise ValueError("invalid_request")
             if await plane.backend.load(key) is not None:
                 raise ValueError("memory_exists")
+        await self._stamp_trace_before_write(plane, key)  # before the write: the key's new rows keep the name
         result = await plane.commit_with_agm_async(
             key=key,
             value=value,
@@ -1167,8 +1206,6 @@ class ProjectRuntimeManager:
             ttl=ttl,
         )
         success = bool(getattr(result, "success", False))
-        if success:
-            await self._stamp_trace_rewrite(plane, key)  # the key is written again: its new rows keep the name
         response = {
             "success": success,
             "operation": getattr(getattr(result, "operation", None), "value", None),
@@ -1230,7 +1267,11 @@ class ProjectRuntimeManager:
 
         The log write runs in the background: the caller gets `recall_id` without waiting for it,
         and a logging failure never fails the recall (it is counted in `trace_recorder.drop_total`).
+
+        The row's time is taken BEFORE anything is read: a recall that read a key's old life, and finishes after that key
+        was purged and written again, must not get a time later than the rewrite stamp (it would keep the purged name).
         """
+        at = time.time()
         payload = await self._recall_payload(
             project_id,
             query=query,
@@ -1251,7 +1292,7 @@ class ProjectRuntimeManager:
                 query=query,
                 profile=profile,
                 results=payload.get("results"),
-                at=time.time(),
+                at=at,
                 attribution=trace,
                 salt=salt,
             )
@@ -1613,8 +1654,6 @@ class ProjectRuntimeManager:
             strategy=strategy,
             audit_metadata={"reason": scan.reason, **_provenance(labels)},
         )
-        if response.get("success"):
-            await self._stamp_trace_rewrite(plane, key)  # before the write event is built: its row keeps the name
         # A revision the AGM engine refused, or one that left the entry as it was, is not a write.
         if response.get("success") and response.get("entry_version") != entry_version(previous_state):
             self._record_write_event(
@@ -1663,6 +1702,7 @@ class ProjectRuntimeManager:
         next_state = dict(previous_state)
         next_state["updated_at"] = time.time()
         confirmed = MemoryEntry.from_dict(dict(next_state))
+        await self._stamp_trace_before_write(plane, key)  # before the write: the key's new rows keep the name
         if not await plane.backend.save(confirmed):
             raise ValueError("invalid_request")
         plane.working_memory.remove(key)
@@ -1691,7 +1731,6 @@ class ProjectRuntimeManager:
             "entry_version": entry_version(saved_state),
             "state_version": state_version(plane),
         }
-        await self._stamp_trace_rewrite(plane, key)  # before the write event is built: its row keeps the name
         self._record_write_event(
             plane, op="confirm", key=key, version=response["entry_version"], who=who, labels=labels
         )
@@ -1743,14 +1782,26 @@ class ProjectRuntimeManager:
             self.trace_recorder.count_drop()
             return None
 
-    async def _stamp_trace_rewrite(self, plane: Any, key: str) -> None:
-        """A key that was written again keeps its name in the trace rows built from now on: stamp its purge-ledger row.
+    async def _stamp_trace_before_write(self, plane: Any, key: str) -> None:
+        """A key that is about to be written keeps its name in the trace rows built from now on: stamp its purge-ledger row FIRST.
 
-        Runs after the write succeeded and never fails it: the ledger row is only stamped (never deleted), by one UPDATE
-        that takes effect for the first write after a purge and does nothing for a key that was never purged. If the
-        stamp fails, the error type is logged and counted (`trace_recorder.ledger_failure_total`); the key's new trace
-        rows are then scrubbed as if it were still purged, which only hides names. Rows built before the stamp stay
-        scrubbed, so a straggler of the purge is never revived.
+        Every path that creates or updates a key (commit, revise, confirm, rollback) calls this under the project's
+        mutation exclusion, before its durable write. The ledger row is only stamped (never deleted), by one UPDATE that
+        takes effect for the first write after a purge and does nothing for a key that was never purged. Stamping before
+        the write is what makes the stamp impossible to lose: a stamp made after it could fail or be cancelled with the
+        key already stored, and a seal would then tombstone the live key's new rows.
+
+        - The stamp fails while the store has a usable salt: the write is refused with the retryable
+          `audit_store_unavailable` and nothing is written (the error type is logged and counted in
+          `trace_recorder.ledger_failure_total`; a retry stamps again).
+        - The stamp succeeds and the write then fails: the stamp stays. That is harmless: the key is absent (or unchanged),
+          so no trace row can name it, and rows built before the stamp stay scrubbed, so no straggler of the purge is
+          revived. The retry's stamp is a no-op (only the first write after a purge stamps) and the write goes ahead.
+        - The store has no usable salt (no pepper, or one that does not match the store): the stamp cannot be computed, so
+          the write goes ahead and the miss is counted and logged. Such a write can let a later seal tombstone the key's
+          new rows, which is why a fleet must not serve traffic while `trace_ready` is false.
+
+        The log carries the exception type only: driver messages can quote the key name and logs outlive a purge.
         """
         stamp = getattr(getattr(plane, "backend", None), "mark_trace_rewritten", None)
         if stamp is None:
@@ -1759,12 +1810,15 @@ class ProjectRuntimeManager:
             await stamp(key)
         except Exception as error:
             self.trace_recorder.ledger_failure_total += 1
-            # The exception type only: driver messages can quote the key name and logs outlive a purge.
+            usable = _trace_salt(plane) is not None
             logger.warning(
-                "trace purge ledger stamp after a write failed (%s; trace_ledger_failure_total=%d)",
+                "trace purge ledger stamp before a write could not be made (%s; trace_ledger_failure_total=%d)%s",
                 type(error).__name__,
                 self.trace_recorder.ledger_failure_total,
+                "" if usable else "; no usable salt, the write goes ahead unstamped",
             )
+            if usable:
+                raise ValueError("audit_store_unavailable") from None
 
     async def _revise_loaded(
         self,
@@ -1841,6 +1895,7 @@ class ProjectRuntimeManager:
                 "state_version": state_version(plane),
             }
 
+        await self._stamp_trace_before_write(plane, key)  # before the write: the key's new rows keep the name
         if not await plane.backend.save(winning):
             raise ValueError("invalid_request")
         await plane._project_claims_for_entry(winning)
@@ -1945,12 +2000,15 @@ class ProjectRuntimeManager:
         # sequence below runs under the project's mutation exclusion, so no other writer can create the key again until
         # this call has returned or raised, and the background sweep cannot finish the ledger row meanwhile.
         mark = None
+        prepared = None
         removed = False
         response: dict[str, Any] = {}
         try:
             # Inside the try: an error or a cancellation after the ledger row was written but before the mark came back
-            # still reaches the settle below, which finds the row by the key's digest when there is no mark.
-            mark = await self.trace_recorder.mark_purge(plane.backend, key) if purge else None
+            # still reaches the settle below. `prepared` (the row as it was, and the `purged_at` this call writes) is
+            # known before anything is written, so the settle can tell this call's row from another purge's.
+            prepared = await self.trace_recorder.prepare_purge(plane.backend, key) if purge else None
+            mark = await self.trace_recorder.mark_purge(plane.backend, key, prepared=prepared) if prepared is not None else None
             # The purge's own event is stamped with the ledger row's `purged_at` (the store's clock, one host's, whatever
             # happens to the key after the call): `mark_trace_rewritten` never stamps `rewritten_at` below it, so the event
             # is older than the first write's stamp even when that write comes from a worker whose clock is behind.
@@ -1981,7 +2039,7 @@ class ProjectRuntimeManager:
                 response["purged"] = await self._purge_key(plane, key, reason, snapshot_files)
         except BaseException:
             if purge:
-                await self._settle_failed_purge(plane, key, mark)
+                await self._settle_failed_purge(plane, key, mark, prepared)
             raise
         if mark is not None:
             # The key is removed and its history purged: commit the ledger row, which is what lets a stored trace row be
@@ -2044,8 +2102,11 @@ class ProjectRuntimeManager:
             logger.warning("purge trace event could not be looked up (%s)", type(error).__name__)
             return True
 
-    async def _settle_failed_purge(self, plane: Any, key: str, mark: Any) -> None:
-        """A purge failed after its ledger mark. Under the mutation exclusion the key's presence is authoritative:
+    async def _settle_failed_purge(self, plane: Any, key: str, mark: Any, prepared: Any = None) -> None:
+        """A purge failed. `prepared` is what the runtime decided before the mark (the previous ledger row, this call's `purged_at`).
+
+        No mark (it raised or was cancelled, outcome unknown): `_settle_unmarked_purge` restores the previous row, but only
+        if the row now present is this call's own. With a mark, under the mutation exclusion the key's presence is authoritative:
 
         - The key is alive: nothing was removed (the removal comes first and is all or nothing), so it was never purged.
           The ledger row goes back exactly as it was (or is removed when there was none). The row was only pending
@@ -2068,31 +2129,29 @@ class ProjectRuntimeManager:
             if mark is not None:
                 if await plane.backend.load(key) is not None:
                     await self.trace_recorder.restore_purge(plane.backend, mark)
-            else:
-                await self._settle_unmarked_purge(plane, key)
+            elif prepared is not None:
+                await self._settle_unmarked_purge(plane, prepared)
         except Exception as error:
             logger.warning("trace purge ledger could not be reconciled after a failed purge (%s)", type(error).__name__)
 
-    async def _settle_unmarked_purge(self, plane: Any, key: str) -> None:
-        """`mark_purge` raised or was cancelled, so there is no mark: it may still have committed its ledger row first.
+    async def _settle_unmarked_purge(self, plane: Any, prepared: Any) -> None:
+        """`mark_purge` raised or was cancelled, so there is no mark: it may or may not have written its ledger row.
 
-        Reads the key's ledger row by its digest. Key alive and the row PENDING: nothing was removed (the mark comes
-        before the removal), so the row is removed, compare-and-set on the `purged_at` just read (a purge another worker
-        recorded since stays). The row as it was before the mark is not known here, so a key that had an older ledger
-        row (purged, then written again) loses it as well; that only means rows written before the stamp that are still
-        in flight stop being scrubbed. Key absent, or a committed row: left alone (the purge is in force, a retry
-        commits and finishes it).
+        `prepared` is what the runtime decided before writing: the ledger row as it was (`previous`, None when there was
+        none) and the `purged_at` this call writes. The row now present for the key's digest is this call's only if its
+        `purged_at` is that value; then it is put back exactly as it was (every column, `committed_at`, `rewritten_at`
+        and `cleaned_at` included) or deleted when there was none. Any other row (an earlier purge's pending row, a
+        committed one the mark did not reach, a purge another worker recorded since) is left untouched. The mark comes
+        before the removal, so nothing of the key was removed by this call, whether the key is alive or not.
         """
         backend = plane.backend
-        salt = getattr(backend, "trace_salt", None)
         read, restore = getattr(backend, "trace_purge_rows", None), getattr(backend, "restore_trace_purged", None)
-        if not isinstance(salt, bytes) or read is None or restore is None:
+        if read is None or restore is None:
             return
-        rows = await read(digests=[key_digest(salt, key)])
-        if not rows or rows[0].get("committed_at") is not None:
+        rows = await read(digests=[prepared.digest])
+        if not rows or float(rows[0]["purged_at"]) != prepared.purged_at:
             return
-        if await backend.load(key) is not None:
-            await restore(rows[0]["digest"], None, rows[0]["purged_at"])
+        await restore(prepared.digest, prepared.previous, prepared.purged_at)
 
     def _snapshot_files(self, project_id: str, *, strict: bool = False) -> list[tuple[Path, dict[str, Any]]]:
         """Load the project's snapshot files.
@@ -2512,6 +2571,10 @@ class ProjectRuntimeManager:
                 continue
 
             restored = plane._coerce_audit_state_entry(key, target_entry_state)
+            # A key that comes back through a rollback is written again like any other: its purge-ledger row (if it was
+            # ever purged) is stamped BEFORE the key is restored, or its new trace rows would be scrubbed as stragglers of
+            # the purge. A rollback that fails part way leaves stamps on keys, never unstamped restored keys.
+            await self._stamp_trace_before_write(plane, key)
             await plane._restore_backend_entry(restored)
             if hasattr(plane.backend, "delete_claims_for_memory_key"):
                 await plane.backend.delete_claims_for_memory_key(key)
@@ -2530,9 +2593,6 @@ class ProjectRuntimeManager:
                     metadata={"rollback": True, "snapshot_id": snapshot_id, "reason": reason},
                 )
             (updated if existing else created).append(key)
-            # A key that comes back through a rollback is written again like any other: its purge-ledger row (if it was
-            # ever purged) is stamped, or its new trace rows would be scrubbed as stragglers of the purge.
-            await self._stamp_trace_rewrite(plane, key)
 
         if plane.enable_audit and plane.audit:
             plane.audit.log(

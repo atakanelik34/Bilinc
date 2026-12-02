@@ -84,8 +84,8 @@ async def test_a_commit_injected_at_any_boundary_of_a_purge_completes_only_after
     if boundary == "after_mark":
         real_mark = recorder.mark_purge
 
-        async def hook_mark(backend_, name):
-            out = await real_mark(backend_, name)
+        async def hook_mark(backend_, name, **kwargs):
+            out = await real_mark(backend_, name, **kwargs)
             await inject()
             return out
 

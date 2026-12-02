@@ -356,8 +356,8 @@ async def test_a_mark_that_commits_and_then_raises_leaves_no_pending_row_for_a_l
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     real = backend.mark_trace_purged
 
-    async def commits_then_fails(key):
-        await real(key)  # the ledger row is written (pending) ...
+    async def commits_then_fails(key, **kwargs):
+        await real(key, **kwargs)  # the ledger row is written (pending) ...
         raise RuntimeError("connection reset")  # ... but the caller never gets the mark
 
     monkeypatch.setattr(backend, "mark_trace_purged", commits_then_fails)
@@ -373,21 +373,21 @@ async def test_a_mark_that_commits_and_then_raises_leaves_no_pending_row_for_a_l
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_mark_that_commits_and_then_raises_for_a_key_already_gone_keeps_the_pending_row(kind, tmp_path, monkeypatch):
+async def test_a_mark_that_commits_and_then_raises_for_a_key_already_gone_undoes_its_row_and_a_retry_purges(kind, tmp_path, monkeypatch):
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     await manager.forget(project_id, key=KEY, reason="plain forget")  # the key is gone; its trace is not purged yet
     real = backend.mark_trace_purged
 
-    async def commits_then_fails(key):
-        await real(key)
+    async def commits_then_fails(key, **kwargs):
+        await real(key, **kwargs)
         raise RuntimeError("connection reset")
 
     monkeypatch.setattr(backend, "mark_trace_purged", commits_then_fails)
     with pytest.raises(RuntimeError, match="connection reset"):
         await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
 
-    [row] = await backend.trace_purge_rows()
-    assert row["committed_at"] is None  # the purge stays in force, pending, for the retry to commit
+    # This call removed nothing (the mark comes first), so its own row is undone whether the key is alive or not.
+    assert await backend.trace_purge_rows() == []
     monkeypatch.setattr(backend, "mark_trace_purged", real)
     retry = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
     assert retry["success"] is True
@@ -417,6 +417,7 @@ async def test_a_key_recreated_by_a_rollback_stamps_the_ledger_and_keeps_its_nam
 
     [after] = await backend.trace_purge_rows()
     assert after["rewritten_at"] is not None  # stamped
+    await asyncio.sleep(0.01)  # a recall that starts within 1 ms of the stamp is scrubbed by design (the stamp is >= purged_at + 1 ms)
     await manager.recall(project_id, query="customer note", profile="balanced", trace=TRACE)
     await manager.trace_recorder.drain(backend)
     fresh = [r for r in await backend.list_trace_events() if r["kind"] == "recall" and r["at"] >= after["rewritten_at"]]
