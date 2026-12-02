@@ -95,7 +95,8 @@ class SQLiteBackend(StorageBackend):
         pepper = trace_pepper()
         scope = self.trace_scope or str(self.db_path.resolve())
         self.trace_salt = derive_trace_salt(pepper, scope) if pepper else None
-        if pepper is None:
+        if pepper is None and self.trace_scope is not None:
+            # Only a hosted store (the runtime sets a scope) is meant to trace; local MCP/CLI use is not a misconfiguration.
             logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
 
     async def init(self) -> None:

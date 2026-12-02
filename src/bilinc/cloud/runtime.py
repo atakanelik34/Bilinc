@@ -49,13 +49,14 @@ from bilinc.security.secret_scan import ScanResult, scan_write, scanning_enabled
 
 logger = logging.getLogger(__name__)
 
-#: Hermes-contract fields that ride along in entry metadata rather than as
-#: first-class MemoryEntry columns. Mirrors the local MCP server's behavior so
-#: hosted and local entries stay shape-compatible.
 #: Seconds a request may wait for queued trace rows (recall log reads, purge tombstoning).
 TRACE_DRAIN_TIMEOUT = 5.0
 #: Most a plane close spends on each trace phase (drain, final seal); also capped at a third of the close timeout.
 TRACE_CLOSE_PHASE_TIMEOUT = 3.0
+
+#: Hermes-contract fields that ride along in entry metadata rather than as
+#: first-class MemoryEntry columns. Mirrors the local MCP server's behavior so
+#: hosted and local entries stay shape-compatible.
 _METADATA_PASSTHROUGH = ("source", "session_id", "canonical", "priority", "ttl")
 
 
@@ -174,12 +175,10 @@ def _scan_write(
     return scan
 
 
-def _trace_salt(plane: Any) -> bytes:
-    """The project's key-commitment salt, held by its backend. Raises when the store has none (the row is then dropped and counted)."""
+def _trace_salt(plane: Any) -> bytes | None:
+    """The project's key-commitment salt, held by its backend; None when the store has none (no pepper: no row can be built)."""
     salt = getattr(getattr(plane, "backend", None), "trace_salt", None)
-    if not isinstance(salt, bytes):
-        raise ValueError("trace_salt_unavailable")
-    return salt
+    return salt if isinstance(salt, bytes) else None
 
 
 def _split_labels(who: dict[str, Any], source: Any, session_id: Any) -> dict[str, str | None]:
@@ -1059,13 +1058,18 @@ class ProjectRuntimeManager:
         )
         try:
             plane = await self.get_plane(project_id)
+            salt = _trace_salt(plane)
+            if salt is None:
+                # No pepper: skip building the row (the store already warned once); just count the drop.
+                self.trace_recorder.count_drop()
+                return {"recall_id": new_trace_id("recall"), **payload}
             row = build_recall_event(
                 query=query,
                 profile=profile,
                 results=payload.get("results"),
                 at=time.time(),
                 attribution=trace,
-                salt=_trace_salt(plane),
+                salt=salt,
             )
             recall_id = row["id"]
             self.trace_recorder.record(getattr(plane, "backend", None), row)
@@ -1516,6 +1520,10 @@ class ProjectRuntimeManager:
         connection's, else the caller's, and a differing client value is kept as `claimed_session_id`.
         """
         try:
+            salt = _trace_salt(plane)
+            if salt is None:
+                self.trace_recorder.count_drop()  # no pepper: nothing to build, nothing to log per write
+                return
             if op in ("revise", "confirm"):
                 self.trace_recorder.note_rewritten(getattr(plane, "backend", None), key)  # before the row's own time
             row = build_write_event(
@@ -1527,7 +1535,7 @@ class ProjectRuntimeManager:
                 session_id=labels["session_id"],
                 claimed_source=labels["claimed_source"],
                 claimed_session_id=labels["claimed_session_id"],
-                salt=_trace_salt(plane),
+                salt=salt,
             )
             self.trace_recorder.record(getattr(plane, "backend", None), row)
         except Exception as error:

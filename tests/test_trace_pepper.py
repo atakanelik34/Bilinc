@@ -78,6 +78,35 @@ async def test_without_a_pepper_the_backend_has_no_salt(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_the_missing_pepper_warning_is_for_hosted_stores_not_local_ones(tmp_path, monkeypatch, caplog):
+    monkeypatch.delenv(PEPPER_ENV)
+    local = SQLiteBackend(str(tmp_path / "local.db"))  # local MCP / CLI: no trace_scope, nobody asked for trace
+    with caplog.at_level("WARNING", logger="bilinc.storage.sqlite"):
+        await local.init()
+    assert not [r for r in caplog.records if PEPPER_ENV in r.getMessage()]
+    await local.close()
+    hosted = SQLiteBackend(str(tmp_path / "hosted.db"), trace_scope="bilinc_p_a")
+    with caplog.at_level("WARNING", logger="bilinc.storage.sqlite"):
+        await hosted.init()
+    assert [r for r in caplog.records if PEPPER_ENV in r.getMessage()]
+    await hosted.close()
+
+
+@pytest.mark.asyncio
+async def test_without_a_pepper_each_recall_and_write_counts_a_drop_without_a_warning(tmp_path, monkeypatch, caplog):
+    monkeypatch.delenv(PEPPER_ENV)
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="refund.limit", value="$25")
+    with caplog.at_level("WARNING", logger="bilinc.cloud.runtime"):
+        await manager.revise(project_id, key="refund.limit", value="$30", trace=TRACE)
+        await manager.recall(project_id, query="refund", profile="balanced", trace=TRACE)
+    assert manager.trace_recorder.drop_total == 2
+    assert not [r for r in caplog.records if "could not be built" in r.getMessage()]
+    await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_without_a_pepper_writes_and_recall_work_but_no_trace_rows_are_stored(tmp_path, monkeypatch):
     monkeypatch.delenv(PEPPER_ENV)
     manager = ProjectRuntimeManager(tmp_path)

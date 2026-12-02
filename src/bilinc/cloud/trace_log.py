@@ -637,6 +637,8 @@ class TraceRecorder:
             self._arm(state)
 
     def _arm(self, state: _SealState) -> None:
+        if state.timer is not None and not state.timer.done():
+            return  # one timer at a time: replacing a running one would leave it untracked
         state.timer = asyncio.get_running_loop().create_task(self._seal_later(state))
 
     async def _seal_later(self, state: _SealState) -> None:

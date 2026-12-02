@@ -469,3 +469,19 @@ async def test_a_cancel_inside_the_trace_phases_of_a_plane_close_still_terminate
 
 async def _record(sink):
     sink.append(True)
+
+
+@pytest.mark.asyncio
+async def test_arming_twice_keeps_one_timer(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "arm.db"))
+    await backend.init()
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    state = recorder._state(backend)
+    recorder._arm(state)
+    first = state.timer
+    recorder._arm(state)  # a second arm must not orphan the running timer
+    assert state.timer is first
+    await asyncio.sleep(0)
+    assert sum(1 for task in asyncio.all_tasks() if "_seal_later" in repr(task)) == 1
+    await recorder.close()
+    await backend.close()
