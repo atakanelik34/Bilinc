@@ -55,6 +55,8 @@ SIDECAR_CAPABILITIES = [
     # Revise, forget and confirm accept `source`, `session_id` and `trace`: provenance lands in the audit
     # trail and a `server_observed` write trace event is logged.
     "write_provenance",
+    # POST /v1/projects/{id}/trace/recalls lists logged recalls (newest first, `before` cursor) for the dashboard.
+    "trace_recall_log",
 ]
 
 
@@ -127,6 +129,11 @@ class HistoryRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
     limit: int = Field(default=20, ge=1, le=MAX_HISTORY_LIMIT)
     values: Literal["full", "preview", "none"] = "full"
+
+
+class RecallLogRequest(BaseModel):
+    limit: int = Field(default=50, ge=1, le=100)
+    before: float | None = Field(default=None, allow_inf_nan=False)
 
 
 class ListRequest(BaseModel):
@@ -348,6 +355,15 @@ def create_app(
     ):
         with _runtime_errors():
             return await manager.history(project_id, **payload.model_dump())
+
+    @app.post("/v1/projects/{project_id}/trace/recalls")
+    async def recall_log(
+        project_id: str,
+        payload: RecallLogRequest,
+        _: None = Depends(require_sidecar_token),
+    ):
+        with _runtime_errors():
+            return await manager.recall_log(project_id, **payload.model_dump())
 
     @app.post("/v1/projects/{project_id}/memories")
     async def list_memories(

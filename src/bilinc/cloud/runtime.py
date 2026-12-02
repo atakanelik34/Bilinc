@@ -495,6 +495,45 @@ def _state_value(state: Any) -> Any:
     return state.get("value") if isinstance(state, dict) else None
 
 
+MAX_RECALL_LOG_LIMIT = 100
+
+
+def _recall_log_item(row: dict[str, Any]) -> dict[str, Any]:
+    payload = row.get("payload") or {}
+    results = []
+    for item in payload.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("purged"):
+            results.append(
+                {"key": None, "entry_version": None, "rank": item.get("rank"), "score": item.get("score"), "purged": True}
+            )
+        else:
+            results.append(
+                {
+                    "key": item.get("key"),
+                    "entry_version": item.get("entry_version"),
+                    "rank": item.get("rank"),
+                    "score": item.get("score"),
+                    "claim_status": item.get("claim_status"),
+                    "purged": False,
+                }
+            )
+    entry: dict[str, Any] = {
+        "id": row["id"],
+        "at": row["at"],
+        "trust": row.get("trust"),
+        "source": row.get("source"),
+        "session_id": row.get("session_id"),
+        "profile": payload.get("profile"),
+        "results": results,
+        "sealed": row.get("sealed_by") is not None,
+    }
+    if isinstance(payload.get("query_text"), str):
+        entry["query_text"] = payload["query_text"]
+    return entry
+
+
 def history_records(rows: list[Any], *, values: str) -> list[dict[str, Any]]:
     """Turn newest-first audit rows for one key into public history records.
 
@@ -1084,6 +1123,31 @@ class ProjectRuntimeManager:
         if len(result["entries"]) > 1 and len(json.dumps(result, default=str)) > MAX_HISTORY_RESPONSE_BYTES:
             raise ValueError("response_too_large")
         return result
+
+    @_leased_plane
+    async def recall_log(self, project_id: str, *, limit: int = 50, before: float | None = None) -> dict[str, Any]:
+        """Recent recalls of this project, newest first. Read-only: key names, versions and scores.
+
+        Never returns memory values, the query hash, or who asked (`actor_id_hash`, connection). Query text
+        appears only if a row stored it (workspace trace detail, not available in M1). A result whose key was
+        purged is returned as `{"key": null, "entry_version": null, "purged": true, rank, score}`: the
+        tombstone marker is not exposed. Pages by `before`, the previous page's `next_before`, which compares
+        `at` alone: a recall sharing the exact float `at` of a page's last row could be skipped (accepted for M1).
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_RECALL_LOG_LIMIT:
+            raise ValueError("invalid_request")
+        if before is not None and (isinstance(before, bool) or not isinstance(before, (int, float)) or not math.isfinite(before)):
+            raise ValueError("invalid_request")
+        plane = await self.get_plane(project_id)
+        backend = getattr(plane, "backend", None)
+        list_events = getattr(backend, "list_trace_events", None)
+        if list_events is None:
+            return {"recalls": [], "next_before": None}
+        await self.trace_recorder.drain(backend)  # writes already handed over show up in the very next read
+        rows = await list_events(kind="recall", before=before, limit=limit + 1, newest_first=True)
+        page = rows[:limit]
+        recalls = [_recall_log_item(row) for row in page]
+        return {"recalls": recalls, "next_before": page[-1]["at"] if len(rows) > limit else None}
 
     @_leased_plane
     async def list_memories(
