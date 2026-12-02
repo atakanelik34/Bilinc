@@ -376,6 +376,8 @@ class PostgresBackend(StorageBackend):
                     ON trace_events(session_id, tool_use_id, kind) WHERE tool_use_id IS NOT NULL;
                 -- Purge tombstoning finds the rows naming a key without scanning the table: write rows by
                 -- their key, recall rows by containment of {"results": [{"key": K}]}.
+                CREATE INDEX IF NOT EXISTS idx_trace_events_sealed_by
+                    ON trace_events(sealed_by) WHERE sealed_by IS NOT NULL;
                 CREATE INDEX IF NOT EXISTS idx_trace_events_write_key
                     ON trace_events ((payload->>'key')) WHERE kind = 'write';
                 CREATE INDEX IF NOT EXISTS idx_trace_events_recall_results
@@ -1533,6 +1535,37 @@ class PostgresBackend(StorageBackend):
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 yield bool(await conn.fetchval(postgres_chain_lock.trace_seal_try_lock_sql()))
+
+    async def list_trace_seal_batches(self, older_than: float, limit: int = 200) -> List[dict]:
+        """Sealed batches whose every row is older than `older_than` (oldest first): `[{seal_id, count}]`.
+
+        A batch with even one newer row is not listed, and unsealed rows are never part of one.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch(
+                "SELECT sealed_by AS seal_id, count(*) AS count FROM trace_events WHERE sealed_by IS NOT NULL "
+                "GROUP BY sealed_by HAVING max(at) < $1 ORDER BY min(at), sealed_by LIMIT $2",
+                float(older_than),
+                int(limit),
+            )
+        return [{"seal_id": r["seal_id"], "count": int(r["count"])} for r in records]
+
+    async def delete_trace_batches(self, seal_ids: List[str], older_than: float) -> int:
+        """Delete whole sealed batches; a batch that still holds a row at or after `older_than` is left alone."""
+        if not seal_ids:
+            return 0
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM trace_events t WHERE t.sealed_by = ANY($1::text[]) AND NOT EXISTS ("
+                "SELECT 1 FROM trace_events n WHERE n.sealed_by = t.sealed_by AND n.at >= $2)",
+                seal_ids,
+                float(older_than),
+            )
+        return int(result.split()[-1])
 
     #: Write rows: the key name becomes the marker (and `ref_id` too), `purged` is set. Uses the expression index.
     _TOMBSTONE_WRITES_SQL = (

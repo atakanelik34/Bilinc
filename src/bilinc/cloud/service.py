@@ -59,6 +59,9 @@ SIDECAR_CAPABILITIES = [
     "trace_recall_log",
     # POST /v1/projects/{id}/trace/seals/{seal_id}/verify re-checks one trace seal: {seal_id, checked, ok, tombstoned}.
     "trace_seal_verify",
+    # POST /v1/projects/{id}/trace/prune {older_than_days} deletes whole sealed trace batches older than that
+    # (retention, spec 17.1) and logs a `trace_prune` ledger event: {seals_pruned, rows_pruned, older_than}.
+    "trace_prune",
 ]
 
 
@@ -136,6 +139,10 @@ class HistoryRequest(BaseModel):
 class RecallLogRequest(BaseModel):
     limit: int = Field(default=50, ge=1, le=100)
     before: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class TracePruneRequest(BaseModel):
+    older_than_days: int = Field(ge=1, le=3650, strict=True)
 
 
 class ListRequest(BaseModel):
@@ -377,6 +384,15 @@ def create_app(
     ):
         with _runtime_errors():
             return await manager.verify_seal(project_id, seal_id)
+
+    @app.post("/v1/projects/{project_id}/trace/prune")
+    async def prune_trace(
+        project_id: str,
+        payload: TracePruneRequest,
+        _: None = Depends(require_sidecar_token),
+    ):
+        with _runtime_errors():
+            return await manager.prune_trace(project_id, **payload.model_dump())
 
     @app.post("/v1/projects/{project_id}/memories")
     async def list_memories(

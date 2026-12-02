@@ -223,6 +223,9 @@ class SQLiteBackend(StorageBackend):
             "CREATE INDEX IF NOT EXISTS idx_trace_events_unsealed ON trace_events (at, id) WHERE sealed_by IS NULL"
         )
         self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_events_sealed_by ON trace_events (sealed_by) WHERE sealed_by IS NOT NULL"
+        )
+        self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem ON trace_events (session_id, tool_use_id, kind) "
             "WHERE tool_use_id IS NOT NULL"
         )
@@ -1188,6 +1191,40 @@ class SQLiteBackend(StorageBackend):
             c.rollback()
             raise
         return marked
+
+    async def list_trace_seal_batches(self, older_than: float, limit: int = 200) -> List[dict]:
+        """Sealed batches whose every row is older than `older_than` (oldest first): `[{seal_id, count}]`.
+
+        A batch with even one newer row is not listed, and unsealed rows are never part of one.
+        """
+        rows = self._get_conn().execute(
+            "SELECT sealed_by AS seal_id, count(*) AS count FROM trace_events WHERE sealed_by IS NOT NULL "
+            "GROUP BY sealed_by HAVING max(at) < ? ORDER BY min(at), sealed_by LIMIT ?",
+            (float(older_than), int(limit)),
+        ).fetchall()
+        return [{"seal_id": row["seal_id"], "count": int(row["count"])} for row in rows]
+
+    async def delete_trace_batches(self, seal_ids: List[str], older_than: float) -> int:
+        """Delete whole sealed batches in one transaction; a batch that still holds a row at or after `older_than` is left alone."""
+        if not seal_ids:
+            return 0
+        c = self._get_conn()
+        deleted = 0
+        try:
+            for start in range(0, len(seal_ids), self._TRACE_STAMP_CHUNK):
+                chunk = seal_ids[start : start + self._TRACE_STAMP_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                cursor = c.execute(
+                    f"DELETE FROM trace_events WHERE sealed_by IN ({marks}) AND NOT EXISTS ("
+                    "SELECT 1 FROM trace_events n WHERE n.sealed_by = trace_events.sealed_by AND n.at >= ?)",
+                    [*chunk, float(older_than)],
+                )
+                deleted += int(cursor.rowcount or 0)
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return deleted
 
     async def tombstone_trace_key(self, key: str) -> int:
         """Replace a purged key's name in recall results and write events; stored event hashes stay.

@@ -1178,6 +1178,23 @@ class ProjectRuntimeManager:
         return {"seal_id": seal_id, **await verify_trace_seal(backend, seal_id)}
 
     @_leased_plane
+    async def prune_trace(self, project_id: str, *, older_than_days: int) -> dict[str, Any]:
+        """Retention: delete this project's whole sealed trace batches that are entirely older than `older_than_days`.
+
+        Returns `{seals_pruned, rows_pruned, older_than}` (`older_than` is the epoch cutoff used; `skipped: true`
+        appears when another worker held the prune lock). A `trace_prune` event in the ledger lists what went, and
+        `verify_seal` then reports those seals as `pruned`. Unsealed rows and batches with any newer row stay.
+        """
+        if isinstance(older_than_days, bool) or not isinstance(older_than_days, int) or not 1 <= older_than_days <= 3650:
+            raise ValueError("invalid_request")
+        plane = await self.get_plane(project_id)
+        backend = getattr(plane, "backend", None)
+        cutoff = time.time() - older_than_days * 86400.0
+        if not hasattr(backend, "list_trace_seal_batches"):
+            return {"seals_pruned": 0, "rows_pruned": 0, "older_than": cutoff}
+        return {**await self.trace_recorder.prune(backend, cutoff), "older_than": cutoff}
+
+    @_leased_plane
     async def recall_log(self, project_id: str, *, limit: int = 50, before: float | None = None) -> dict[str, Any]:
         """Recent recalls of this project, newest first. Read-only: key names, versions and scores.
 

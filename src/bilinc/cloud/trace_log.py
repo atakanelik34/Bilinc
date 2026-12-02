@@ -34,6 +34,14 @@ from bilinc.core.trace import batch_hash, canonical_event_hash, key_digest, scru
 logger = logging.getLogger(__name__)
 
 SEAL_LIMIT = 5000
+#: Retention defaults (spec 17.1): trace events are kept 90 days on Free and Pro, one year on Team and up,
+#: configurable on Enterprise; the seals themselves stay as long as the audit log. The control plane passes the
+#: plan's value as `older_than_days` to the prune route; the sidecar applies whatever it is told.
+RETENTION_DAYS_FREE_PRO = 90
+RETENTION_DAYS_TEAM_UP = 365
+#: Seals pruned per `trace_prune` ledger event, and the most one prune call looks at.
+PRUNE_EVENT_SEALS = 200
+PRUNE_MAX_SEALS = 5000
 #: Rows waiting per store before new ones are dropped (and counted).
 MAX_QUEUE = 10_000
 #: Rows per insert statement.
@@ -145,6 +153,60 @@ async def seal_pending(backend: Any, *, limit: int = SEAL_LIMIT) -> str | None:
     return seal_id
 
 
+def _event_payload(event: Any) -> dict[str, Any]:
+    body = event.payload_json
+    body = json.loads(body) if isinstance(body, str) else (body or {})
+    return body if isinstance(body, dict) else {}
+
+
+async def prune_trace(backend: Any, older_than: float) -> dict[str, int]:
+    """Delete whole sealed batches whose every row is older than `older_than` (epoch seconds), and say so in the ledger.
+
+    Retention (spec 17.1) never deletes single rows: that would make the seal fail its count. A batch goes only
+    when all of its rows are older than the cutoff and they are exactly the rows its seal covers; a batch with
+    one newer row stays whole, and unsealed rows are never touched. Before deleting, one `trace_prune` event is
+    appended to the hash chain listing the seal ids and row counts being removed, so an audit can explain why a
+    seal has no rows (`verify_trace_seal` reports it as `pruned`). Returns `{seals_pruned, rows_pruned}`.
+    Callers that can race (the recorder) serialize it with the seal lock.
+    """
+    seals_pruned = rows_pruned = 0
+    batches = await backend.list_trace_seal_batches(older_than, PRUNE_MAX_SEALS)
+    if not batches:
+        return {"seals_pruned": 0, "rows_pruned": 0}
+    covered: dict[str, int] = {}
+    for start in range(0, len(batches), PRUNE_EVENT_SEALS):
+        ids = [batch["seal_id"] for batch in batches[start : start + PRUNE_EVENT_SEALS]]
+        for event in await backend.list_memory_events(ids=ids):
+            if event.operation == EventOperation.TRACE_SEAL.value:
+                covered[event.id] = _event_payload(event).get("count")
+    eligible = [batch for batch in batches if covered.get(batch["seal_id"]) == batch["count"]]
+    for start in range(0, len(eligible), PRUNE_EVENT_SEALS):
+        chunk = eligible[start : start + PRUNE_EVENT_SEALS]
+        await backend.append_memory_event(
+            operation=EventOperation.TRACE_PRUNE.value,
+            subject=f"trace-prune:{chunk[0]['seal_id']}..{chunk[-1]['seal_id']}",
+            source="bilinc.cloud.trace",
+            payload_json={
+                "older_than": float(older_than),
+                "seals": [{"seal_id": batch["seal_id"], "count": batch["count"]} for batch in chunk],
+                "seals_pruned": len(chunk),
+                "rows_pruned": sum(batch["count"] for batch in chunk),
+            },
+        )
+        rows_pruned += await backend.delete_trace_batches([batch["seal_id"] for batch in chunk], older_than)
+        seals_pruned += len(chunk)
+    return {"seals_pruned": seals_pruned, "rows_pruned": rows_pruned}
+
+
+async def _was_pruned(backend: Any, seal_id: str, count: Any) -> bool:
+    """True when a `trace_prune` event lists this seal with the seal's own row count."""
+    for event in await backend.list_memory_events(operation=EventOperation.TRACE_PRUNE.value):
+        for item in _event_payload(event).get("seals") or []:
+            if isinstance(item, dict) and item.get("seal_id") == seal_id and item.get("count") == count:
+                return True
+    return False
+
+
 def _is_tombstoned(row: dict[str, Any]) -> bool:
     payload = row.get("payload") or {}
     if payload.get("purged") is True:  # write events
@@ -156,6 +218,9 @@ def _is_tombstoned(row: dict[str, Any]) -> bool:
 async def verify_trace_seal(backend: Any, seal_id: str) -> dict[str, Any]:
     """Re-check one seal from the stored rows.
 
+    A seal whose whole batch was removed by retention (a `trace_prune` event lists it) returns
+    `{"checked": 0, "ok": True, "tombstoned": 0, "pruned": True}`: nothing is left to check, and that is not a failure.
+
     Stored `event_hash` values must still add up to the seal's `batch_hash` and `count`, and every row, purged
     or not, must still hash to its stored `event_hash`: the hash commits to key digests, which a purge keeps.
     `tombstoned` only counts the rows a purge rewrote.
@@ -166,6 +231,9 @@ async def verify_trace_seal(backend: Any, seal_id: str) -> dict[str, Any]:
     seal = events[0].payload_json
     seal = json.loads(seal) if isinstance(seal, str) else (seal or {})
     rows = await backend.list_trace_events(sealed_by=seal_id)
+    if not rows and seal.get("count") and await _was_pruned(backend, seal_id, seal.get("count")):
+        # Retention removed the whole batch and logged it: the seal stays in the chain, its rows are gone by design.
+        return {"checked": 0, "ok": True, "tombstoned": 0, "pruned": True}
     tombstoned = sum(1 for row in rows if _is_tombstoned(row))
     salt = getattr(backend, "trace_salt", None)
     rows_ok = salt is not None and all(canonical_event_hash(row, salt) == row["event_hash"] for row in rows)
@@ -412,6 +480,22 @@ class TraceRecorder:
                 )
                 self._arm(state)
             return seal_id
+
+    async def prune(self, backend: Any, older_than: float) -> dict[str, Any]:
+        """Retention for one store (see `prune_trace`), serialized with its seals and trace inserts.
+
+        On Postgres it also takes the per-schema seal lock, so two workers never prune at once; a worker that
+        cannot get it returns zeros with `skipped: True` and the next call does the work.
+        """
+        state = self._state(backend)
+        async with state.lock, state.sem:
+            guard = getattr(backend, "trace_seal_guard", None)
+            if guard is None:
+                return await prune_trace(backend, older_than)
+            async with guard() as acquired:
+                if not acquired:
+                    return {"seals_pruned": 0, "rows_pruned": 0, "skipped": True}
+                return await prune_trace(backend, older_than)
 
     async def seal_and_release(self, backend: Any) -> None:
         """Final seal for a store that is about to close; forgets its seal state. Never raises."""
