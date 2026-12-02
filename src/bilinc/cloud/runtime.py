@@ -692,6 +692,11 @@ class ProjectRuntimeManager:
             await asyncio.wait_for(self.trace_recorder.drain(backend), self._close_timeout)
         except asyncio.TimeoutError:
             logger.warning("Pending trace writes did not finish before the plane closed")
+        # Final seal for this store (never raises past its own handling; bounded like the drain).
+        try:
+            await asyncio.wait_for(self.trace_recorder.seal_and_release(backend), self._close_timeout)
+        except Exception:
+            logger.warning("Final trace seal did not finish before the plane closed", exc_info=True)
         if self._indexer is not None and schema:
             self._indexer.forget_tenant(schema)
         close = getattr(backend, "close", None)

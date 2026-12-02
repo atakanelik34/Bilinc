@@ -259,6 +259,8 @@ def create_app(
             "capabilities": SIDECAR_CAPABILITIES,
             # Recall trace rows that never reached the store since this process started.
             "trace_drop_total": manager.trace_recorder.drop_total,
+            # Seal attempts that failed (rows stay unsealed and are retried).
+            "trace_seal_failure_total": manager.trace_recorder.seal_failure_total,
         }
 
     @app.post("/v1/projects/{project_id}/commit")
