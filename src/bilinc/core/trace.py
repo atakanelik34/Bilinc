@@ -1,7 +1,7 @@
 """Trace events (recall, write, bind, tool_event): ids, canonical hashes and seal batches.
 
-Pure functions, no I/O. Rows hold key names, versions, scores and hashes; never memory values,
-and never query text (that needs the workspace "trace detail" setting, which M1 does not have).
+Pure functions, no I/O. Rows hold key names, versions, scores and keyed hashes (`keyed`: HMAC under the
+project salt, for queries, actors and connections); never memory values, and never query text (that needs the workspace "trace detail" setting, which M1 does not have).
 """
 
 from __future__ import annotations
@@ -56,8 +56,23 @@ def new_trace_id(kind: str, now: Optional[float] = None) -> str:
     return f"{prefix}_{_ulid(now)}"
 
 
-def query_hash(query: str) -> str:
-    return hashlib.sha256(str(query).strip().encode("utf-8")).hexdigest()
+def keyed(salt: bytes, value: Any) -> str:
+    """`HMAC-SHA256(salt, value)` as hex: how every identifier a trace row stores is made project-private.
+
+    Query text, the actor hash and the connection id all go through this one function, so equal inputs in two
+    projects never produce equal stored values, and anything that later has to compare against a stored value
+    (the M3 bind check) must derive it here with the same project salt.
+    """
+    return hmac.new(salt, str(value).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def query_hash(salt: bytes, query: str) -> str:
+    """Keyed hash of a recall query (trimmed); the text itself is never stored."""
+    return keyed(salt, str(query).strip())
+
+
+def _keyed_or_none(salt: bytes, value: Any) -> Optional[str]:
+    return keyed(salt, value) if value else None
 
 
 def _canonical(value: Any) -> str:
@@ -211,14 +226,14 @@ def build_recall_event(
         "trust": TRUST_SERVER,
         "at": float(at),
         "received_at": float(at),
-        "actor_id_hash": who.get("actor_id_hash"),
-        "connection": who.get("connection"),
+        "actor_id_hash": _keyed_or_none(salt, who.get("actor_id_hash")),
+        "connection": _keyed_or_none(salt, who.get("connection")),
         "source": who.get("source"),
         "session_id": who.get("session_id"),
         "prompt_id": None,
         "tool_use_id": None,
         "ref_id": None,
-        "payload": {"query_hash": query_hash(query), "profile": profile, "results": _result_rows(results)},
+        "payload": {"query_hash": query_hash(salt, query), "profile": profile, "results": _result_rows(results)},
         "sealed_by": None,
     }
     row["event_hash"] = canonical_event_hash(row, salt)
@@ -266,8 +281,8 @@ def build_write_event(
         "trust": TRUST_SERVER,
         "at": float(at),
         "received_at": float(at),
-        "actor_id_hash": who.get("actor_id_hash"),
-        "connection": who.get("connection"),
+        "actor_id_hash": _keyed_or_none(salt, who.get("actor_id_hash")),
+        "connection": _keyed_or_none(salt, who.get("connection")),
         "source": source,
         "session_id": session_id,
         "prompt_id": None,

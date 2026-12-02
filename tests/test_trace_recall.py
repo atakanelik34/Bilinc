@@ -4,6 +4,7 @@ from uuid import uuid4
 import pytest
 
 from bilinc.cloud.runtime import ProjectRuntimeManager
+from bilinc.core.trace import keyed
 
 
 @pytest.mark.asyncio
@@ -40,7 +41,7 @@ async def test_recall_returns_before_the_trace_write_finishes(tmp_path):
     rows = await plane.backend.list_trace_events(kind="recall")
     assert [row["id"] for row in rows] == [result["recall_id"]]
     assert rows[0]["source"] == "mcp:Claude Code"
-    assert rows[0]["actor_id_hash"] == "a" * 64
+    assert rows[0]["actor_id_hash"] == keyed(plane.backend.trace_salt, "a" * 64)
     assert rows[0]["payload"]["results"][0]["key"] == "refund.limit"
     assert "query" not in rows[0]["payload"]  # query text is never stored without trace detail
     assert manager.trace_recorder.drop_total == 0

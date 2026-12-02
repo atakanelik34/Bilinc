@@ -7,6 +7,8 @@ from bilinc.core.trace import (
     build_recall_event,
     canonical_event_hash,
     new_trace_id,
+    build_write_event,
+    keyed,
     query_hash,
     tombstone_payload,
 )
@@ -51,7 +53,7 @@ def test_recall_event_stores_hashes_and_keys_never_query_text_or_values():
     assert row["trust"] == TRUST_SERVER
     assert row["id"].startswith("rcl_")
     assert row["payload"] == {
-        "query_hash": query_hash("refund limit"),
+        "query_hash": query_hash(SALT, "refund limit"),
         "profile": "balanced",
         "results": [
             {"key": "refund.limit", "entry_version": "v1_a", "rank": 1, "score": 0.91, "claim_status": None},
@@ -63,6 +65,39 @@ def test_recall_event_stores_hashes_and_keys_never_query_text_or_values():
     assert row["source"] == "mcp:Claude Code"
     assert row["session_id"] is None and row["prompt_id"] is None and row["sealed_by"] is None
     assert row["event_hash"] == canonical_event_hash(row, SALT)
+
+
+def test_keyed_is_an_hmac_that_differs_per_salt_and_value():
+    import hashlib
+    import hmac
+
+    assert keyed(SALT, "x") == hmac.new(SALT, b"x", hashlib.sha256).hexdigest()
+    assert keyed(SALT, "x") != keyed(b"j" * 32, "x")
+    assert keyed(SALT, "x") != keyed(SALT, "y")
+    assert keyed(SALT, "x") != hashlib.sha256(b"x").hexdigest()
+
+
+def test_query_hash_is_keyed_by_the_project_salt_and_trims():
+    import hashlib
+
+    assert query_hash(SALT, "  q ") == query_hash(SALT, "q") == keyed(SALT, "q")
+    assert query_hash(SALT, "q") != query_hash(b"j" * 32, "q")
+    assert query_hash(SALT, "q") != hashlib.sha256(b"q").hexdigest()
+
+
+def test_actor_and_connection_are_stored_keyed_so_they_do_not_correlate_across_projects():
+    who = {"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "api"}
+    other = b"j" * 32
+    recall = build_recall_event(query="q", profile="fast", results=[], at=1.0, attribution=who, salt=SALT)
+    write = build_write_event(op="revise", key="k", entry_version="v1", at=1.0, attribution=who, salt=SALT)
+    for row in (recall, write):
+        assert row["actor_id_hash"] == keyed(SALT, "a" * 64) != "a" * 64
+        assert row["connection"] == keyed(SALT, "c" * 64) != "c" * 64
+        assert row["event_hash"] == canonical_event_hash(row, SALT)
+    again = build_recall_event(query="q", profile="fast", results=[], at=1.0, attribution=who, salt=other)
+    assert again["actor_id_hash"] != recall["actor_id_hash"] and again["connection"] != recall["connection"]
+    nobody = build_recall_event(query="q", profile="fast", results=[], at=1.0, attribution=None, salt=SALT)
+    assert nobody["actor_id_hash"] is None and nobody["connection"] is None
 
 
 def test_event_hash_ignores_seal_and_hash_columns_but_covers_the_payload():

@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from bilinc.cloud.runtime import ProjectRuntimeManager
-from bilinc.core.trace import build_write_event, canonical_event_hash
+from bilinc.core.trace import build_write_event, canonical_event_hash, keyed
 
 SALT = b"w" * 32
 TRACE = {"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "mcp:Claude Code", "session_id": "s-trace"}
@@ -152,7 +152,10 @@ async def test_revise_confirm_and_forget_log_server_observed_write_events(tmp_pa
     backend = (await manager.get_plane(project_id)).backend
     assert [row["payload"]["op"] for row in rows] == ["revise", "confirm", "forget"]
     assert all(row["id"].startswith("wrt_") and row["trust"] == "server_observed" for row in rows)
-    assert all(row["actor_id_hash"] == "a" * 64 and row["connection"] == "c" * 64 for row in rows)
+    assert all(
+        row["actor_id_hash"] == keyed(backend.trace_salt, "a" * 64) and row["connection"] == keyed(backend.trace_salt, "c" * 64)
+        for row in rows
+    )
     assert all(row["source"] == "mcp:Claude Code" and row["session_id"] == "s-trace" for row in rows)
     assert rows[0]["payload"] == {
         "op": "revise",
