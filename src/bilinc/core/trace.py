@@ -359,6 +359,32 @@ def row_key_digests(payload: Any, salt: bytes) -> tuple[Optional[str], Optional[
     return own_digest, digests
 
 
+def stored_digest_matches_salt(
+    payload: Any, own_digest: Optional[str], result_digests: Optional[list[Optional[str]]], salt: bytes
+) -> Optional[bool]:
+    """Whether one stored key digest of a row still equals the digest of its name under `salt`.
+
+    The check for a pepper that no longer matches the data: take one row's stored `key_digest` (a write row) or the
+    first non-NULL entry of its `result_key_digests` (a recall row, aligned with `payload.results`), recompute the
+    digest from the name the row still carries, and compare. Returns None when the row cannot tell (no digest, or
+    its name was already tombstoned), so a log in which every key was purged is never reported as a mismatch.
+    """
+    if not isinstance(payload, dict):
+        return None
+    if own_digest is not None:
+        name = payload.get("key")
+        if isinstance(name, str) and not payload.get("purged"):
+            return key_digest(salt, name) == own_digest
+        return None
+    results = payload.get("results")
+    if result_digests and isinstance(results, list):
+        for item, stored in zip(results, result_digests):
+            name = item.get("key") if isinstance(item, dict) else None
+            if stored is not None and isinstance(name, str) and not item.get("purged"):
+                return key_digest(salt, name) == stored
+    return None
+
+
 def tombstone_payload_by_digest(payload: dict[str, Any], digest: str, salt: bytes) -> tuple[dict[str, Any], bool]:
     """`tombstone_payload` for a key known only by its commitment digest: the name is read from the row itself.
 

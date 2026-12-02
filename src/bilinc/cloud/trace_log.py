@@ -446,7 +446,7 @@ async def verify_trace_seal(backend: Any, seal_id: str) -> dict[str, Any]:
     tombstoned = sum(1 for row in rows if _is_tombstoned(row))
     salt = getattr(backend, "trace_salt", None)
     if salt is None:
-        raise ValueError("trace_pepper_unavailable")
+        raise ValueError("trace_pepper_mismatch" if getattr(backend, "trace_pepper_mismatch", False) else "trace_pepper_unavailable")
     rows_ok = all(canonical_event_hash(row, salt) == row["event_hash"] for row in rows)
     batch_ok = len(rows) == seal.get("count") and batch_hash([row["event_hash"] for row in rows]) == seal.get(
         "batch_hash"
@@ -808,6 +808,8 @@ class TraceRecorder:
         """
         if any(getattr(backend, name, None) is None for name in LEDGER_METHODS):
             return False
+        if not isinstance(getattr(backend, "trace_salt", None), bytes):
+            return False  # no pepper, or one that does not match the stored digests: nothing can be tombstoned (quietly)
         guard = getattr(backend, "trace_seal_guard", None)
         try:
             if guard is None:

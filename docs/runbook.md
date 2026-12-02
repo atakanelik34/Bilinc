@@ -35,10 +35,21 @@ never stored: `salt = HMAC-SHA256(pepper, "bilinc-trace-salt:" + <project schema
 |---|---|---|
 | `BILINC_TRACE_PEPPER` | hex, 64 or more characters (at least 32 bytes), e.g. `openssl rand -hex 32` | Server secret behind every project's trace salt |
 
-Keep it in the secret store, identical on every worker, and back it up apart from the database: losing or
-changing it makes existing trace rows unverifiable and purges unable to tombstone them. With no valid pepper
-the runtime fails closed: recall and writes keep working, but trace rows are not written (counted in
-`trace_drop_total`), `forget` with `purge` and seal verification answer `trace_pepper_unavailable` (503).
+**The pepper must never rotate.** Keep it in the secret store, identical on every worker, and back it up apart
+from the database. Every stored key digest, every purge-ledger row and every sealed event hash was made with it;
+there is no re-keying procedure, so changing it (or losing it) makes existing trace rows unverifiable and purges
+unable to find them. Treat it like a database encryption key: a new pepper is a new, empty trace log.
+
+With no valid pepper the runtime fails closed: recall and writes keep working, but trace rows are not written
+(counted in `trace_drop_total`), `forget` with `purge` and seal verification answer `trace_pepper_unavailable` (503).
+
+A pepper that is set but is not the one the data was written with is caught when a project's store opens: one stored
+key digest is recomputed from its name with the current salt and compared with the stored value. On a mismatch that
+store is trace-unready (no trace rows are written, no digest is backfilled or tombstoned, the purge sweep is idle),
+`forget` with `purge` and seal verification answer `trace_pepper_mismatch` (503) before anything is removed, and
+`GET /health` reports `trace_ready: false` (and drops the trace capabilities) from then on until the process is
+restarted. The log line names the project scope and never a key or a digest. The fix is to restore the original
+pepper and restart; nothing in the data is changed by the check.
 
 ### Recall options (optional)
 

@@ -219,6 +219,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "purge_blocked",
         "audit_store_unavailable",
         "trace_pepper_unavailable",
+        "trace_pepper_mismatch",
         "trace_cleanup_incomplete",
     }
 )
@@ -237,6 +238,9 @@ _ERROR_STATUS = {
     "purge_blocked": 409,
     "audit_store_unavailable": 503,
     "trace_pepper_unavailable": 503,
+    # The stored key digests were made with another pepper than the current one (a rotated or wrong
+    # BILINC_TRACE_PEPPER): trace is off for that store and a purge is refused until the original pepper is restored.
+    "trace_pepper_mismatch": 503,
     # forget(purge): the data is removed, the trace tombstone did not finish in time. Retryable: a repeat finishes it.
     "trace_cleanup_incomplete": 503,
 }
@@ -307,7 +311,8 @@ def create_app(
         # The control plane reads `capabilities` and fails closed when a feature
         # is missing: an older sidecar would silently ignore `if_absent` and
         # overwrite, so create-only writes must never reach one.
-        ready = trace_ready()
+        # Not ready either once a store was opened whose stored digests the pepper no longer reproduces.
+        ready = trace_ready() and not manager.trace_pepper_mismatch
         return {
             "status": "ok",
             "runtimeIsolation": "project_filesystem",

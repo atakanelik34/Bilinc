@@ -698,6 +698,10 @@ class ProjectRuntimeManager:
         self._reaper_task: asyncio.Task | None = None
         # Recall trace rows are written in the background; see bilinc.cloud.trace_log.
         self.trace_recorder = TraceRecorder()
+        #: Set once any store opened by this process found stored key digests that the current pepper does not
+        #: reproduce (a rotated or wrong BILINC_TRACE_PEPPER). Sticky: only a restart with the right pepper clears it.
+        #: /health reports trace as not ready while it is set.
+        self.trace_pepper_mismatch = False
 
     @staticmethod
     def normalize_project_id(project_id: str) -> str:
@@ -758,6 +762,8 @@ class ProjectRuntimeManager:
                 plane.agm_engine.load_beliefs_from_entries(entries)
 
             plane.query_encoder = query_encoder
+            if getattr(plane.backend, "trace_pepper_mismatch", False):
+                self.trace_pepper_mismatch = True
             await self.trace_recorder.attach(plane.backend)  # a purge a restart left unfinished is swept without a write
 
             self._planes[normalized] = plane
@@ -1746,6 +1752,9 @@ class ProjectRuntimeManager:
             # Refuse before anything changes rather than report a purge the audit trail did not do.
             raise ValueError("purge_unsupported")
         if purge and hasattr(plane.backend, "tombstone_trace_key"):
+            if getattr(plane.backend, "trace_pepper_mismatch", False):
+                # The stored digests were made with another pepper: a purge would find no row and report success.
+                raise ValueError("trace_pepper_mismatch")
             if getattr(plane.backend, "trace_salt", None) is None:
                 # No pepper, so the trace log cannot be tombstoned: refuse before anything changes rather than
                 # leave key names in trace rows (or write them anywhere raw).
