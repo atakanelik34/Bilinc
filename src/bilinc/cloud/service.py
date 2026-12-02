@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from bilinc.cloud.runtime import ProjectRuntimeManager
 from bilinc.cloud.trace_log import PRUNE_MIN_DAYS
+from bilinc.core.trace import trace_pepper
 from bilinc.observability import stage_timing
 from bilinc.core.postgres_audit_sync import describe_error, is_connection_failure
 
@@ -64,6 +65,16 @@ SIDECAR_CAPABILITIES = [
     # (retention, spec 17.1) and logs a `trace_prune` ledger event: {seals_pruned, rows_pruned, older_than}.
     "trace_prune",
 ]
+
+# Capabilities that need BILINC_TRACE_PEPPER (digests, seals, purge tombstones). Without a valid pepper they are
+# not advertised, so the control plane shows "not available yet" instead of an empty log.
+# `write_provenance` is not here: source/session land in the audit trail without the pepper.
+TRACE_CAPABILITIES = frozenset({"recall_trace", "trace_recall_log", "trace_seal_verify", "trace_prune"})
+
+
+def trace_ready() -> bool:
+    """True when a valid trace pepper is configured. Reports presence only, never the value."""
+    return trace_pepper() is not None
 
 
 class CommitRequest(BaseModel):
@@ -275,6 +286,12 @@ def create_app(
         yield
         await manager.close()
 
+    if not trace_ready():
+        logger.warning(
+            "BILINC_TRACE_PEPPER is missing or invalid: recall trace is disabled and purge will return "
+            "trace_pepper_unavailable"
+        )
+
     app = FastAPI(title="Bilinc Cloud Runtime", version="0.1.0", lifespan=lifespan)
     app.state.runtime_manager = manager
 
@@ -287,10 +304,12 @@ def create_app(
         # The control plane reads `capabilities` and fails closed when a feature
         # is missing: an older sidecar would silently ignore `if_absent` and
         # overwrite, so create-only writes must never reach one.
+        ready = trace_ready()
         return {
             "status": "ok",
             "runtimeIsolation": "project_filesystem",
-            "capabilities": SIDECAR_CAPABILITIES,
+            "capabilities": [c for c in SIDECAR_CAPABILITIES if ready or c not in TRACE_CAPABILITIES],
+            "trace_ready": ready,
             # Recall trace rows that never reached the store since this process started.
             "trace_drop_total": manager.trace_recorder.drop_total,
             # Seal attempts that failed (rows stay unsealed and are retried).
