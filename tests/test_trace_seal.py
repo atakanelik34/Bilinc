@@ -66,6 +66,8 @@ async def test_seal_appends_a_trace_seal_event_over_the_batch(tmp_path):
     assert payload_of(event) == {
         "from_id": rows[0]["id"],
         "to_id": rows[-1]["id"],
+        "from_at": 1.0,
+        "to_at": 3.0,
         "count": 3,
         "batch_hash": batch_hash([item["event_hash"] for item in rows]),
     }

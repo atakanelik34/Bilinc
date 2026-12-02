@@ -1482,6 +1482,8 @@ class PostgresBackend(StorageBackend):
         unsealed_only: bool = False,
         sealed_by: Optional[str] = None,
         before: Optional[float] = None,
+        since_at: Optional[float] = None,
+        until_at: Optional[float] = None,
         limit: Optional[int] = None,
         newest_first: bool = False,
     ) -> List[dict]:
@@ -1500,6 +1502,12 @@ class PostgresBackend(StorageBackend):
         if before is not None:
             params.append(before)
             clauses.append(f"at < ${len(params)}")
+        if since_at is not None:
+            params.append(since_at)
+            clauses.append(f"at >= ${len(params)}")
+        if until_at is not None:
+            params.append(until_at)
+            clauses.append(f"at <= ${len(params)}")
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "DESC" if newest_first else "ASC"
         sql = f"SELECT {', '.join(self._TRACE_COLUMNS)} FROM trace_events{where} ORDER BY at {order}, id {order}"

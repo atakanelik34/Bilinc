@@ -1144,6 +1144,8 @@ class SQLiteBackend(StorageBackend):
         unsealed_only: bool = False,
         sealed_by: Optional[str] = None,
         before: Optional[float] = None,
+        since_at: Optional[float] = None,
+        until_at: Optional[float] = None,
         limit: Optional[int] = None,
         newest_first: bool = False,
     ) -> List[dict]:
@@ -1160,6 +1162,12 @@ class SQLiteBackend(StorageBackend):
         if before is not None:
             clauses.append("at < ?")
             params.append(before)
+        if since_at is not None:
+            clauses.append("at >= ?")
+            params.append(since_at)
+        if until_at is not None:
+            clauses.append("at <= ?")
+            params.append(until_at)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "DESC" if newest_first else "ASC"
         sql = f"SELECT {', '.join(self._TRACE_COLUMNS)} FROM trace_events{where} ORDER BY at {order}, id {order}"

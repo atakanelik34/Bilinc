@@ -184,3 +184,77 @@ async def test_the_recorder_retry_round_completes_the_first_seal_not_a_second(tm
     assert (await verify_trace_seal(backend, first.id))["ok"] is True
     await recorder.close()
     await close_backend("sqlite", backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_seal_records_its_time_range(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    await seeded(backend, 4)
+    seal_id = await seal_pending(backend)
+    [event] = await backend.list_memory_events(ids=[seal_id])
+    body = event.payload_json if isinstance(event.payload_json, dict) else __import__("json").loads(event.payload_json)
+    rows = await backend.list_trace_events()
+    assert (body["from_at"], body["to_at"]) == (rows[0]["at"], rows[-1]["at"])
+    assert (body["from_id"], body["to_id"]) == (rows[0]["id"], rows[-1]["id"])
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_late_row_older_than_the_seal_cannot_shift_the_retry_window(kind, tmp_path):
+    """A row built earlier, stuck behind a stalled lane, lands after the failed stamp and sorts first.
+
+    Adopting the oldest `missing` unsealed rows took it and broke the hash check (seal 1 then verified
+    `checked 0` forever). The retry adopts by the seal's own (at, id) range instead.
+    """
+    backend = await open_backend(kind, tmp_path)
+    await seeded(backend, 6)  # at = 1.0 .. 6.0
+    real = backend.mark_trace_sealed
+
+    async def always_fails(ids, seal_id):
+        raise RuntimeError("store hiccup")
+
+    backend.mark_trace_sealed = always_fails
+    with pytest.raises(RuntimeError):
+        await seal_pending(backend)
+    [first] = await backend.list_memory_events(operation="trace_seal")
+
+    backend.mark_trace_sealed = real
+    await backend.append_trace_event(row(backend, 0.5, key="late-older"))  # sorts before every sealed row
+    await backend.append_trace_event(row(backend, 99.0, key="later-newer"))
+    again = await seal_pending(backend)
+
+    assert again == first.id
+    assert len(await backend.list_memory_events(operation="trace_seal")) == 1
+    assert (await verify_trace_seal(backend, first.id)) == {"checked": 6, "ok": True, "tombstoned": 0}
+    leftovers = await backend.list_trace_events(unsealed_only=True)
+    assert [item["payload"]["results"][0]["key"] for item in leftovers] == ["late-older", "later-newer"]
+    # they get their own seal next time
+    second = await seal_pending(backend)
+    assert second and second != first.id
+    assert (await verify_trace_seal(backend, second)) == {"checked": 2, "ok": True, "tombstoned": 0}
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_stray_row_inside_the_range_is_not_guessed_at(kind, tmp_path):
+    """If the range holds a row the seal never covered, nothing is adopted: the hash check refuses and a new seal follows."""
+    backend = await open_backend(kind, tmp_path)
+    await seeded(backend, 4)
+    real = backend.mark_trace_sealed
+
+    async def always_fails(ids, seal_id):
+        raise RuntimeError("store hiccup")
+
+    backend.mark_trace_sealed = always_fails
+    with pytest.raises(RuntimeError):
+        await seal_pending(backend)
+    backend.mark_trace_sealed = real
+    await backend.append_trace_event(row(backend, 2.5, key="stray"))
+    again = await seal_pending(backend)
+    [first] = await backend.list_memory_events(operation="trace_seal", newest_first=False, limit=1)
+    assert again is not None
+    assert len(await backend.list_trace_events(sealed_by=first.id)) == 0  # not adopted into the old seal
+    await close_backend(kind, backend)
