@@ -181,17 +181,19 @@ def _trace_salt(plane: Any) -> bytes:
 def _split_labels(who: dict[str, Any], source: Any, session_id: Any) -> dict[str, str | None]:
     """Server labels (from the connection's attribution) and client claims (the write body), kept apart.
 
-    `source` and `session_id` come only from `who`, which the control plane sets from the connection. What the
-    client sent as its own `source`/`session_id` is only a claim: it is kept as `claimed_source` /
-    `claimed_session_id` (when it differs from the server's value) and never shown as the server's fact.
+    `source` is an authority claim: it comes only from `who` (set by the control plane from the connection), and
+    what the client sent is kept as `claimed_source` when it differs. `session_id` is an identifier, not an
+    authority claim: the connection's value wins, else the one the client sent. `claimed_session_id` appears only
+    when both are set and differ.
     """
     server_source = who.get("source") or None
     server_session = who.get("session_id") or None
+    client_session = session_id or None
     return {
         "source": server_source,
-        "session_id": server_session,
+        "session_id": server_session or client_session,
         "claimed_source": source if source and source != server_source else None,
-        "claimed_session_id": session_id if session_id and session_id != server_session else None,
+        "claimed_session_id": client_session if server_session and client_session and client_session != server_session else None,
     }
 
 
@@ -1460,8 +1462,8 @@ class ProjectRuntimeManager:
     ) -> None:
         """Log a `server_observed` write event after a successful write. Best effort: never raises, never waits.
 
-        The row's `source` and `session_id` are the connection's; the client's own labels are stored only as
-        `claimed_source` / `claimed_session_id` in the payload.
+        The row's `source` is the connection's (the client's own is only `claimed_source`); its `session_id` is the
+        connection's, else the caller's, and a differing client value is kept as `claimed_session_id`.
         """
         try:
             row = build_write_event(
@@ -1470,6 +1472,7 @@ class ProjectRuntimeManager:
                 entry_version=version,
                 at=time.time(),
                 attribution=who,
+                session_id=labels["session_id"],
                 claimed_source=labels["claimed_source"],
                 claimed_session_id=labels["claimed_session_id"],
                 salt=_trace_salt(plane),

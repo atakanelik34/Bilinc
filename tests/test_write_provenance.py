@@ -27,8 +27,8 @@ async def write_events(manager, project_id):
 
 
 @pytest.mark.asyncio
-async def test_labels_on_the_write_body_are_stored_only_as_claims(tmp_path):
-    """No connection attribution here, so no server label exists: the client's labels are claims."""
+async def test_source_on_the_write_body_is_a_claim_but_the_session_id_is_kept(tmp_path):
+    """No connection attribution here: a client `source` is only a claim, a `session_id` is an identifier and is kept."""
     manager = ProjectRuntimeManager(tmp_path)
     project_id = str(uuid4())
     await manager.commit(project_id, key="refund.limit", value="$40")
@@ -38,19 +38,18 @@ async def test_labels_on_the_write_body_are_stored_only_as_claims(tmp_path):
     await manager.forget(project_id, key="refund.limit", reason="obsolete", source="api", session_id="s-3")
 
     rows = await audit_metadata(manager, project_id, "refund.limit")
-    seen = {(row.get("claimed_source"), row.get("claimed_session_id")) for row in rows}
+    seen = {(row.get("claimed_source"), row.get("session_id")) for row in rows}
     assert ("api", "s-1") in seen
     assert ("mcp:Claude Code", "s-2") in seen
     assert ("api", "s-3") in seen
-    assert all("source" not in row and "session_id" not in row for row in rows)
+    assert all("source" not in row and "claimed_session_id" not in row for row in rows)
 
     events = await write_events(manager, project_id)
-    assert all(event["source"] is None and event["session_id"] is None for event in events)
-    assert [(e["payload"]["claimed_source"], e["payload"]["claimed_session_id"]) for e in events] == [
-        ("api", "s-1"),
-        ("mcp:Claude Code", "s-2"),
-        ("api", "s-3"),
-    ]
+    assert all(event["source"] is None for event in events)
+    assert [event["session_id"] for event in events] == ["s-1", "s-2", "s-3"]
+    assert [event["payload"]["session_id"] for event in events] == ["s-1", "s-2", "s-3"]
+    assert [event["payload"]["claimed_source"] for event in events] == ["api", "mcp:Claude Code", "api"]
+    assert all("claimed_session_id" not in event["payload"] for event in events)
     await manager.close()
 
 
@@ -120,8 +119,8 @@ async def test_confirm_and_forget_drop_a_secret_shaped_label_instead_of_failing(
 
     rows = await write_events(manager, project_id)
     assert [row["payload"]["op"] for row in rows] == ["confirm", "forget"]
-    assert rows[0]["source"] is None and rows[0]["session_id"] is None
-    assert rows[0]["payload"]["claimed_session_id"] == "s-ok" and "claimed_source" not in rows[0]["payload"]
+    assert rows[0]["source"] is None and rows[0]["session_id"] == "s-ok"  # the caller's session id is kept
+    assert "claimed_session_id" not in rows[0]["payload"] and "claimed_source" not in rows[0]["payload"]
     assert rows[1]["source"] is None and rows[1]["session_id"] == "s-trace"  # the trace default survives
     stored = repr(rows) + repr(await audit_metadata(manager, project_id, "k"))
     assert "ghp_" not in stored
@@ -306,16 +305,16 @@ async def test_an_api_key_claiming_source_dashboard_is_stored_as_api_with_the_cl
 
     revise, confirm = await write_events(manager, project_id)
     assert revise["trust"] == "server_observed"
-    assert revise["source"] == "api" and revise["session_id"] is None
-    assert revise["payload"]["source"] == "api" and "session_id" not in revise["payload"]
+    assert revise["source"] == "api" and revise["session_id"] == "victim-session"  # an identifier, not an authority claim
+    assert revise["payload"]["source"] == "api" and revise["payload"]["session_id"] == "victim-session"
     assert revise["payload"]["claimed_source"] == "dashboard"
-    assert revise["payload"]["claimed_session_id"] == "victim-session"
+    assert "claimed_session_id" not in revise["payload"]
     assert confirm["source"] == "api" and "claimed_source" not in confirm["payload"]
 
     audit = await audit_metadata(manager, project_id, "k")
     revised = next(row for row in audit if row.get("claimed_source") == "dashboard")
-    assert revised["source"] == "api" and revised["claimed_session_id"] == "victim-session"
-    assert "session_id" not in revised
+    assert revised["source"] == "api" and revised["session_id"] == "victim-session"
+    assert "claimed_session_id" not in revised
     await manager.close()
 
 
@@ -366,5 +365,23 @@ async def test_sidecar_route_keeps_the_connection_source_and_the_claim_apart(tmp
     manager = ProjectRuntimeManager(tmp_path)
     [row] = await write_events(manager, project_id)
     assert row["source"] == "api" and row["payload"]["claimed_source"] == "dashboard"
-    assert row["session_id"] is None and row["payload"]["claimed_session_id"] == "s-9"
+    assert row["session_id"] == "s-9" and "claimed_session_id" not in row["payload"]
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_trace_session_id_wins_and_a_different_client_session_id_is_a_claim(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="k", value=1)
+    await manager.revise(project_id, key="k", value=2, session_id="s-other", trace=TRACE)
+    await manager.confirm(project_id, key="k", session_id="s-trace", trace=TRACE)  # same value: no claim
+
+    revise, confirm = await write_events(manager, project_id)
+    assert revise["session_id"] == "s-trace"
+    assert revise["payload"]["session_id"] == "s-trace" and revise["payload"]["claimed_session_id"] == "s-other"
+    assert confirm["session_id"] == "s-trace" and "claimed_session_id" not in confirm["payload"]
+
+    audit = await audit_metadata(manager, project_id, "k")
+    assert any(row.get("session_id") == "s-trace" and row.get("claimed_session_id") == "s-other" for row in audit)
     await manager.close()

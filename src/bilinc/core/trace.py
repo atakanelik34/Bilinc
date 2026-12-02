@@ -209,22 +209,24 @@ def build_write_event(
     entry_version: Optional[str],
     at: float,
     attribution: Optional[dict[str, Any]],
+    session_id: Optional[str] = None,
     claimed_source: Optional[str] = None,
     claimed_session_id: Optional[str] = None,
     salt: bytes,
 ) -> dict[str, Any]:
     """A `server_observed` write event (spec 5.1): which key changed, to which version, and who asked.
 
-    Carries no memory value and no reason text. The row's `source` and `session_id` come only from the
-    attribution, which the control plane sets from the connection (`mcp:<app>`, `dashboard`, `api`). A label
-    the client put on the write itself is only a claim: it goes into the payload as `claimed_source` /
-    `claimed_session_id` and never into the row's own columns.
+    Carries no memory value and no reason text. The row's `source` comes only from the attribution, which the
+    control plane sets from the connection (`mcp:<app>`, `dashboard`, `api`); a source the client put on the write
+    is only a claim (`claimed_source` in the payload). `session_id` is an identifier, not an authority claim: the
+    caller resolves it (attribution first, else the client's) and passes it here; it defaults to the attribution's.
+    A differing client session id is kept as `claimed_session_id`.
     """
     if op not in WRITE_OPS:
         raise ValueError("invalid_trace_op")
     who = attribution or {}
     source = who.get("source") or None
-    session_id = who.get("session_id") or None
+    session_id = session_id or who.get("session_id") or None
     payload: dict[str, Any] = {"op": op, "key": key, "entry_version": entry_version, "source": source}
     if session_id:
         payload["session_id"] = session_id
