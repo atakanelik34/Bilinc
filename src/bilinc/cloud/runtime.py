@@ -1275,8 +1275,9 @@ class ProjectRuntimeManager:
 
         The row's time is taken after the plane is open and BEFORE anything is read: a recall that read a key's old life,
         and finishes after that key was purged and written again, must not get a time later than the rewrite stamp (it
-        would keep the purged name), and a slow plane open must not push it far before the read either (a live key's new
-        rows would lose their name).
+        would keep the purged name). It is taken after the plane is open, so a slow open does not push it back; work
+        between it and the backend read (settings, query embedding) can still put it a little before the read, which
+        can only hide a name, never reveal one.
 
         The row goes only to the plane the recall read from, and only while that plane is still the project's open one:
         a workspace purge that evicted it meanwhile must not have its key names written into a re-created project.
@@ -2575,10 +2576,13 @@ class ProjectRuntimeManager:
         # that comes back is written again like any other (its new trace rows must keep their name), and a refused
         # stamp (the retryable `audit_store_unavailable`) must leave the project untouched, so the same preview can be
         # executed again.
+        to_restore: list[tuple[str, Any, Any]] = []
         for key, target_entry_state in sorted(target_state.items()):
             existing = await plane.backend.load(key)
             if existing and existing.to_dict() == target_entry_state:
                 continue
+            to_restore.append((key, target_entry_state, existing))
+        for key, _, _ in to_restore:
             await self._stamp_trace_before_write(plane, key)
 
         for key in sorted(set(current_state) - set(target_state)):
@@ -2595,11 +2599,7 @@ class ProjectRuntimeManager:
                 )
             deleted.append(key)
 
-        for key, target_entry_state in sorted(target_state.items()):
-            existing = await plane.backend.load(key)
-            if existing and existing.to_dict() == target_entry_state:
-                continue
-
+        for key, target_entry_state, existing in to_restore:  # read once above, under the same mutation lock
             restored = plane._coerce_audit_state_entry(key, target_entry_state)
             # Stamped above, before the first change (a rollback that fails part way leaves stamps, never unstamped
             # restored keys).
