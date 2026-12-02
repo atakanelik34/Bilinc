@@ -187,7 +187,11 @@ async def many_old_seals(backend, count, *, rows_each=2):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
 async def test_prune_takes_the_trace_lane_per_chunk_so_writes_interleave_without_drops(kind, tmp_path, monkeypatch):
-    """A big prune used to hold the lane for every chunk, so the bounded write queue overflowed and rows were dropped."""
+    """A big prune used to hold the lane for every chunk, so the bounded write queue overflowed and rows were dropped.
+
+    Deterministic on purpose: the rows are fed from inside each chunk instead of by a wall-clock feeder, which on
+    Postgres overflowed the 4-row queue whenever a chunk's DELETE ran longer than about four feeder periods.
+    """
     import asyncio
 
     from bilinc.cloud import trace_log
@@ -202,28 +206,24 @@ async def test_prune_takes_the_trace_lane_per_chunk_so_writes_interleave_without
 
     recorder = TraceRecorder(max_queue=4, seal_interval=3600)
     real_delete = backend.delete_trace_batches
+    per_chunk, fed = 3, {"n": 0}  # fewer rows per chunk than the queue holds
 
-    async def slow_delete(ids, older_than):
-        await asyncio.sleep(0.01)  # each chunk takes a moment, like a real delete
-        return await real_delete(ids, older_than)
-
-    backend.delete_trace_batches = slow_delete
-    fed = {"n": 0, "stop": False}
-
-    async def feeder():
-        while not fed["stop"]:
+    async def feeding_delete(ids, older_than):
+        # The live writes that arrive while a chunk holds the lane, no timing involved: three per chunk. If the
+        # lane were held across chunks they would pile up (6 chunks x 3 rows against a queue of 4) and overflow;
+        # released between chunks, the writer lands each chunk's rows before the next chunk starts.
+        for _ in range(per_chunk):
             recorder.record(backend, row(backend, time.time(), key=f"live-{fed['n']}"))
             fed["n"] += 1
-            await asyncio.sleep(0.003)
+        await asyncio.sleep(0)  # the chunk "takes a moment": the writer gets to run (and queue for the lane)
+        return await real_delete(ids, older_than)
 
-    task = asyncio.create_task(feeder())
+    backend.delete_trace_batches = feeding_delete
     result = await recorder.prune(backend, now - 90 * DAY)
-    fed["stop"] = True
-    await task
     await recorder.drain()
 
     assert result["seals_pruned"] == 12 and result["rows_pruned"] == 24
-    assert fed["n"] >= 8, "the feeder ran during the prune"
+    assert fed["n"] == 6 * per_chunk, "live writes arrived during every chunk"
     assert recorder.drop_total == 0, "writes were never starved into an overflow"
     live = [r for r in await backend.list_trace_events() if r["sealed_by"] is None]
     assert len([r for r in live if "live-" in repr(r["payload"])]) == fed["n"]
