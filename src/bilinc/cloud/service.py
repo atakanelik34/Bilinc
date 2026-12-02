@@ -57,6 +57,8 @@ SIDECAR_CAPABILITIES = [
     "write_provenance",
     # POST /v1/projects/{id}/trace/recalls lists logged recalls (newest first, `before` cursor) for the dashboard.
     "trace_recall_log",
+    # POST /v1/projects/{id}/trace/seals/{seal_id}/verify re-checks one trace seal: {seal_id, checked, ok, tombstoned}.
+    "trace_seal_verify",
 ]
 
 
@@ -185,6 +187,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "invalid_request",
         "invalid_cursor",
         "memory_not_found",
+        "seal_not_found",
         "memory_exists",
         "snapshot_not_found",
         "snapshot_unreadable",
@@ -201,6 +204,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
 
 _ERROR_STATUS = {
     "memory_not_found": 404,
+    "seal_not_found": 404,
     "memory_exists": 409,
     "snapshot_not_found": 404,
     "snapshot_unreadable": 404,
@@ -364,6 +368,15 @@ def create_app(
     ):
         with _runtime_errors():
             return await manager.recall_log(project_id, **payload.model_dump())
+
+    @app.post("/v1/projects/{project_id}/trace/seals/{seal_id}/verify")
+    async def verify_seal(
+        project_id: str,
+        seal_id: str,
+        _: None = Depends(require_sidecar_token),
+    ):
+        with _runtime_errors():
+            return await manager.verify_seal(project_id, seal_id)
 
     @app.post("/v1/projects/{project_id}/memories")
     async def list_memories(

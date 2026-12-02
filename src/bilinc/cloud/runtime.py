@@ -35,7 +35,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from bilinc.cloud.project_settings import load_project_settings
-from bilinc.cloud.trace_log import TraceRecorder
+from bilinc.cloud.trace_log import TraceRecorder, verify_trace_seal
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
@@ -1151,6 +1151,27 @@ class ProjectRuntimeManager:
         if len(result["entries"]) > 1 and len(json.dumps(result, default=str)) > MAX_HISTORY_RESPONSE_BYTES:
             raise ValueError("response_too_large")
         return result
+
+    @_leased_plane
+    async def verify_seal(self, project_id: str, seal_id: str) -> dict[str, Any]:
+        """Re-check one trace seal of this project from its stored rows. Read-only.
+
+        Returns `{seal_id, checked, ok, tombstoned}`: how many rows the seal covers now, whether they still add up to
+        the seal's `batch_hash`/`count` and each re-hashes to its stored hash (purged rows included, they keep their
+        hash), and how many were tombstoned by a purge. An id that is not a trace seal of this project raises
+        `seal_not_found`; seals live in each project's own store, so another project's seal id is unknown here.
+        """
+        if not isinstance(seal_id, str) or not seal_id or len(seal_id) > 200 or "\x00" in seal_id:
+            raise ValueError("invalid_request")
+        plane = await self.get_plane(project_id)
+        backend = getattr(plane, "backend", None)
+        list_events = getattr(backend, "list_memory_events", None)
+        if list_events is None or not hasattr(backend, "list_trace_events"):
+            raise ValueError("seal_not_found")
+        found = await list_events(ids=[seal_id])
+        if not found or found[0].operation != "trace_seal":
+            raise ValueError("seal_not_found")
+        return {"seal_id": seal_id, **await verify_trace_seal(backend, seal_id)}
 
     @_leased_plane
     async def recall_log(self, project_id: str, *, limit: int = 50, before: float | None = None) -> dict[str, Any]:
