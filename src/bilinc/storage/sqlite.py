@@ -6,6 +6,7 @@ Supports all 5 brain-mimetic memory types with typed tables.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 try:
@@ -172,6 +173,27 @@ class SQLiteBackend(StorageBackend):
             return None
         results = json.loads(row["result_key_digests"]) if row["result_key_digests"] else None
         return stored_digest_matches_salt(json.loads(row["payload"] or "{}"), row["key_digest"], results, self.trace_salt)
+
+    async def _backfill_trace_digests_off_loop(self) -> int:
+        """Run the backfill in a worker thread on its own connection, so a large store cannot block the event loop.
+
+        The batches commit one by one on that connection (WAL, so the store's own connection is not blocked between
+        them). An in-memory database has no second connection to open: it runs inline.
+        """
+        if self.trace_salt is None or str(self.db_path) == ":memory:":
+            return self._backfill_trace_digests(self._get_conn())
+        path = str(self.db_path)
+
+        def work() -> int:
+            conn = sqlite3.connect(path, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                return self._backfill_trace_digests(conn)
+            finally:
+                conn.close()
+
+        return await asyncio.to_thread(work)
 
     def _backfill_trace_digests(self, c: "sqlite3.Connection") -> int:
         """Fill `key_digest` / `result_key_digests` of rows stored before those columns existed, in batches.
@@ -398,7 +420,7 @@ class SQLiteBackend(StorageBackend):
         # Rows stored before the digest columns existed get them now (after the pepper check: a pepper that does not
         # match the stored digests must not stamp new digests over the old data).
         self._check_trace_pepper()
-        self._backfill_trace_digests(self._get_conn())
+        await self._backfill_trace_digests_off_loop()
 
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS claims (

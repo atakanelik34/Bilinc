@@ -3,6 +3,7 @@
 SQLite always; the Postgres variants run only when BILINC_TEST_POSTGRES_DSN is set.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -535,6 +536,42 @@ async def test_a_stored_fingerprint_decides_before_any_row_is_looked_at(kind, tm
     assert rotated.trace_pepper_mismatch is True and rotated.trace_salt is None
     await rotated.close()
     await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+async def test_the_sqlite_backfill_runs_off_the_event_loop_thread_and_still_fills_every_row(tmp_path, monkeypatch):
+    import threading
+
+    first = new_backend("sqlite", tmp_path)
+    await first.init()
+    now = time.time()
+    await insert_legacy("sqlite", first, [write(first.trace_salt, f"key-{i}", now + i) for i in range(1200)])  # three batches
+    await first.close()
+
+    seen = []
+    real = SQLiteBackend._backfill_trace_digests
+
+    def spy(self, conn):
+        seen.append(threading.current_thread() is threading.main_thread())
+        return real(self, conn)
+
+    monkeypatch.setattr(SQLiteBackend, "_backfill_trace_digests", spy)
+    second = new_backend("sqlite", tmp_path)
+    ticks = []
+
+    async def heartbeat():  # the loop keeps turning while the backfill runs
+        while True:
+            ticks.append(1)
+            await asyncio.sleep(0)
+
+    beat = asyncio.create_task(heartbeat())
+    await second.init()
+    beat.cancel()
+
+    assert seen == [False]  # ran in a worker thread, not the loop's
+    assert ticks  # the loop was free to run something else meanwhile
+    assert all(v[0] is not None for v in (await digests_of("sqlite", second)).values())
+    await second.close()
 
 
 @pytest.mark.asyncio
