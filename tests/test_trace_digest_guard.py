@@ -350,3 +350,44 @@ def test_health_reports_trace_not_ready_once_a_store_with_a_mismatched_pepper_wa
     assert not {"recall_trace", "trace_recall_log", "trace_seal_verify", "trace_prune"} & set(health["capabilities"])
     assert purge.status_code == 503 and purge.json()["detail"] == "trace_pepper_mismatch"
     assert OTHER_PEPPER not in str(health) and "ab" * 32 not in str(health)
+
+
+# --- a read route that scrubs must never fall back to raw rows ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_recall_log_refuses_instead_of_listing_unscrubbed_rows_when_the_salt_is_missing(kind, tmp_path, monkeypatch):
+    if kind == "postgres":
+        monkeypatch.setenv("BILINC_STORAGE_BACKEND", "postgres")
+        monkeypatch.setenv("BILINC_POSTGRES_DSN", DSN)
+    project_id = str(uuid4())
+    first = ProjectRuntimeManager(tmp_path)
+    await first.commit(project_id, key=KEY, value="private note")
+    await first.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
+    await first.recall(project_id, query="note", profile="balanced", trace=TRACE)
+    await first.trace_recorder.drain()
+    assert (await first.recall_log(project_id))["recalls"]  # readable with the right pepper
+    await first.close()
+
+    monkeypatch.setenv(PEPPER_ENV, OTHER_PEPPER)  # a rotated pepper: the stored digests no longer match
+    mismatched = ProjectRuntimeManager(tmp_path)
+    with pytest.raises(ValueError, match="trace_pepper_mismatch"):
+        await mismatched.recall_log(project_id)
+    await mismatched.close()
+
+    monkeypatch.delenv(PEPPER_ENV)  # no pepper at all
+    unset = ProjectRuntimeManager(tmp_path)
+    with pytest.raises(ValueError, match="trace_pepper_unavailable"):
+        await unset.recall_log(project_id)
+    await unset.close()
+
+    if kind == "postgres":
+        monkeypatch.setenv(PEPPER_ENV, "ab" * 32)
+        from bilinc.storage.postgres import PostgresBackend
+
+        dropper = PostgresBackend(dsn=DSN, schema=project_schema(project_id))
+        await dropper.init()
+        async with dropper.pool.acquire() as conn:
+            await conn.execute(f'DROP SCHEMA "{dropper.schema}" CASCADE')
+        await dropper.close()

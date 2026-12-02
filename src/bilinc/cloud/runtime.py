@@ -1267,7 +1267,8 @@ class ProjectRuntimeManager:
         Never returns memory values, the query hash, or who asked (`actor_id_hash`, connection). Query text
         appears only if a row stored it (workspace trace detail, not available in M1). A result whose key was
         purged is returned as `{"key": null, "entry_version": null, "purged": true, rank, score}`: the
-        tombstone marker is not exposed. Pages by `before`, the previous page's `next_before`, which compares
+        tombstone marker is not exposed. A store that has a trace log but no usable salt answers `trace_pepper_unavailable`
+        or `trace_pepper_mismatch` (503) instead of listing rows it cannot scrub. Pages by `before`, the previous page's `next_before`, which compares
         `at` alone: a recall sharing the exact float `at` of a page's last row could be skipped (accepted for M1).
         """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_RECALL_LOG_LIMIT:
@@ -1279,6 +1280,10 @@ class ProjectRuntimeManager:
         list_events = getattr(backend, "list_trace_events", None)
         if list_events is None:
             return {"recalls": [], "next_before": None}
+        if not isinstance(getattr(backend, "trace_salt", None), bytes):
+            # The ledger scrub needs the salt. Without it (no pepper, or one that does not match the stored digests)
+            # a purged key's name could be shown, so the log is refused rather than returned unscrubbed.
+            raise ValueError("trace_pepper_mismatch" if getattr(backend, "trace_pepper_mismatch", False) else "trace_pepper_unavailable")
         # Writes already handed over show up in the very next read; bounded, never waits on later traffic.
         await self.trace_recorder.drain(backend, timeout=TRACE_DRAIN_TIMEOUT)
         rows = await list_events(kind="recall", before=before, limit=limit + 1, newest_first=True)

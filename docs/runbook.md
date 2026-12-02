@@ -48,8 +48,10 @@ key digest is recomputed from its name with the current salt and compared with t
 store is trace-unready (no trace rows are written, no digest is backfilled or tombstoned, the purge sweep is idle),
 `forget` with `purge` and seal verification answer `trace_pepper_mismatch` (503) before anything is removed, and
 `GET /health` reports `trace_ready: false` (and drops the trace capabilities) from then on until the process is
-restarted. The log line names the project scope and never a key or a digest. The fix is to restore the original
-pepper and restart; nothing in the data is changed by the check.
+restarted. The recall log (`POST /v1/projects/{id}/trace/recalls`) refuses the same way (`trace_pepper_mismatch`, or
+`trace_pepper_unavailable` without a pepper) instead of listing rows it cannot scrub against the purge ledger. The log
+line names the project scope and never a key or a digest. The fix is to restore the original pepper and restart;
+nothing in the data is changed by the check.
 
 ### Recall options (optional)
 
