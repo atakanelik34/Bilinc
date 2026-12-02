@@ -68,9 +68,10 @@ tombstoned, the purge sweep is idle for it, and `forget` with `purge`, seal veri
 mismatch on any project almost always means this worker has the wrong pepper (every project with older data would be
 found mismatched as it is opened) and is an ops incident, not a tenant problem. That is why one mismatched project
 turns trace off for the whole worker: `GET /health` reports `trace_ready: false` and drops the trace capabilities
-until the process is restarted (the state is sticky; only a restart with the right pepper clears it). Alert on
-`trace_ready` going false. `trace_pepper_mismatch_projects` counts how many projects were found mismatched since the
-process started, as extra information for diagnosis. The log line names the project scope and never a key or a digest.
+until the mismatched projects are gone: a project leaves the set when it is purged or when its store is reopened (after
+an eviction, say) and matches, otherwise only a restart with the right pepper clears it. Alert on `trace_ready` going
+false. `trace_pepper_mismatch_projects` counts the projects currently found mismatched, as extra information for
+diagnosis. The log line names the project scope and never a key or a digest.
 The fix is to restore the original pepper and restart; nothing in the data is changed by the check.
 
 ### Project mutation lock (Postgres, several workers)
@@ -79,11 +80,21 @@ Every durable mutation of a project (commit, revise, confirm, forget, snapshot, 
 in-process lock and, on Postgres, a session-level advisory lock, so several worker processes on one database never
 mutate a project at the same time, and a purge's whole sequence runs without another writer re-creating the key.
 The lock key is `hashtextextended('bilinc_project_mutation:' || current_schema(), 0)`, held on one pooled
-connection (the tenant pool has five) for the length of the mutation. A mutation that cannot get it within 30 s
+connection (the tenant pool has five) for the length of the mutation. Every wait of a mutation is bounded at 30 s: the
+in-process lock, the advisory lock and the pool connection that holds it. A mutation that cannot get them in time
 answers the retryable `audit_store_unavailable` (503) and has changed nothing; if that shows up under normal load,
-a mutation on another worker is stuck, so look at `pg_locks` for an advisory lock held by a long-idle session. The
-background purge sweep only tries the lock and skips its round when it is taken. SQLite runs one process and needs
-only the in-process lock.
+a mutation (a long purge, say) in this process or on another worker is stuck, so look at `pg_locks` for an advisory
+lock held by a long-idle session. The background purge sweep never waits for the in-process lock (it skips when the
+lock is held or has waiters) and only tries the advisory lock, with a 2 s bound on getting a pool connection for it;
+it skips its round when the project is busy and re-arms itself. SQLite runs one process and needs only the in-process
+lock.
+
+A purge is two-phase in the `trace_purged` ledger: the row is pending until the removal and the history purge have
+succeeded, and only a committed row lets stored trace rows be rewritten. A purge that fails while its key is still
+present leaves the key's trace history untouched. A purge that died after removing the key, before committing, leaves
+a pending row that the sweep does not finish (the ledger has no key name to check): repeat the purge of that key
+(the request is retryable and accepted for an absent key) and it commits and finishes. `trace_purged.committed_at` is
+NULL for such rows.
 
 ### Recall options (optional)
 
