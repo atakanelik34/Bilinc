@@ -35,7 +35,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from bilinc.cloud.project_settings import load_project_settings
-from bilinc.cloud.trace_log import TraceRecorder, verify_trace_seal
+from bilinc.cloud.trace_log import PRUNE_MIN_DAYS, TraceRecorder, verify_trace_seal
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
@@ -1189,10 +1189,15 @@ class ProjectRuntimeManager:
         """Retention: delete this project's whole sealed trace batches that are entirely older than `older_than_days`.
 
         Returns `{seals_pruned, rows_pruned, older_than}` (`older_than` is the epoch cutoff used; `skipped: true`
-        appears when another worker held the prune lock). A `trace_prune` event in the ledger lists what went, and
+        appears when another worker held the prune lock; `more: true` when the call's row cap stopped it, so call again).
+        `older_than_days` is at least 30 (the plan defaults are 90 and 365). A `trace_prune` event in the ledger lists what went, and
         `verify_seal` then reports those seals as `pruned`. Unsealed rows and batches with any newer row stay.
         """
-        if isinstance(older_than_days, bool) or not isinstance(older_than_days, int) or not 1 <= older_than_days <= 3650:
+        if (
+            isinstance(older_than_days, bool)
+            or not isinstance(older_than_days, int)
+            or not PRUNE_MIN_DAYS <= older_than_days <= 3650
+        ):
             raise ValueError("invalid_request")
         plane = await self.get_plane(project_id)
         backend = getattr(plane, "backend", None)

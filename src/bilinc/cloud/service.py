@@ -14,6 +14,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from bilinc.cloud.runtime import ProjectRuntimeManager
+from bilinc.cloud.trace_log import PRUNE_MIN_DAYS
 from bilinc.observability import stage_timing
 from bilinc.core.postgres_audit_sync import describe_error, is_connection_failure
 
@@ -142,7 +143,7 @@ class RecallLogRequest(BaseModel):
 
 
 class TracePruneRequest(BaseModel):
-    older_than_days: int = Field(ge=1, le=3650, strict=True)
+    older_than_days: int = Field(ge=PRUNE_MIN_DAYS, le=3650, strict=True)
 
 
 class ListRequest(BaseModel):

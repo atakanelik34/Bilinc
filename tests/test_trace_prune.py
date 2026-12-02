@@ -170,3 +170,155 @@ async def test_the_route_prunes_by_days_and_is_advertised(kind, tmp_path, monkey
         assert verified == {"seal_id": seals["old"], "checked": 0, "ok": True, "tombstoned": 0, "pruned": True}
         again = client.post(url, json={"older_than_days": 90}, headers=HEADERS).json()
         assert again["seals_pruned"] == 0 and again["rows_pruned"] == 0
+
+
+async def many_old_seals(backend, count, *, rows_each=2):
+    """`count` sealed batches, all 200 days old, `rows_each` rows apiece."""
+    now = time.time()
+    seals = []
+    for index in range(count):
+        await backend.append_trace_events(
+            [row(backend, now - 200 * DAY + index * 10 + n, key=f"old-{index}-{n}") for n in range(rows_each)]
+        )
+        seals.append(await seal_pending(backend))
+    return seals, now
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_prune_takes_the_trace_lane_per_chunk_so_writes_interleave_without_drops(kind, tmp_path, monkeypatch):
+    """A big prune used to hold the lane for every chunk, so the bounded write queue overflowed and rows were dropped."""
+    import asyncio
+
+    from bilinc.cloud import trace_log
+    from bilinc.cloud.trace_log import TraceRecorder
+
+    monkeypatch.setattr(trace_log, "PRUNE_EVENT_SEALS", 2)
+    manager = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")
+    backend = (await manager.get_plane(project_id)).backend
+    seals, now = await many_old_seals(backend, 12)
+
+    recorder = TraceRecorder(max_queue=4, seal_interval=3600)
+    real_delete = backend.delete_trace_batches
+
+    async def slow_delete(ids, older_than):
+        await asyncio.sleep(0.01)  # each chunk takes a moment, like a real delete
+        return await real_delete(ids, older_than)
+
+    backend.delete_trace_batches = slow_delete
+    fed = {"n": 0, "stop": False}
+
+    async def feeder():
+        while not fed["stop"]:
+            recorder.record(backend, row(backend, time.time(), key=f"live-{fed['n']}"))
+            fed["n"] += 1
+            await asyncio.sleep(0.003)
+
+    task = asyncio.create_task(feeder())
+    result = await recorder.prune(backend, now - 90 * DAY)
+    fed["stop"] = True
+    await task
+    await recorder.drain()
+
+    assert result["seals_pruned"] == 12 and result["rows_pruned"] == 24
+    assert fed["n"] >= 8, "the feeder ran during the prune"
+    assert recorder.drop_total == 0, "writes were never starved into an overflow"
+    live = [r for r in await backend.list_trace_events() if r["sealed_by"] is None]
+    assert len([r for r in live if "live-" in repr(r["payload"])]) == fed["n"]
+    await recorder.close()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_prune_caps_rows_per_call_and_says_there_is_more(kind, tmp_path, monkeypatch):
+    from bilinc.cloud import trace_log
+    from bilinc.cloud.trace_log import TraceRecorder
+
+    monkeypatch.setattr(trace_log, "PRUNE_MAX_ROWS", 5)
+    monkeypatch.setattr(trace_log, "PRUNE_EVENT_SEALS", 2)
+    manager = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")
+    backend = (await manager.get_plane(project_id)).backend
+    seals, now = await many_old_seals(backend, 5)  # 10 rows
+    recorder = TraceRecorder()
+
+    first = await recorder.prune(backend, now - 90 * DAY)
+    assert first["more"] is True and first["rows_pruned"] >= 5 and first["seals_pruned"] < 5
+    second = await recorder.prune(backend, now - 90 * DAY)
+    assert second["seals_pruned"] == 5 - first["seals_pruned"]
+    assert "more" not in second
+    assert await recorder.prune(backend, now - 90 * DAY) == {"seals_pruned": 0, "rows_pruned": 0}
+    await recorder.close()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_the_retention_floor_is_30_days(tmp_path):
+    from bilinc.cloud.trace_log import PRUNE_MIN_DAYS
+
+    assert PRUNE_MIN_DAYS == 30
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    with pytest.raises(ValueError, match="invalid_request"):
+        await manager.prune_trace(project_id, older_than_days=29)
+    assert (await manager.prune_trace(project_id, older_than_days=30))["seals_pruned"] == 0
+    await manager.close()
+    with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
+        url = f"/v1/projects/{project_id}/trace/prune"
+        assert client.post(url, json={"older_than_days": 29}, headers=HEADERS).status_code == 422
+        assert client.post(url, json={"older_than_days": 30}, headers=HEADERS).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_verify_only_trusts_prune_events_that_prune_wrote(kind, tmp_path, monkeypatch):
+    manager = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    backend, seals, now = await history(manager, project_id)
+    # the old batch vanishes without prune
+    if kind == "postgres":
+        async with backend.pool.acquire() as conn:
+            await conn.execute("DELETE FROM trace_events WHERE sealed_by = $1", seals["old"])
+    else:
+        backend._get_conn().execute("DELETE FROM trace_events WHERE sealed_by = ?", (seals["old"],))
+        backend._get_conn().commit()
+    listed = {"older_than": 1.0, "seals": [{"seal_id": seals["old"], "count": 3}], "seals_pruned": 1, "rows_pruned": 3}
+    expected = {"checked": 0, "ok": False, "tombstoned": 0}
+
+    # an event that lists the seal but was not written by prune (wrong source)
+    await backend.append_memory_event(
+        operation=EventOperation.TRACE_PRUNE.value,
+        subject=f"trace-prune:{seals['old']}..{seals['old']}",
+        source="someone.else",
+        payload_json=listed,
+    )
+    assert await verify_trace_seal(backend, seals["old"]) == expected
+    # right source, but its subject does not match the seals it lists
+    await backend.append_memory_event(
+        operation=EventOperation.TRACE_PRUNE.value,
+        subject="trace-prune:evt_a..evt_b",
+        source="bilinc.cloud.trace",
+        payload_json=listed,
+    )
+    assert await verify_trace_seal(backend, seals["old"]) == expected
+    # right source and subject, but its totals do not add up
+    await backend.append_memory_event(
+        operation=EventOperation.TRACE_PRUNE.value,
+        subject=f"trace-prune:{seals['old']}..{seals['old']}",
+        source="bilinc.cloud.trace",
+        payload_json={**listed, "rows_pruned": 99},
+    )
+    assert await verify_trace_seal(backend, seals["old"]) == expected
+    # one that has the shape prune writes is trusted
+    await backend.append_memory_event(
+        operation=EventOperation.TRACE_PRUNE.value,
+        subject=f"trace-prune:{seals['old']}..{seals['old']}",
+        source="bilinc.cloud.trace",
+        payload_json=listed,
+    )
+    assert (await verify_trace_seal(backend, seals["old"]))["pruned"] is True
+    await manager.close()

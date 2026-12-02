@@ -127,8 +127,9 @@
     "status": "sidecar-only, not called by the site yet",
     "route": "POST /v1/projects/{id}/trace/prune",
     "request": { "older_than_days": 90 },
-    "request_constraints": { "older_than_days": "int 1..3650" },
+    "request_constraints": { "older_than_days": "int 30..3650" },
     "response": { "seals_pruned": 1, "rows_pruned": 3, "older_than": 1791460000.5 },
-    "optional_response_keys": { "skipped": true }
+    "optional_response_keys": { "skipped": true, "more": true },
+    "more_note": "more is present only when the call stopped at its row cap; call again to continue."
   }
 }
