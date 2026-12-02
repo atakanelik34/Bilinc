@@ -79,6 +79,13 @@ async def stored_text(kind, backend):
     return " ".join(f"{r[0]} {r[1]}" for r in rows)
 
 
+async def mark_committed(backend, key=KEY):
+    """A purge the ledger records as committed (its removal and history purge succeeded); returns its `purged_at`."""
+    purged_at = await backend.mark_trace_purged(key)
+    assert await backend.commit_trace_purge(key_digest(backend.trace_salt, key), purged_at)
+    return purged_at
+
+
 def recall_row(backend, key=KEY, *, at=None, extra="keep"):
     return build_recall_event(
         query="q",
@@ -175,7 +182,7 @@ async def test_the_writer_scrubs_only_rows_older_than_the_rewrite(kind, tmp_path
 async def test_the_seal_scrubs_only_rows_older_than_the_rewrite_and_still_verifies(kind, tmp_path):
     backend = await open_backend(kind, tmp_path)
     salt = backend.trace_salt
-    await backend.mark_trace_purged(KEY)
+    await mark_committed(backend)
     await backend.mark_trace_rewritten(KEY)
     now = time.time()
     older, newer = recall_row(backend, at=now - 60), recall_row(backend, at=now + 60)
@@ -262,7 +269,7 @@ async def test_the_seal_tombstones_unsealed_rows_that_name_a_purged_key_before_h
     leaked = recall_row(backend, KEY, at=2.0)
     written = build_write_event(op="revise", key=KEY, entry_version="v1", at=3.0, attribution=TRACE, salt=salt)
     await backend.append_trace_events([clean, leaked, written])  # another worker's rows, stored without the check
-    await backend.mark_trace_purged(KEY)
+    await mark_committed(backend)
 
     seal_id = await seal_pending(backend)
 
@@ -646,6 +653,15 @@ async def cleaned_at_of(kind, backend):
     return {r[0]: r[1] for r in backend._get_conn().execute("SELECT digest, cleaned_at FROM trace_purged").fetchall()}
 
 
+async def committed_at_of(kind, backend):
+    """`{digest: committed_at}` for every ledger row (None = pending)."""
+    if kind == "postgres":
+        async with backend.pool.acquire() as conn:
+            records = await conn.fetch("SELECT digest, committed_at FROM trace_purged")
+        return {r["digest"]: r["committed_at"] for r in records}
+    return {r[0]: r[1] for r in backend._get_conn().execute("SELECT digest, committed_at FROM trace_purged").fetchall()}
+
+
 async def digest_columns(kind, backend):
     """Every value of the two derived digest columns of every trace row, as text."""
     if kind == "postgres":
@@ -667,7 +683,7 @@ async def test_cleaned_at_is_null_until_the_tombstone_finished_and_a_new_purge_c
     recorder = TraceRecorder(seal_interval=3600)
     digest = key_digest(backend.trace_salt, KEY)
 
-    await backend.mark_trace_purged(KEY)
+    await mark_committed(backend)
     assert await cleaned_at_of(kind, backend) == {digest: None}  # marked, not finished
 
     before = time.time()
@@ -770,7 +786,7 @@ async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_roun
         ]
     )
     seal_id = await sealer.seal(backend)
-    await backend.mark_trace_purged(KEY)  # the process died here: marked, never tombstoned
+    await mark_committed(backend)  # the process died here: marked, never tombstoned
     assert KEY in await stored_text(kind, backend)
 
     other = await second_instance(kind, backend)  # the restarted process
@@ -794,7 +810,7 @@ async def test_a_failed_sweep_item_is_counted_and_retried_in_the_next_round(kind
     salt = backend.trace_salt
     recorder = TraceRecorder(seal_interval=3600)
     await backend.append_trace_event(recall_row(backend, at=1.0))
-    await backend.mark_trace_purged(KEY)
+    await mark_committed(backend)
     real = backend.tombstone_trace_digest
     calls = []
 
@@ -827,7 +843,7 @@ async def test_one_sweep_round_takes_at_most_a_bounded_number_of_ledger_rows(kin
     recorder = TraceRecorder(seal_interval=3600)
     count = trace_log.PURGE_SWEEP_LIMIT + 5
     for index in range(count):
-        await backend.mark_trace_purged(f"key-{index}")
+        await mark_committed(backend, f"key-{index}")
 
     await recorder.seal(backend)
     pending = [d for d, c in (await cleaned_at_of(kind, backend)).items() if c is None]
@@ -921,7 +937,7 @@ async def test_opening_a_store_with_a_pending_purge_starts_the_sweep_without_any
             build_write_event(op="revise", key=KEY, entry_version="v1", at=2.0, attribution=TRACE, salt=salt),
         ]
     )
-    await backend.mark_trace_purged(KEY)  # the process died here: marked, never tombstoned
+    await mark_committed(backend)  # the process died here: marked, never tombstoned
 
     async def at_once(_seconds):
         await asyncio.sleep(0)
@@ -947,7 +963,7 @@ async def test_the_sweep_carries_on_until_more_than_one_rounds_worth_of_pending_
     backend = await open_backend(kind, tmp_path)
     count = trace_log.PURGE_SWEEP_LIMIT + 5
     for index in range(count):
-        await backend.mark_trace_purged(f"key-{index}")
+        await mark_committed(backend, f"key-{index}")
 
     async def at_once(_seconds):
         await asyncio.sleep(0)
@@ -955,11 +971,11 @@ async def test_the_sweep_carries_on_until_more_than_one_rounds_worth_of_pending_
     restarted = TraceRecorder(seal_interval=3600, sleep=at_once)
     await restarted.attach(backend)
     for _ in range(300):
-        if not await backend.trace_purge_rows(pending_only=True, limit=1):
+        if not await backend.trace_purge_rows(unfinished_only=True, limit=1):
             break
         await asyncio.sleep(0.01)
 
-    assert await backend.trace_purge_rows(pending_only=True) == []  # no write ever arrived, and the backlog still cleared
+    assert await backend.trace_purge_rows(unfinished_only=True) == []  # no write ever arrived, and the backlog still cleared
     await restarted.close()
     await close_backend(kind, backend)
 
@@ -1011,7 +1027,7 @@ async def test_the_manager_arms_the_sweep_when_it_opens_a_project_with_a_pending
 
     offline = SQLiteBackend(str(first.db_path(project_id)), trace_scope=project_schema(project_id))
     await offline.init()
-    await offline.mark_trace_purged(KEY)  # the process died after marking a purge: never tombstoned
+    await mark_committed(offline)  # the process died after marking a purge: never tombstoned
     await offline.close()
 
     second = ProjectRuntimeManager(tmp_path)  # a restart
@@ -1201,7 +1217,8 @@ async def test_a_drain_that_used_the_whole_budget_still_gets_a_tombstone_attempt
     backend = await open_backend(kind, tmp_path)
     recorder = TraceRecorder(seal_interval=3600)
     await backend.append_trace_events([recall_row(backend)])
-    await recorder.mark_purge(backend, KEY)
+    mark = await recorder.mark_purge(backend, KEY)
+    await recorder.commit_purge(backend, mark)
 
     async def slow_drain(*args, timeout=None, **kwargs):
         await asyncio.sleep(timeout or 0)  # spends the whole budget and gives up

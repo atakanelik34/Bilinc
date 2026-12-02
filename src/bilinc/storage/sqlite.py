@@ -327,10 +327,12 @@ class SQLiteBackend(StorageBackend):
         # Keys purged from the trace log, by keyed digest only (spec 12): every writer and every seal checks it. A row
         # stays once a purge has happened (only removed to undo a mark whose purge failed with the key alive);
         # `rewritten_at` is stamped when the key is written again (NULL while the purge is the last word),
-        # `cleaned_at` once the tombstone of the rows written before the purge has finished (NULL until then).
+        # `committed_at` once the purge's removal and history purge have succeeded (NULL = pending: the row only hides
+        # names, no stored row is rewritten for it), `cleaned_at` once the tombstone of the rows written before the
+        # purge has finished (NULL until then).
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS trace_purged ("
-            "digest TEXT PRIMARY KEY, purged_at REAL NOT NULL, rewritten_at REAL, cleaned_at REAL)"
+            "digest TEXT PRIMARY KEY, purged_at REAL NOT NULL, rewritten_at REAL, cleaned_at REAL, committed_at REAL)"
         )
         # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
         self._conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -1429,10 +1431,12 @@ class SQLiteBackend(StorageBackend):
         )
 
     async def mark_trace_purged(self, key: str) -> float:
-        """Record that `key` was purged from the trace log (its digest only); returns the `purged_at` it wrote.
+        """Record that `key` is being purged from the trace log (its digest only); returns the `purged_at` it wrote.
 
-        A repeated purge refreshes the time and clears `rewritten_at` and `cleaned_at`: the purge is the last word
-        again and its tombstone is unfinished until `mark_trace_cleaned` says otherwise.
+        The row is written pending (`committed_at` NULL): writers and seals scrub the name, but no stored row is
+        rewritten for it until `commit_trace_purge` says the purge happened. A repeated purge refreshes the time and
+        clears `rewritten_at`, `committed_at` and `cleaned_at`: the purge is the last word again, pending again, and its
+        tombstone is unfinished.
         """
         from bilinc.core.trace import key_digest
 
@@ -1441,12 +1445,28 @@ class SQLiteBackend(StorageBackend):
         c = self._get_conn()
         purged_at = time.time()
         c.execute(
-            "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at) VALUES (?, ?, NULL, NULL) "
-            "ON CONFLICT(digest) DO UPDATE SET purged_at = excluded.purged_at, rewritten_at = NULL, cleaned_at = NULL",
+            "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at, committed_at) "
+            "VALUES (?, ?, NULL, NULL, NULL) "
+            "ON CONFLICT(digest) DO UPDATE SET purged_at = excluded.purged_at, rewritten_at = NULL, cleaned_at = NULL, "
+            "committed_at = NULL",
             (key_digest(self.trace_salt, key), purged_at),
         )
         c.commit()
         return purged_at
+
+    async def commit_trace_purge(self, digest: str, purged_at: float) -> bool:
+        """The purge this mark recorded has happened: `committed_at = now`. One UPDATE; returns whether the row was stamped.
+
+        Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never committed
+        by this one. Only a committed row lets a stored trace row be rewritten (a seal, `finish_purge`, the sweep).
+        """
+        c = self._get_conn()
+        count = c.execute(
+            "UPDATE trace_purged SET committed_at = ? WHERE digest = ? AND purged_at = ?",
+            (time.time(), digest, float(purged_at)),
+        ).rowcount
+        c.commit()
+        return bool(count)
 
     async def restore_trace_purged(self, digest: str, previous: Optional[dict], purged_at: float) -> bool:
         """Undo a `mark_trace_purged` whose purge did not happen: put the ledger row back the way it was.
@@ -1460,8 +1480,16 @@ class SQLiteBackend(StorageBackend):
             count = c.execute("DELETE FROM trace_purged WHERE digest = ? AND purged_at = ?", (digest, float(purged_at))).rowcount
         else:
             count = c.execute(
-                "UPDATE trace_purged SET purged_at = ?, rewritten_at = ?, cleaned_at = ? WHERE digest = ? AND purged_at = ?",
-                (previous["purged_at"], previous["rewritten_at"], previous["cleaned_at"], digest, float(purged_at)),
+                "UPDATE trace_purged SET purged_at = ?, rewritten_at = ?, cleaned_at = ?, committed_at = ? "
+                "WHERE digest = ? AND purged_at = ?",
+                (
+                    previous["purged_at"],
+                    previous["rewritten_at"],
+                    previous["cleaned_at"],
+                    previous.get("committed_at"),
+                    digest,
+                    float(purged_at),
+                ),
             ).rowcount
         c.commit()
         return bool(count)
@@ -1486,12 +1514,18 @@ class SQLiteBackend(StorageBackend):
         return int(count or 0)
 
     async def trace_purge_rows(
-        self, *, digests: Optional[List[str]] = None, pending_only: bool = False, limit: Optional[int] = None
+        self,
+        *,
+        digests: Optional[List[str]] = None,
+        unfinished_only: bool = False,
+        committed_only: bool = False,
+        limit: Optional[int] = None,
     ) -> List[dict]:
-        """Ledger rows as `[{digest, purged_at, rewritten_at, cleaned_at}]`, oldest purge first.
+        """Ledger rows as `[{digest, purged_at, rewritten_at, cleaned_at, committed_at}]`, oldest purge first.
 
-        `digests` narrows to those keys; `pending_only` keeps the rows whose tombstone is unfinished (`cleaned_at`
-        NULL); `limit` caps the count.
+        `digests` narrows to those keys; `committed_only` keeps the rows whose purge is committed; `unfinished_only`
+        keeps the committed rows whose tombstone is unfinished (`cleaned_at` NULL); `limit` caps the count. A pending
+        row (`committed_at` NULL) is returned only when neither flag is set.
         """
         clauses: list[str] = []
         params: list = []
@@ -1500,9 +1534,11 @@ class SQLiteBackend(StorageBackend):
                 return []
             clauses.append(f"digest IN ({', '.join('?' for _ in digests)})")
             params.extend(digests)
-        if pending_only:
+        if committed_only or unfinished_only:
+            clauses.append("committed_at IS NOT NULL")
+        if unfinished_only:
             clauses.append("cleaned_at IS NULL")
-        sql = "SELECT digest, purged_at, rewritten_at, cleaned_at FROM trace_purged"
+        sql = "SELECT digest, purged_at, rewritten_at, cleaned_at, committed_at FROM trace_purged"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY purged_at, digest"
@@ -1514,28 +1550,37 @@ class SQLiteBackend(StorageBackend):
     async def mark_trace_cleaned(self, digest: str, purged_at: float, rewritten_at: Optional[float]) -> bool:
         """Say the tombstone of the rows written before the purge has finished: `cleaned_at = now`.
 
-        Compare-and-set on the ledger state the tombstone ran against (`purged_at` and `rewritten_at` as read): a new
-        purge or a rewrite since then leaves the row pending for another pass. Returns whether the row was stamped.
+        Compare-and-set on the ledger state the tombstone ran against (`purged_at` and `rewritten_at` as read, and the
+        row committed): a new purge or a rewrite since then leaves the row pending for another pass. Returns whether the
+        row was stamped.
         """
         c = self._get_conn()
         count = c.execute(
-            "UPDATE trace_purged SET cleaned_at = ? WHERE digest = ? AND purged_at = ? AND rewritten_at IS ?",
+            "UPDATE trace_purged SET cleaned_at = ? WHERE digest = ? AND purged_at = ? AND rewritten_at IS ? "
+            "AND committed_at IS NOT NULL",
             (time.time(), digest, float(purged_at), rewritten_at),
         ).rowcount
         c.commit()
         return bool(count)
 
-    async def trace_purged_digests(self, digests: List[str]) -> Dict[str, Optional[float]]:
-        """The ledger rows for these key digests as `{digest: rewritten_at or None}` (chunked under SQLite's variable limit)."""
+    async def trace_purged_digests(self, digests: List[str], *, committed_only: bool = False) -> Dict[str, Optional[float]]:
+        """The ledger rows for these key digests as `{digest: rewritten_at or None}` (chunked under SQLite's variable limit).
+
+        Pending and committed rows both count (the scrub that hides names applies to both); `committed_only` keeps the
+        committed ones (what a stored row may be rewritten for).
+        """
         found: Dict[str, Optional[float]] = {}
         wanted = list(digests)
         c = self._get_conn()
+        extra = " AND committed_at IS NOT NULL" if committed_only else ""
         for start in range(0, len(wanted), self._TRACE_STAMP_CHUNK):
             chunk = wanted[start : start + self._TRACE_STAMP_CHUNK]
             marks = ", ".join("?" for _ in chunk)
             found.update(
                 (row[0], row[1])
-                for row in c.execute(f"SELECT digest, rewritten_at FROM trace_purged WHERE digest IN ({marks})", chunk)
+                for row in c.execute(
+                    f"SELECT digest, rewritten_at FROM trace_purged WHERE digest IN ({marks}){extra}", chunk
+                )
             )
         return found
 

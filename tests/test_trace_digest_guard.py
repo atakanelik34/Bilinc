@@ -167,7 +167,8 @@ async def test_a_mismatched_store_does_not_sweep_or_count_failures(tmp_path, mon
     await first.close()
     offline = SQLiteBackend(str(first.db_path(project_id)), trace_scope=project_schema(project_id))
     await offline.init()
-    await offline.mark_trace_purged(KEY)  # a pending purge in the ledger
+    purged_at = await offline.mark_trace_purged(KEY)  # a committed purge the sweep would finish
+    await offline.commit_trace_purge(key_digest(offline.trace_salt, KEY), purged_at)
     await offline.close()
     monkeypatch.setenv(PEPPER_ENV, OTHER_PEPPER)
 

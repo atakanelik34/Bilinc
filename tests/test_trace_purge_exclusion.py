@@ -24,8 +24,10 @@ from tests.test_trace_purged import (
     KINDS,
     TRACE,
     cleaned_at_of,
+    committed_at_of,
     ledger_full,
     manager_for,
+    mark_committed,
     names_key,
     purged_rows,
     recall_row,
@@ -203,7 +205,7 @@ async def test_a_failed_purge_of_a_live_key_restores_the_ledger_exactly_even_wit
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_failed_purge_after_the_removal_keeps_the_ledger_row_and_a_retry_or_the_sweep_finishes_it(
+async def test_a_failed_purge_after_the_removal_keeps_the_ledger_row_pending_and_a_retry_commits_and_finishes_it(
     kind, tmp_path, monkeypatch
 ):
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
@@ -218,9 +220,16 @@ async def test_a_failed_purge_after_the_removal_keeps_the_ledger_row_and_a_retry
     assert await backend.load(KEY) is None
     [(digest, _, rewritten_at)] = await purged_rows(kind, backend)
     assert rewritten_at is None and (await cleaned_at_of(kind, backend))[digest] is None  # in force, not finished
+    assert (await committed_at_of(kind, backend))[digest] is None  # and still pending: its history purge never succeeded
 
     monkeypatch.setattr(backend, "purge_memory_event_payloads", real)
-    await manager.trace_recorder.seal(backend)  # nothing runs: the sweep finishes it on its own
+    await manager.trace_recorder.seal(backend)  # the sweep leaves a pending row alone (the ledger has no key name to check)
+    assert (await cleaned_at_of(kind, backend))[digest] is None
+    assert any(names_key(r) for r in await backend.list_trace_events())
+
+    retry = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)  # the retry
+    assert retry["success"] is True
+    assert (await committed_at_of(kind, backend))[digest] is not None
     assert (await cleaned_at_of(kind, backend))[digest] is not None
     assert not any(names_key(r) for r in await backend.list_trace_events())
     await manager.close()
@@ -260,7 +269,7 @@ async def pending_purge(kind, backend):
     """A ledger row whose tombstone is unfinished, with a stored row that still names the key."""
     await backend.append_trace_events([recall_row(backend, at=time.time())])
     await seal_pending(backend)  # sealed: a seal's own write-time scrub of unsealed rows leaves them, only the sweep can finish them
-    await backend.mark_trace_purged(KEY)  # a purge a dead worker left behind
+    await mark_committed(backend)  # a committed purge a dead worker left behind
 
 
 @pytest.mark.asyncio

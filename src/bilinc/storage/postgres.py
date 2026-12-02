@@ -468,18 +468,22 @@ class PostgresBackend(StorageBackend):
             # Keys purged from the trace log, by keyed digest only (spec 12): every worker's writer and every seal
             # checks it, so no key name has to be remembered in memory. A row stays once a purge has happened (it is
             # only removed to undo a mark whose purge failed with the key alive); `rewritten_at` is stamped when the
-            # key is written again (NULL while the purge is the last word); `cleaned_at` is stamped once the
-            # tombstone of the rows written before the purge has finished (NULL until then).
+            # key is written again (NULL while the purge is the last word); `committed_at` is stamped once the purge's
+            # removal and history purge have succeeded (NULL = pending: the row only hides names, no stored row is
+            # rewritten for it); `cleaned_at` is stamped once the tombstone of the rows written before the purge has
+            # finished (NULL until then).
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS trace_purged (
                     digest TEXT PRIMARY KEY,
                     purged_at DOUBLE PRECISION NOT NULL,
                     rewritten_at DOUBLE PRECISION,
-                    cleaned_at DOUBLE PRECISION
+                    cleaned_at DOUBLE PRECISION,
+                    committed_at DOUBLE PRECISION
                 )
             """)
             await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_trace_purged_pending ON trace_purged(purged_at) WHERE cleaned_at IS NULL"
+                "CREATE INDEX IF NOT EXISTS idx_trace_purged_pending ON trace_purged(purged_at) "
+                "WHERE cleaned_at IS NULL AND committed_at IS NOT NULL"
             )
             # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
             await conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
@@ -1830,10 +1834,12 @@ class PostgresBackend(StorageBackend):
             return bool(await conn.fetchval(self._NAMES_KEY_SQL, key_digest(self.trace_salt, key)))
 
     async def mark_trace_purged(self, key: str) -> float:
-        """Record that `key` was purged from the trace log (its digest only); returns the `purged_at` it wrote.
+        """Record that `key` is being purged from the trace log (its digest only); returns the `purged_at` it wrote.
 
-        A repeated purge refreshes the time and clears `rewritten_at` and `cleaned_at`: the purge is the last word
-        again and its tombstone is unfinished until `mark_trace_cleaned` says otherwise.
+        The row is written pending (`committed_at` NULL): writers and seals scrub the name, but no stored row is
+        rewritten for it until `commit_trace_purge` says the purge happened. A repeated purge refreshes the time and
+        clears `rewritten_at`, `committed_at` and `cleaned_at`: the purge is the last word again, pending again, and its
+        tombstone is unfinished.
         """
         from bilinc.core.trace import key_digest
 
@@ -1844,12 +1850,31 @@ class PostgresBackend(StorageBackend):
         purged_at = time.time()
         async with self.pool.acquire() as conn:
             await conn.execute(
-                "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at) VALUES ($1, $2, NULL, NULL) "
-                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL, cleaned_at = NULL",
+                "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at, committed_at) "
+                "VALUES ($1, $2, NULL, NULL, NULL) "
+                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL, "
+                "cleaned_at = NULL, committed_at = NULL",
                 key_digest(self.trace_salt, key),
                 purged_at,
             )
         return purged_at
+
+    async def commit_trace_purge(self, digest: str, purged_at: float) -> bool:
+        """The purge this mark recorded has happened: `committed_at = now`. One UPDATE; returns whether the row was stamped.
+
+        Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never committed
+        by this one. Only a committed row lets a stored trace row be rewritten (a seal, `finish_purge`, the sweep).
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE trace_purged SET committed_at = $3 WHERE digest = $1 AND purged_at = $2",
+                digest,
+                float(purged_at),
+                time.time(),
+            )
+        return int(result.split()[-1]) > 0
 
     async def restore_trace_purged(self, digest: str, previous: Optional[dict], purged_at: float) -> bool:
         """Undo a `mark_trace_purged` whose purge did not happen: put the ledger row back the way it was.
@@ -1867,13 +1892,14 @@ class PostgresBackend(StorageBackend):
                 )
             else:
                 result = await conn.execute(
-                    "UPDATE trace_purged SET purged_at = $3, rewritten_at = $4, cleaned_at = $5 "
+                    "UPDATE trace_purged SET purged_at = $3, rewritten_at = $4, cleaned_at = $5, committed_at = $6 "
                     "WHERE digest = $1 AND purged_at = $2",
                     digest,
                     float(purged_at),
                     previous["purged_at"],
                     previous["rewritten_at"],
                     previous["cleaned_at"],
+                    previous.get("committed_at"),
                 )
         return int(result.split()[-1]) > 0
 
@@ -1899,12 +1925,18 @@ class PostgresBackend(StorageBackend):
         return int(result.split()[-1])
 
     async def trace_purge_rows(
-        self, *, digests: Optional[List[str]] = None, pending_only: bool = False, limit: Optional[int] = None
+        self,
+        *,
+        digests: Optional[List[str]] = None,
+        unfinished_only: bool = False,
+        committed_only: bool = False,
+        limit: Optional[int] = None,
     ) -> List[dict]:
-        """Ledger rows as `[{digest, purged_at, rewritten_at, cleaned_at}]`, oldest purge first.
+        """Ledger rows as `[{digest, purged_at, rewritten_at, cleaned_at, committed_at}]`, oldest purge first.
 
-        `digests` narrows to those keys; `pending_only` keeps the rows whose tombstone is unfinished (`cleaned_at`
-        NULL); `limit` caps the count.
+        `digests` narrows to those keys; `committed_only` keeps the rows whose purge is committed; `unfinished_only`
+        keeps the committed rows whose tombstone is unfinished (`cleaned_at` NULL); `limit` caps the count. A pending
+        row (`committed_at` NULL) is returned only when neither flag is set.
         """
         if digests is not None and not digests:
             return []
@@ -1915,9 +1947,11 @@ class PostgresBackend(StorageBackend):
         if digests is not None:
             params.append(list(digests))
             clauses.append(f"digest = ANY(${len(params)}::text[])")
-        if pending_only:
+        if committed_only or unfinished_only:
+            clauses.append("committed_at IS NOT NULL")
+        if unfinished_only:
             clauses.append("cleaned_at IS NULL")
-        sql = "SELECT digest, purged_at, rewritten_at, cleaned_at FROM trace_purged"
+        sql = "SELECT digest, purged_at, rewritten_at, cleaned_at, committed_at FROM trace_purged"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY purged_at, digest"
@@ -1931,15 +1965,16 @@ class PostgresBackend(StorageBackend):
     async def mark_trace_cleaned(self, digest: str, purged_at: float, rewritten_at: Optional[float]) -> bool:
         """Say the tombstone of the rows written before the purge has finished: `cleaned_at = now`.
 
-        Compare-and-set on the ledger state the tombstone ran against (`purged_at` and `rewritten_at` as read): a new
-        purge or a rewrite since then leaves the row pending for another pass. Returns whether the row was stamped.
+        Compare-and-set on the ledger state the tombstone ran against (`purged_at` and `rewritten_at` as read, and the
+        row committed): a new purge or a rewrite since then leaves the row pending for another pass. Returns whether the
+        row was stamped.
         """
         if not self._initialized:
             await self.init()
         async with self.pool.acquire() as conn:
             result = await conn.execute(
                 "UPDATE trace_purged SET cleaned_at = $4 WHERE digest = $1 AND purged_at = $2 "
-                "AND rewritten_at IS NOT DISTINCT FROM $3::double precision",
+                "AND rewritten_at IS NOT DISTINCT FROM $3::double precision AND committed_at IS NOT NULL",
                 digest,
                 float(purged_at),
                 rewritten_at,
@@ -1947,15 +1982,20 @@ class PostgresBackend(StorageBackend):
             )
         return int(result.split()[-1]) > 0
 
-    async def trace_purged_digests(self, digests: List[str]) -> Dict[str, Optional[float]]:
-        """The ledger rows for these key digests as `{digest: rewritten_at or None}`: one query for the whole list."""
+    async def trace_purged_digests(self, digests: List[str], *, committed_only: bool = False) -> Dict[str, Optional[float]]:
+        """The ledger rows for these key digests as `{digest: rewritten_at or None}`: one query for the whole list.
+
+        Pending and committed rows both count (the scrub that hides names applies to both); `committed_only` keeps the
+        committed ones (what a stored row may be rewritten for).
+        """
         if not digests:
             return {}
         if not self._initialized:
             await self.init()
+        extra = " AND committed_at IS NOT NULL" if committed_only else ""
         async with self.pool.acquire() as conn:
             records = await conn.fetch(
-                "SELECT digest, rewritten_at FROM trace_purged WHERE digest = ANY($1::text[])", list(digests)
+                f"SELECT digest, rewritten_at FROM trace_purged WHERE digest = ANY($1::text[]){extra}", list(digests)
             )
         return {record["digest"]: record["rewritten_at"] for record in records}
 

@@ -54,7 +54,6 @@ logger = logging.getLogger(__name__)
 TRACE_DRAIN_TIMEOUT = 5.0
 #: Most a plane close spends on each trace phase (drain, final seal); also capped at a third of the close timeout.
 TRACE_CLOSE_PHASE_TIMEOUT = 3.0
-
 #: Hermes-contract fields that ride along in entry metadata rather than as
 #: first-class MemoryEntry columns. Mirrors the local MCP server's behavior so
 #: hosted and local entries stay shape-compatible.
@@ -1892,6 +1891,10 @@ class ProjectRuntimeManager:
             if purge:
                 await self._settle_failed_purge(plane, key, mark)
             raise
+        if mark is not None:
+            # The key is removed and its history purged: commit the ledger row, which is what lets a stored trace row be
+            # rewritten. Raises `trace_cleanup_incomplete` (the data is gone; the row stays pending; a retry commits it).
+            await self.trace_recorder.commit_purge(plane.backend, mark)
         purge_event_id = None
         if removed or purge:
             # One event per call: a purge supersedes the plain forget it contains.
@@ -1953,13 +1956,13 @@ class ProjectRuntimeManager:
         """A purge failed after its ledger mark. Under the mutation exclusion the key's presence is authoritative:
 
         - The key is alive: nothing was removed (the removal comes first and is all or nothing), so it was never purged.
-          The ledger row goes back exactly as it was (or is removed when there was none), and a seal's sweep never
-          tombstones the history of a key that is still in use.
-        - The key is absent: the purge stays in force and its ledger row is kept, whether the key went in this call or
-          was already forgotten before it. The sweep (or a retry of the purge, which is retryable) finishes
-          tombstoning. This fails toward hiding names: a purge of an already-forgotten key whose history purge fails
-          leaves the ledger row in force, and its name stays scrubbed from new trace rows until a write of the key
-          stamps it again.
+          The ledger row goes back exactly as it was (or is removed when there was none). The row was only pending
+          meanwhile, so no seal, sweep or `finish_purge` rewrote the history of this key, which stays intact; only rows
+          inserted during the failed attempt may stay scrubbed (names hidden, never shown).
+        - The key is absent: the purge stays in force and its ledger row is kept PENDING (it is committed only when the
+          removal and the history purge both succeeded). A retry of the purge, which is retryable, commits it and
+          tombstones; the sweep does not, because the ledger holds no key name to check for presence. Until then the
+          name stays scrubbed from new trace rows (a write of the key stamps it again), and stored rows keep it.
 
         Nothing can create the key between the failure and this look: the exclusion is held until the call returns.
         Best effort (never masks the purge's own error).
