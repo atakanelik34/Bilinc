@@ -698,10 +698,17 @@ class ProjectRuntimeManager:
         self._reaper_task: asyncio.Task | None = None
         # Recall trace rows are written in the background; see bilinc.cloud.trace_log.
         self.trace_recorder = TraceRecorder()
-        #: Set once any store opened by this process found stored key digests that the current pepper does not
-        #: reproduce (a rotated or wrong BILINC_TRACE_PEPPER). Sticky: only a restart with the right pepper clears it.
-        #: /health reports trace as not ready while it is set.
-        self.trace_pepper_mismatch = False
+        #: Projects whose store, when opened by this process, did not match the current pepper (a rotated or wrong
+        #: BILINC_TRACE_PEPPER; see `PostgresBackend._check_trace_pepper`). Sticky: only a restart with the right pepper
+        #: clears it. Each such project fails closed on its own (its purge, seal check and recall log answer
+        #: `trace_pepper_mismatch`, no trace row is written); /health reports how many there are and stays ready for the
+        #: others. Project ids only, never a key or digest.
+        self.trace_pepper_mismatch_projects: set[str] = set()
+
+    @property
+    def trace_pepper_mismatch(self) -> bool:
+        """Whether any project opened by this process did not match the current pepper."""
+        return bool(self.trace_pepper_mismatch_projects)
 
     @staticmethod
     def normalize_project_id(project_id: str) -> str:
@@ -763,7 +770,7 @@ class ProjectRuntimeManager:
 
             plane.query_encoder = query_encoder
             if getattr(plane.backend, "trace_pepper_mismatch", False):
-                self.trace_pepper_mismatch = True
+                self.trace_pepper_mismatch_projects.add(normalized)
             await self.trace_recorder.attach(plane.backend)  # a purge a restart left unfinished is swept without a write
 
             self._planes[normalized] = plane

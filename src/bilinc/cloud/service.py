@@ -311,13 +311,17 @@ def create_app(
         # The control plane reads `capabilities` and fails closed when a feature
         # is missing: an older sidecar would silently ignore `if_absent` and
         # overwrite, so create-only writes must never reach one.
-        # Not ready either once a store was opened whose stored digests the pepper no longer reproduces.
-        ready = trace_ready() and not manager.trace_pepper_mismatch
+        # Readiness is the pepper's alone. A project whose store does not match the pepper fails closed by itself (503
+        # `trace_pepper_mismatch` on its purge, seal check and recall log, no rows written), so one bad tenant does not
+        # switch trace off for the rest; the count below is what to alert on.
+        ready = trace_ready()
         return {
             "status": "ok",
             "runtimeIsolation": "project_filesystem",
             "capabilities": [c for c in SIDECAR_CAPABILITIES if ready or c not in TRACE_CAPABILITIES],
             "trace_ready": ready,
+            # Projects opened by this process whose store did not match the pepper (trace is off for those only).
+            "trace_pepper_mismatch_projects": len(manager.trace_pepper_mismatch_projects),
             # Recall trace rows that never reached the store since this process started.
             "trace_drop_total": manager.trace_recorder.drop_total,
             # Seal attempts that failed (rows stay unsealed and are retried).

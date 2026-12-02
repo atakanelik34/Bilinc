@@ -328,27 +328,34 @@ def test_the_new_error_is_public_with_a_503():
     assert _ERROR_STATUS["trace_pepper_mismatch"] == 503
 
 
-def test_health_reports_trace_not_ready_once_a_store_with_a_mismatched_pepper_was_opened(tmp_path, monkeypatch):
+def test_one_mismatched_project_fails_closed_alone_and_health_counts_it(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
     from bilinc.cloud.service import create_app
 
     headers = {"X-Bilinc-Sidecar-Token": "secret"}
-    project_id = str(uuid4())
+    old_project, new_project = str(uuid4()), str(uuid4())
     with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
-        client.post(f"/v1/projects/{project_id}/commit", headers=headers, json={"key": KEY, "value": "private note"})
-        client.post(f"/v1/projects/{project_id}/revise", headers=headers, json={"key": KEY, "value": "private note 2"})
-        assert client.get("/health", headers=headers).json()["trace_ready"] is True
+        client.post(f"/v1/projects/{old_project}/commit", headers=headers, json={"key": KEY, "value": "private note"})
+        client.post(f"/v1/projects/{old_project}/revise", headers=headers, json={"key": KEY, "value": "private note 2"})
+        health = client.get("/health", headers=headers).json()
+        assert health["trace_ready"] is True and health["trace_pepper_mismatch_projects"] == 0
     monkeypatch.setenv(PEPPER_ENV, OTHER_PEPPER)
 
     with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
-        client.post(f"/v1/projects/{project_id}/commit", headers=headers, json={"key": "after", "value": "v"})  # opens the plane
+        client.post(f"/v1/projects/{old_project}/commit", headers=headers, json={"key": "after", "value": "v"})  # opens the plane
+        client.post(f"/v1/projects/{new_project}/commit", headers=headers, json={"key": KEY, "value": "fresh note"})
         health = client.get("/health", headers=headers).json()
-        purge = client.post(f"/v1/projects/{project_id}/forget", headers=headers, json={"key": KEY, "reason": "erasure", "purge": True})
+        purge = client.post(f"/v1/projects/{old_project}/forget", headers=headers, json={"key": KEY, "reason": "erasure", "purge": True})
+        log = client.post(f"/v1/projects/{old_project}/trace/recalls", headers=headers, json={})
+        other_log = client.post(f"/v1/projects/{new_project}/trace/recalls", headers=headers, json={})
+        other_purge = client.post(f"/v1/projects/{new_project}/forget", headers=headers, json={"key": KEY, "reason": "erasure", "purge": True})
 
-    assert health["trace_ready"] is False
-    assert not {"recall_trace", "trace_recall_log", "trace_seal_verify", "trace_prune"} & set(health["capabilities"])
+    assert health["trace_ready"] is True and health["trace_pepper_mismatch_projects"] == 1  # the one project, counted
+    assert {"recall_trace", "trace_recall_log", "trace_seal_verify", "trace_prune"} <= set(health["capabilities"])
     assert purge.status_code == 503 and purge.json()["detail"] == "trace_pepper_mismatch"
+    assert log.status_code == 503 and log.json()["detail"] == "trace_pepper_mismatch"
+    assert other_log.status_code == 200 and other_purge.status_code == 200  # the matching project is unaffected
     assert OTHER_PEPPER not in str(health) and "ab" * 32 not in str(health)
 
 
