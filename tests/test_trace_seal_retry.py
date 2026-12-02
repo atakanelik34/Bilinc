@@ -140,17 +140,43 @@ async def test_a_retry_after_a_half_stamped_seal_stamps_only_the_rest(kind, tmp_
     await backend.append_trace_event(row(backend, 50.0, key="late"))  # a newer row must not be swept into the old seal
     again = await seal_pending(backend)
 
-    assert again == first.id
-    assert len(await backend.list_memory_events(operation="trace_seal")) == 1
+    # one round: the old seal is completed over its own six rows, then the newer row gets its own seal
+    assert again and again != first.id
+    assert len(await backend.list_memory_events(operation="trace_seal")) == 2
     assert len(await backend.list_trace_events(sealed_by=first.id)) == 6
     assert (await verify_trace_seal(backend, first.id))["ok"] is True
-    [late] = await backend.list_trace_events(unsealed_only=True)
+    assert await backend.list_trace_events(unsealed_only=True) == []
+    [late] = await backend.list_trace_events(sealed_by=again)
     assert late["payload"]["results"][0]["key"] == "late"
-    # the late row gets its own seal next time
-    second = await seal_pending(backend)
-    assert second and second != first.id
-    assert (await verify_trace_seal(backend, second)) == {"checked": 1, "ok": True, "tombstoned": 0}
+    assert (await verify_trace_seal(backend, again)) == {"checked": 1, "ok": True, "tombstoned": 0}
+    assert await seal_pending(backend) is None
     await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+async def test_an_idle_project_does_not_leave_newer_rows_unsealed_after_finishing_an_old_seal(tmp_path):
+    backend = await open_backend("sqlite", tmp_path)
+    await seeded(backend, 4)
+    real = backend.mark_trace_sealed
+
+    async def fails(ids, seal_id):
+        raise RuntimeError("store hiccup")
+
+    backend.mark_trace_sealed = fails
+    with pytest.raises(RuntimeError):
+        await seal_pending(backend)
+    backend.mark_trace_sealed = real
+    await backend.append_trace_event(row(backend, 50.0, key="late"))  # arrived while the seal was interrupted
+
+    async def never(seconds):
+        await asyncio.Event().wait()
+
+    recorder = TraceRecorder(seal_interval=60, sleep=never)  # no write will come to re-arm anything
+    await recorder.seal(backend)
+
+    assert await backend.list_trace_events(unsealed_only=True) == []
+    await recorder.close()
+    await close_backend("sqlite", backend)
 
 
 @pytest.mark.asyncio
@@ -225,15 +251,12 @@ async def test_a_late_row_older_than_the_seal_cannot_shift_the_retry_window(kind
     await backend.append_trace_event(row(backend, 99.0, key="later-newer"))
     again = await seal_pending(backend)
 
-    assert again == first.id
-    assert len(await backend.list_memory_events(operation="trace_seal")) == 1
+    # the old seal is finished over exactly its own rows; the two newer-or-older strays get their own seal, same round
+    assert again and again != first.id
+    assert len(await backend.list_memory_events(operation="trace_seal")) == 2
     assert (await verify_trace_seal(backend, first.id)) == {"checked": 6, "ok": True, "tombstoned": 0}
-    leftovers = await backend.list_trace_events(unsealed_only=True)
-    assert [item["payload"]["results"][0]["key"] for item in leftovers] == ["late-older", "later-newer"]
-    # they get their own seal next time
-    second = await seal_pending(backend)
-    assert second and second != first.id
-    assert (await verify_trace_seal(backend, second)) == {"checked": 2, "ok": True, "tombstoned": 0}
+    assert await backend.list_trace_events(unsealed_only=True) == []
+    assert (await verify_trace_seal(backend, again)) == {"checked": 2, "ok": True, "tombstoned": 0}
     await close_backend(kind, backend)
 
 

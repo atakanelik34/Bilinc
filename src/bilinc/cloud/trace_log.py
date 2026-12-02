@@ -147,7 +147,11 @@ async def _seal_batch_locked(backend: Any, limit: int) -> tuple[str | None, int]
         return None, 0
     finished = await _finish_interrupted_seal(backend)
     if finished is not None:
-        return finished
+        # Rows newer than the finished seal's range still wait; seal them in this round (a store with no further
+        # writes would otherwise never get a timer for them).
+        rows = await backend.list_trace_events(unsealed_only=True, limit=limit)
+        if not rows:
+            return finished
     payload = {
         "from_id": rows[0]["id"],
         "to_id": rows[-1]["id"],
