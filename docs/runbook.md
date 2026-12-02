@@ -43,15 +43,30 @@ unable to find them. Treat it like a database encryption key: a new pepper is a 
 With no valid pepper the runtime fails closed: recall and writes keep working, but trace rows are not written
 (counted in `trace_drop_total`), `forget` with `purge` and seal verification answer `trace_pepper_unavailable` (503).
 
-A pepper that is set but is not the one the data was written with is caught when a project's store opens: one stored
-key digest is recomputed from its name with the current salt and compared with the stored value. On a mismatch that
-store is trace-unready (no trace rows are written, no digest is backfilled or tombstoned, the purge sweep is idle),
-`forget` with `purge` and seal verification answer `trace_pepper_mismatch` (503) before anything is removed, and
-`GET /health` reports `trace_ready: false` (and drops the trace capabilities) from then on until the process is
-restarted. The recall log (`POST /v1/projects/{id}/trace/recalls`) refuses the same way (`trace_pepper_mismatch`, or
-`trace_pepper_unavailable` without a pepper) instead of listing rows it cannot scrub against the purge ledger. The log
-line names the project scope and never a key or a digest. The fix is to restore the original pepper and restart;
-nothing in the data is changed by the check.
+A pepper that is set but is not the one the data was written with is caught when a project's store opens. Each
+project's store keeps a one-way fingerprint of its pepper (`HMAC-SHA256(pepper, "bilinc-trace-pepper-check:v1")` in a
+one-row `trace_meta` table; never the pepper or a salt), written the first time a store opens with a valid pepper, and
+compares it on every open:
+
+- A stored fingerprint decides alone: equal is fine, different is a mismatch (no digest is backfilled).
+- A store from before fingerprints is verified through one stored key digest (recomputed from its name with the
+  current salt) and then gets the fingerprint; a digest that does not match is a mismatch and no fingerprint is written.
+- A store with no fingerprint and no digest row to check (every row tombstoned or from before digests existed) fails
+  closed with a mismatch when its purge ledger has rows, because nothing shows the pepper is right; with an empty ledger
+  (fresh, or legacy rows only) it is accepted, gets the fingerprint and its backfill runs. A store in the failed-closed
+  state can only come from a development build that wrote ledger rows before fingerprints existed; restoring the right
+  pepper does not lift it, so recreate that project's trace tables (or the project) rather than editing the database.
+
+On a mismatch that project's store is trace-unready: no trace rows are written, no digest is backfilled or tombstoned,
+the purge sweep is idle for it, and `forget` with `purge`, seal verification and the recall log answer
+`trace_pepper_mismatch` (503) before anything is removed or shown. **This is per project, on purpose:** the other projects on the
+worker keep tracing, `GET /health` keeps `trace_ready` for the pepper alone and reports
+`trace_pepper_mismatch_projects` (how many projects were found mismatched since the process started; sticky until a
+restart). Alert on that count being above zero: it usually means this worker has the wrong pepper, in which case every
+project with older data will be counted as it is opened. (Capabilities are advertised once per worker, not per project,
+so the control plane sees trace as available and gets the 503 from the mismatched project.) The log line names the
+project scope and never a key or a digest. The fix is to restore the original pepper and restart; nothing in the data is
+changed by the check.
 
 ### Recall options (optional)
 
