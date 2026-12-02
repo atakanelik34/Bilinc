@@ -343,3 +343,119 @@ async def test_closing_a_plane_seals_its_store(tmp_path):
     assert payload_of(seal)["count"] == 1
     manager._planes.clear()
     await manager.close()
+
+
+# ---- one seal at a time per project across workers (Postgres advisory lock) ----------------------
+
+
+class LockedElsewhere:
+    """A store whose seal lock is held by another worker."""
+
+    def __init__(self):
+        self.touched = []
+
+    def trace_seal_guard(self):
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def guard():
+            yield False
+
+        return guard()
+
+    async def list_trace_events(self, **kwargs):
+        self.touched.append("list")
+        return []
+
+    async def append_memory_event(self, **kwargs):
+        self.touched.append("append")
+
+
+@pytest.mark.asyncio
+async def test_a_seal_round_is_skipped_when_another_worker_holds_the_lock():
+    backend = LockedElsewhere()
+    assert await seal_pending(backend) is None
+    assert backend.touched == []  # nothing read, nothing appended
+
+    recorder = TraceRecorder()
+    assert await recorder.seal(backend) is None
+    assert recorder.seal_failure_total == 0  # a skipped round is not a failure
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_a_held_lock_skips_one_round_and_the_next_seal_takes_the_rows(tmp_path):
+    backend = await backend_at(tmp_path)
+    await backend.append_trace_event(row(1.0))
+    holder = {"locked": True}
+    real = backend
+
+    class Guarded:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def trace_seal_guard(self):
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def guard():
+                yield not holder["locked"]
+
+            return guard()
+
+    guarded = Guarded()
+    assert await seal_pending(guarded) is None
+    assert len(await backend.list_trace_events(unsealed_only=True)) == 1
+    holder["locked"] = False
+    seal_id = await seal_pending(guarded)
+    assert seal_id and not await backend.list_trace_events(unsealed_only=True)
+
+
+@pytest.mark.asyncio
+async def test_postgres_two_workers_sealing_at_once_write_one_seal():
+    import os
+    import uuid
+
+    dsn = os.getenv("BILINC_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("BILINC_TEST_POSTGRES_DSN not set")
+    pytest.importorskip("asyncpg")
+    pytest.importorskip("pgvector")
+    from bilinc.storage.postgres import PostgresBackend
+
+    schema = f"bilinc_p_{uuid.uuid4().hex}"
+    first = PostgresBackend(dsn=dsn, schema=schema)
+    second = PostgresBackend(dsn=dsn, schema=schema)
+    await first.init()
+    await second.init()
+    try:
+        for at in (1.0, 2.0, 3.0):
+            await first.append_trace_event(row(at))
+
+        # Keep the first worker inside its seal (lock held) long enough for the second to try.
+        real_append = first.append_memory_event
+
+        async def slow_append(**kwargs):
+            await asyncio.sleep(0.5)
+            return await real_append(**kwargs)
+
+        first.append_memory_event = slow_append
+
+        a, b = await asyncio.gather(seal_pending(first), seal_pending(second))
+
+        assert sorted(item is not None for item in (a, b)) == [False, True]
+        seals = await first.list_memory_events(operation="trace_seal")
+        assert len(seals) == 1
+        rows = await first.list_trace_events()
+        assert {item["sealed_by"] for item in rows} == {seals[0].id}
+        assert (await verify_trace_seal(first, seals[0].id))["ok"] is True
+
+        # The lock is released with the transaction: the next seal goes through from either worker.
+        await second.append_trace_event(row(4.0))
+        again = await seal_pending(second)
+        assert again and again != seals[0].id
+    finally:
+        async with first.pool.acquire() as conn:
+            await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+        await first.close()
+        await second.close()

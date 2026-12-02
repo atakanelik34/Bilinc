@@ -23,3 +23,11 @@ def lock_sql(chain: str) -> str:
     if chain not in _CHAINS:
         raise ValueError(f"unknown chain: {chain}")
     return f"SELECT pg_advisory_xact_lock(hashtextextended('bilinc_chain:{chain}:' || current_schema(), 0))"
+
+
+def trace_seal_try_lock_sql() -> str:
+    """Non-blocking, transaction-scoped lock for one trace seal per tenant schema (spec 5.2).
+
+    Not a chain lock: a worker that does not get it skips its seal round instead of waiting.
+    """
+    return "SELECT pg_try_advisory_xact_lock(hashtextextended('bilinc_trace_seal:' || current_schema(), 0))"

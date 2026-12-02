@@ -18,6 +18,7 @@ import json
 import re
 import time
 import logging
+from contextlib import asynccontextmanager
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 try:
     import asyncpg
@@ -1467,6 +1468,20 @@ class PostgresBackend(StorageBackend):
                 "UPDATE trace_events SET sealed_by = $1 WHERE sealed_by IS NULL AND id = ANY($2::text[])", seal_id, ids
             )
         return int(result.split()[-1])
+
+    @asynccontextmanager
+    async def trace_seal_guard(self):
+        """Hold the per-schema trace seal lock for the length of the block; yields False when another worker holds it.
+
+        The lock is transaction-scoped on a connection kept for the whole block, so it is released on exit,
+        on error and when the connection drops. The seal's own ledger append and row stamps use other pooled
+        connections.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                yield bool(await conn.fetchval(postgres_chain_lock.trace_seal_try_lock_sql()))
 
     async def tombstone_trace_key(self, key: str) -> int:
         """Replace a purged key's name in recall results and write events; stored event hashes stay.

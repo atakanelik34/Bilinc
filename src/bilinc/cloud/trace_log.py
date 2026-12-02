@@ -27,6 +27,21 @@ SEAL_LIMIT = 5000
 
 
 async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int]:
+    """Seal one batch. On Postgres this runs under a per-schema advisory lock, so two workers never seal at once.
+
+    A worker that cannot take the lock skips the round: its rows stay unsealed and join the next seal
+    (this process's, or another worker's). Stores without `trace_seal_guard` (SQLite) are single-writer.
+    """
+    guard = getattr(backend, "trace_seal_guard", None)
+    if guard is None:
+        return await _seal_batch_locked(backend, limit)
+    async with guard() as acquired:
+        if not acquired:
+            return None, 0
+        return await _seal_batch_locked(backend, limit)
+
+
+async def _seal_batch_locked(backend: Any, limit: int) -> tuple[str | None, int]:
     rows = await backend.list_trace_events(unsealed_only=True, limit=limit)
     if not rows:
         return None, 0
