@@ -283,3 +283,43 @@ def tombstone_payload(payload: dict[str, Any], key: str, salt: bytes) -> tuple[d
         out["purged"] = True
         changed = True
     return (out, True) if changed else (payload, False)
+
+
+def scrub_purged_keys(row: dict[str, Any], purged: Any, salt: bytes) -> dict[str, Any]:
+    """Rewrite a not-yet-stored row so it names no key whose commitment digest is in `purged`.
+
+    Same result a tombstone gives a stored row (marker in place of the name, `purged: true`, write rows'
+    `ref_id` replaced), so the stored event hash, which commits to the digest, still matches. Returns the row
+    itself when nothing in it was purged. `purged` is a set (or dict) of `key_digest` hex strings.
+    """
+    if not purged:
+        return row
+    payload = row.get("payload")
+    if not isinstance(payload, dict):
+        return row
+
+    def hit(name: Any, item: dict[str, Any]) -> bool:
+        return isinstance(name, str) and not item.get("purged") and key_digest(salt, name) in purged
+
+    changed = False
+    out = dict(payload)
+    ref_id = row.get("ref_id")
+    if hit(payload.get("key"), payload):
+        out["key"] = tombstone_marker(salt, payload["key"])
+        out["purged"] = True
+        if row.get("kind") == "write":
+            ref_id = out["key"]
+        changed = True
+    results = payload.get("results")
+    if isinstance(results, list):
+        items = []
+        for item in results:
+            if isinstance(item, dict) and hit(item.get("key"), item):
+                item = {**item, "key": tombstone_marker(salt, item["key"]), "purged": True}
+                changed = True
+            items.append(item)
+        if changed:
+            out["results"] = items
+    if not changed:
+        return row
+    return {**row, "payload": out, "ref_id": ref_id}

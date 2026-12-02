@@ -374,6 +374,12 @@ class PostgresBackend(StorageBackend):
                 CREATE INDEX IF NOT EXISTS idx_trace_events_unsealed ON trace_events(at, id) WHERE sealed_by IS NULL;
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem
                     ON trace_events(session_id, tool_use_id, kind) WHERE tool_use_id IS NOT NULL;
+                -- Purge tombstoning finds the rows naming a key without scanning the table: write rows by
+                -- their key, recall rows by containment of {"results": [{"key": K}]}.
+                CREATE INDEX IF NOT EXISTS idx_trace_events_write_key
+                    ON trace_events ((payload->>'key')) WHERE kind = 'write';
+                CREATE INDEX IF NOT EXISTS idx_trace_events_recall_results
+                    ON trace_events USING GIN (payload jsonb_path_ops) WHERE kind = 'recall';
             """)
             # Trace metadata: the random salt behind key commitments. Created once per tenant schema; two
             # workers racing here both end up reading the same row.
@@ -1528,46 +1534,41 @@ class PostgresBackend(StorageBackend):
             async with conn.transaction():
                 yield bool(await conn.fetchval(postgres_chain_lock.trace_seal_try_lock_sql()))
 
+    #: Write rows: the key name becomes the marker (and `ref_id` too), `purged` is set. Uses the expression index.
+    _TOMBSTONE_WRITES_SQL = (
+        "UPDATE trace_events SET "
+        "payload = jsonb_set(jsonb_set(payload, '{key}', to_jsonb($2::text)), '{purged}', 'true'::jsonb), "
+        "ref_id = $2::text "
+        "WHERE kind = 'write' AND payload->>'key' = $1::text"
+    )
+    #: Recall rows: every `results` item with that key gets the marker and `purged`; the other items are
+    #: carried over in order. The containment test in WHERE uses the GIN index.
+    _TOMBSTONE_RECALLS_SQL = (
+        "UPDATE trace_events SET payload = jsonb_set(payload, '{results}', ("
+        "SELECT jsonb_agg(CASE WHEN item->>'key' = $1::text "
+        "THEN item || jsonb_build_object('key', $2::text, 'purged', true) ELSE item END ORDER BY position) "
+        "FROM jsonb_array_elements(payload->'results') WITH ORDINALITY AS results(item, position))) "
+        "WHERE kind = 'recall' "
+        "AND payload @> jsonb_build_object('results', jsonb_build_array(jsonb_build_object('key', $1::text)))"
+    )
+
     async def tombstone_trace_key(self, key: str) -> int:
         """Replace a purged key's name in recall results and write events; stored event hashes stay.
 
         Returns the number of rows rewritten. Write rows also get their `ref_id` (`key@version`) replaced.
+        Two set-based UPDATEs in one transaction, both found through an index: the cost does not grow with
+        the number of rows that do not name the key, and there is no per-row round trip.
         """
-        from bilinc.core.trace import tombstone_marker, tombstone_payload
+        from bilinc.core.trace import tombstone_marker
 
         if not self._initialized:
             await self.init()
-        salt = self.trace_salt
-        marker = tombstone_marker(salt, key)
+        marker = tombstone_marker(self.trace_salt, key)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                records = await conn.fetch(
-                    "SELECT id, kind, payload FROM trace_events WHERE "
-                    "(kind = 'recall' AND payload->'results' @> jsonb_build_array(jsonb_build_object('key', $1::text))) "
-                    "OR (kind = 'write' AND payload->>'key' = $1::text) FOR UPDATE",
-                    key,
-                )
-                changed = 0
-                for record in records:
-                    payload = record["payload"]
-                    updated, hit = tombstone_payload(json.loads(payload) if isinstance(payload, str) else payload, key, salt)
-                    if not hit:
-                        continue
-                    if record["kind"] == "write":
-                        await conn.execute(
-                            "UPDATE trace_events SET payload = $2::jsonb, ref_id = $3 WHERE id = $1",
-                            record["id"],
-                            json.dumps(updated, sort_keys=True),
-                            marker,
-                        )
-                    else:
-                        await conn.execute(
-                            "UPDATE trace_events SET payload = $2::jsonb WHERE id = $1",
-                            record["id"],
-                            json.dumps(updated, sort_keys=True),
-                        )
-                    changed += 1
-        return changed
+                writes = await conn.execute(self._TOMBSTONE_WRITES_SQL, key, marker)
+                recalls = await conn.execute(self._TOMBSTONE_RECALLS_SQL, key, marker)
+        return int(writes.split()[-1]) + int(recalls.split()[-1])
 
     async def delete_claims_for_memory_key(self, memory_key: str) -> int:
         if not self._initialized:

@@ -1208,21 +1208,28 @@ class SQLiteBackend(StorageBackend):
             (pattern,),
         ).fetchall()
         marker = tombstone_marker(salt, key)
-        changed = 0
+        writes: list[tuple] = []
+        recalls: list[tuple] = []
         for row in rows:
             updated, hit = tombstone_payload(json.loads(row["payload"] or "{}"), key, salt)
             if not hit:
                 continue
+            text = json.dumps(updated, sort_keys=True)
             if row["kind"] == "write":
-                c.execute(
-                    "UPDATE trace_events SET payload = ?, ref_id = ? WHERE id = ?",
-                    (json.dumps(updated, sort_keys=True), marker, row["id"]),
-                )
+                writes.append((text, marker, row["id"]))
             else:
-                c.execute("UPDATE trace_events SET payload = ? WHERE id = ?", (json.dumps(updated, sort_keys=True), row["id"]))
-            changed += 1
-        c.commit()
-        return changed
+                recalls.append((text, row["id"]))
+        # One transaction, one statement per kind (a prepared statement run over the matched rows).
+        try:
+            if writes:
+                c.executemany("UPDATE trace_events SET payload = ?, ref_id = ? WHERE id = ?", writes)
+            if recalls:
+                c.executemany("UPDATE trace_events SET payload = ? WHERE id = ?", recalls)
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return len(writes) + len(recalls)
 
     async def list_memory_events(
         self,

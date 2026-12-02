@@ -1696,12 +1696,12 @@ class ProjectRuntimeManager:
         return response
 
     async def _tombstone_trace(self, plane: StatePlane, key: str) -> int:
-        """Land pending trace writes for this store, then tombstone every trace row that names the key."""
-        tombstone = getattr(plane.backend, "tombstone_trace_key", None)
-        if tombstone is None:
-            return 0
-        await self.trace_recorder.drain(plane.backend, timeout=TRACE_DRAIN_TIMEOUT)
-        return int(await tombstone(key))
+        """Land pending trace writes for this store, then tombstone every trace row that names the key.
+
+        The recorder also remembers the key, so a recall that raced the purge cannot store the name afterwards
+        (within this process; see `TraceRecorder.tombstone_key`).
+        """
+        return await self.trace_recorder.tombstone_key(plane.backend, key, timeout=TRACE_DRAIN_TIMEOUT)
 
     def _snapshot_files(self, project_id: str, *, strict: bool = False) -> list[tuple[Path, dict[str, Any]]]:
         """Load the project's snapshot files.
