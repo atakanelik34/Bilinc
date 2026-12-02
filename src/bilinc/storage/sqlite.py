@@ -6,7 +6,6 @@ Supports all 5 brain-mimetic memory types with typed tables.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 try:
@@ -91,7 +90,7 @@ class SQLiteBackend(StorageBackend):
         #: True when the stored digests were made with another pepper than the current one (see `_check_trace_pepper`):
         #: the salt is then withheld (`trace_salt` stays None) so no trace row is written and no purge is attempted.
         self.trace_pepper_mismatch: bool = False
-        #: `pepper_fingerprint` of the current pepper (see `_check_trace_pepper`); None without a pepper.
+        #: `pepper_fingerprint` of the store's derived salt, so of pepper and scope (see `_check_trace_pepper`); None without a pepper.
         self._trace_fingerprint: Optional[str] = None
 
     @property
@@ -108,25 +107,21 @@ class SQLiteBackend(StorageBackend):
         pepper = trace_pepper()
         scope = self.trace_scope or str(self.db_path.resolve())
         self.trace_salt = derive_trace_salt(pepper, scope) if pepper else None
-        self._trace_fingerprint = pepper_fingerprint(pepper) if pepper else None
+        self._trace_fingerprint = pepper_fingerprint(self.trace_salt) if self.trace_salt else None
         if pepper is None and self.trace_scope is not None:
             # Only a hosted store (the runtime sets a scope) is meant to trace; local MCP/CLI use is not a misconfiguration.
             logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
 
-    #: Rows the digest backfill reads and updates per statement.
-    _TRACE_BACKFILL_BATCH = 500
-
     def _check_trace_pepper(self) -> None:
-        """Decide whether the current pepper is the one this store's trace data was made with; on a mismatch withhold the salt.
+        """Decide whether the current pepper and scope are the ones this store's trace data was made with; on a mismatch withhold the salt.
 
-        A rotated or wrong `BILINC_TRACE_PEPPER` gives another salt, so every stored digest would silently miss: a
-        purge would find nothing and report success, and the backfill would stamp digests under the wrong salt for
-        good. The store keeps a fingerprint of its pepper (`pepper_fingerprint`, one `trace_meta` row, never the pepper
-        or a salt) and compares it when it opens. A store without one (older, or fresh) is verified through one stored
-        digest row and then gets the fingerprint; with no verifiable row and a purge ledger that already has rows it
-        fails closed (see `pepper_verdict`). On a mismatch the store is trace-unready: `trace_salt` is None (no rows are
-        written, tombstones refuse, no digest is backfilled) and `trace_pepper_mismatch` is True (a purge answers
-        `trace_pepper_mismatch`).
+        A rotated or wrong `BILINC_TRACE_PEPPER` (or a store moved to another scope) gives another salt, so every
+        stored digest would silently miss: a purge would find nothing and report success. The store keeps a fingerprint
+        of its derived salt (`pepper_fingerprint`, one `trace_meta` row, never the pepper or the salt) and compares it
+        when it opens; while digest rows exist one of them is recomputed as well. A store with trace rows but no
+        fingerprint cannot be verified and fails closed; a fresh one gets the fingerprint (see `pepper_verdict`). On a
+        mismatch the store is trace-unready: `trace_salt` is None (no rows are written, tombstones refuse) and
+        `trace_pepper_mismatch` is True (a purge answers `trace_pepper_mismatch`).
         """
         self.trace_pepper_mismatch = False
         if self.trace_salt is None or self._trace_fingerprint is None:
@@ -134,27 +129,29 @@ class SQLiteBackend(StorageBackend):
         c = self._get_conn()
         found = c.execute("SELECT value FROM trace_meta WHERE name = ?", (PEPPER_CHECK_NAME,)).fetchone()
         stored = found[0] if found else None
-        row_matches = None
-        ledger_rows = False
+        row_matches = self._stored_digest_matches_salt() if stored is not None else None
+        has_rows = False
         if stored is None:
-            row_matches = self._stored_digest_matches_salt()
-            if row_matches is None:
-                ledger_rows = c.execute("SELECT 1 FROM trace_purged LIMIT 1").fetchone() is not None
+            has_rows = (
+                c.execute("SELECT EXISTS (SELECT 1 FROM trace_events) OR EXISTS (SELECT 1 FROM trace_purged)").fetchone()[0]
+                == 1
+            )
         ok, write = pepper_verdict(
-            stored=stored, current=self._trace_fingerprint, row_matches=row_matches, ledger_rows=ledger_rows
+            stored=stored, current=self._trace_fingerprint, row_matches=row_matches, has_rows=has_rows
         )
         if write:
             c.execute("INSERT OR IGNORE INTO trace_meta (name, value) VALUES (?, ?)", (PEPPER_CHECK_NAME, self._trace_fingerprint))
             c.commit()
-            # Another worker may have written its own first: the stored value decides, whoever got there first.
+            # Another process may have written its own first: the stored value decides, whoever got there first.
             winner = c.execute("SELECT value FROM trace_meta WHERE name = ?", (PEPPER_CHECK_NAME,)).fetchone()
             ok = winner is not None and winner[0] == self._trace_fingerprint
         if not ok:
             self.trace_pepper_mismatch = True
             self.trace_salt = None
             logger.warning(
-                "%s does not match this trace log (a rotated or wrong pepper, or a store whose pepper cannot be "
-                "verified): trace is disabled for this store until the original pepper is restored (scope %s)",
+                "%s does not match this trace log (a rotated or wrong pepper, a store moved to another scope, or a "
+                "store whose pepper cannot be verified): trace is disabled for this store until the original pepper "
+                "is restored (scope %s)",
                 PEPPER_ENV,
                 self.trace_scope or "local",
             )
@@ -173,72 +170,6 @@ class SQLiteBackend(StorageBackend):
             return None
         results = json.loads(row["result_key_digests"]) if row["result_key_digests"] else None
         return stored_digest_matches_salt(json.loads(row["payload"] or "{}"), row["key_digest"], results, self.trace_salt)
-
-    async def _backfill_trace_digests_off_loop(self) -> int:
-        """Run the backfill in a worker thread on its own connection, so a large store cannot block the event loop.
-
-        The batches commit one by one on that connection (WAL, so the store's own connection is not blocked between
-        them). An in-memory database has no second connection to open: it runs inline.
-        """
-        if self.trace_salt is None or str(self.db_path) == ":memory:":
-            return self._backfill_trace_digests(self._get_conn())
-        path = str(self.db_path)
-
-        def work() -> int:
-            conn = sqlite3.connect(path, timeout=10.0)
-            conn.row_factory = sqlite3.Row
-            try:
-                conn.execute("PRAGMA busy_timeout=5000")
-                return self._backfill_trace_digests(conn)
-            finally:
-                conn.close()
-
-        return await asyncio.to_thread(work)
-
-    def _backfill_trace_digests(self, c: "sqlite3.Connection") -> int:
-        """Fill `key_digest` / `result_key_digests` of rows stored before those columns existed, in batches.
-
-        Runs when the store opens, with the same logic as an insert (`row_key_digests`). Only rows with both columns NULL
-        are read (a partial index), by keyset on `id`; rows that name no key stay NULL, and the UPDATE only applies to a
-        row that is still unfilled and unchanged, so a concurrent tombstone or backfill is never overwritten. Skipped
-        with a warning when there is no pepper to derive the digests (and without one when the pepper does not match:
-        the mismatch warning has been given). Returns how many rows were filled.
-        """
-        from bilinc.core.trace import row_key_digests
-
-        pending = "key_digest IS NULL AND result_key_digests IS NULL"
-        if self.trace_salt is None:
-            if not self.trace_pepper_mismatch and self.trace_scope is not None and c.execute(f"SELECT 1 FROM trace_events WHERE {pending} LIMIT 1").fetchone():
-                logger.warning("trace digest backfill skipped: %s is not set or invalid", PEPPER_ENV)
-            return 0
-        filled = 0
-        last = ""
-        while True:
-            rows = c.execute(
-                f"SELECT id, payload FROM trace_events WHERE {pending} AND id > ? ORDER BY id LIMIT ?",
-                (last, self._TRACE_BACKFILL_BATCH),
-            ).fetchall()
-            if not rows:
-                break
-            last = rows[-1]["id"]
-            updates = []
-            for row in rows:
-                own, results = row_key_digests(json.loads(row["payload"] or "{}"), self.trace_salt)
-                results_json = json.dumps(results) if results is not None and any(d is not None for d in results) else None
-                if own is not None or results_json is not None:
-                    updates.append((own, results_json, row["id"], row["payload"]))
-            if updates:
-                try:
-                    c.executemany(
-                        f"UPDATE trace_events SET key_digest = ?, result_key_digests = ? WHERE id = ? AND {pending} AND payload = ?",
-                        updates,
-                    )
-                    c.commit()
-                except Exception:
-                    c.rollback()
-                    raise
-                filled += len(updates)
-        return filled
 
     async def init(self) -> None:
         self._derive_trace_salt()
@@ -373,19 +304,10 @@ class SQLiteBackend(StorageBackend):
             )
         """)
         # Derived lookup columns (keyed digests only, never names, and not part of `event_hash`): a purge finds the
-        # rows naming a key by its digest. `result_key_digests` is a JSON array aligned with `payload.results`.
-        trace_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(trace_events)")}
-        for column in ("key_digest", "result_key_digests"):
-            if column not in trace_columns:
-                self._conn.execute(f"ALTER TABLE trace_events ADD COLUMN {column} TEXT")
+        # rows naming a key by its digest. `result_key_digests` is a JSON array aligned with `payload.results`. They
+        # are written with every row, so there is nothing to backfill.
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_trace_events_key_digest ON trace_events (key_digest) WHERE key_digest IS NOT NULL"
-        )
-        # The backfill's work list: rows with neither digest column. After the first backfill only rows that name no key
-        # (tombstoned, empty recalls) are in it, so opening a store reads next to nothing.
-        self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_trace_events_digest_backfill ON trace_events (id) "
-            "WHERE key_digest IS NULL AND result_key_digests IS NULL"
         )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_prompt ON trace_events (session_id, prompt_id, at)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_ref ON trace_events (ref_id)")
@@ -410,17 +332,10 @@ class SQLiteBackend(StorageBackend):
             "CREATE TABLE IF NOT EXISTS trace_purged ("
             "digest TEXT PRIMARY KEY, purged_at REAL NOT NULL, rewritten_at REAL, cleaned_at REAL)"
         )
-        purged_columns = {row[1] for row in self._conn.execute("PRAGMA table_info(trace_purged)")}
-        for column in ("rewritten_at", "cleaned_at"):
-            if column not in purged_columns:
-                self._conn.execute(f"ALTER TABLE trace_purged ADD COLUMN {column} REAL")
         # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
         self._conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self._conn.commit()
-        # Rows stored before the digest columns existed get them now (after the pepper check: a pepper that does not
-        # match the stored digests must not stamp new digests over the old data).
         self._check_trace_pepper()
-        await self._backfill_trace_digests_off_loop()
 
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS claims (

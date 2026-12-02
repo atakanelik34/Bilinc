@@ -142,9 +142,7 @@ _ENTRY_COLUMNS = ", ".join((
 
 class PostgresBackend(StorageBackend):
     # v3: the ``tsv`` text is folded (see fts_document); v2 rows are rebuilt once.
-    # v4: the trace digest indexes (the backfill's work list, and the drop of the old name-based ones) are made once,
-    # under the migration lock, instead of on every open (see ``_migrate_trace_indexes``).
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 3
     # The full sweep keeps entities saved or relinked this recently (another writer may be linking them).
     ORPHAN_SWEEP_MIN_AGE_SECONDS = 3600.0
 
@@ -167,36 +165,33 @@ class PostgresBackend(StorageBackend):
         #: True when the stored digests were made with another pepper than the current one (see `_check_trace_pepper`):
         #: the salt is then withheld (`trace_salt` stays None) so no trace row is written and no purge is attempted.
         self.trace_pepper_mismatch: bool = False
-        #: `pepper_fingerprint` of the current pepper (see `_check_trace_pepper`); None without a pepper.
+        #: `pepper_fingerprint` of the store's derived salt, so of pepper and schema (see `_check_trace_pepper`); None without a pepper.
         self._trace_fingerprint: Optional[str] = None
 
-    #: Rows the digest backfill reads and updates per statement.
-    _TRACE_BACKFILL_BATCH = 500
-
     async def _check_trace_pepper(self, conn) -> None:
-        """Decide whether the current pepper is the one this schema's trace data was made with; on a mismatch withhold the salt.
+        """Decide whether the current pepper and schema are the ones this store's trace data was made with; on a mismatch withhold the salt.
 
-        A rotated or wrong `BILINC_TRACE_PEPPER` gives another salt, so every stored digest would silently miss: a
-        purge would find nothing and report success, and the backfill would stamp digests under the wrong salt for
-        good. The schema keeps a fingerprint of its pepper (`pepper_fingerprint`, one `trace_meta` row, never the
-        pepper or a salt) and compares it when a store opens. A schema without one (older, or fresh) is verified
-        through one stored digest row and then gets the fingerprint; with no verifiable row and a purge ledger that
-        already has rows it fails closed (see `pepper_verdict`). On a mismatch the store is trace-unready:
-        `trace_salt` is None (no rows are written, tombstones refuse, no digest is backfilled) and
+        A rotated or wrong `BILINC_TRACE_PEPPER` (or a store copied into another schema) gives another salt, so every
+        stored digest would silently miss: a purge would find nothing and report success. The schema keeps a
+        fingerprint of its derived salt (`pepper_fingerprint`, one `trace_meta` row, never the pepper or the salt) and
+        compares it when a store opens; while digest rows exist one of them is recomputed as well. A schema with trace
+        rows but no fingerprint cannot be verified and fails closed; a fresh one gets the fingerprint, and of several
+        workers opening a fresh schema together the first one to insert decides (see `pepper_verdict`). On a mismatch
+        the store is trace-unready: `trace_salt` is None (no rows are written, tombstones refuse) and
         `trace_pepper_mismatch` is True (a purge answers `trace_pepper_mismatch`).
         """
         self.trace_pepper_mismatch = False
         if self.trace_salt is None or self._trace_fingerprint is None:
             return
         stored = await conn.fetchval("SELECT value FROM trace_meta WHERE name = $1", PEPPER_CHECK_NAME)
-        row_matches = None
-        ledger_rows = False
+        row_matches = await self._stored_digest_matches_salt(conn) if stored is not None else None
+        has_rows = False
         if stored is None:
-            row_matches = await self._stored_digest_matches_salt(conn)
-            if row_matches is None:
-                ledger_rows = await conn.fetchval("SELECT 1 FROM trace_purged LIMIT 1") is not None
+            has_rows = bool(
+                await conn.fetchval("SELECT EXISTS (SELECT 1 FROM trace_events) OR EXISTS (SELECT 1 FROM trace_purged)")
+            )
         ok, write = pepper_verdict(
-            stored=stored, current=self._trace_fingerprint, row_matches=row_matches, ledger_rows=ledger_rows
+            stored=stored, current=self._trace_fingerprint, row_matches=row_matches, has_rows=has_rows
         )
         if write:
             await conn.execute(
@@ -210,8 +205,9 @@ class PostgresBackend(StorageBackend):
             self.trace_pepper_mismatch = True
             self.trace_salt = None
             logger.warning(
-                "%s does not match this trace log (a rotated or wrong pepper, or a store whose pepper cannot be "
-                "verified): trace is disabled for this store until the original pepper is restored (scope %s)",
+                "%s does not match this trace log (a rotated or wrong pepper, a store moved to another schema, or a "
+                "store whose pepper cannot be verified): trace is disabled for this store until the original pepper "
+                "is restored (scope %s)",
                 PEPPER_ENV,
                 self.schema or "public",
             )
@@ -229,67 +225,10 @@ class PostgresBackend(StorageBackend):
         results = list(record["result_key_digests"]) if record["result_key_digests"] is not None else None
         return stored_digest_matches_salt(json.loads(record["payload"] or "{}"), record["key_digest"], results, self.trace_salt)
 
-    async def _migrate_trace_indexes(self, conn) -> None:
-        """Schema v4, run once per schema under the migration lock (never on an ordinary open).
-
-        Older versions indexed the key NAME (an expression index and a GIN over the payload); purged names would
-        outlive the purge in those index pages, and the digest columns replaced them, so both are dropped. The
-        backfill's work list is the partial index of rows with neither digest column: after the first backfill only rows
-        that name no key (tombstoned, empty recalls) are in it, so opening a store reads next to nothing.
-        """
-        await conn.execute("DROP INDEX IF EXISTS idx_trace_events_write_key")
-        await conn.execute("DROP INDEX IF EXISTS idx_trace_events_recall_results")
-        await conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_trace_events_digest_backfill ON trace_events(id) "
-            "WHERE key_digest IS NULL AND result_key_digests IS NULL"
-        )
-
-    async def _backfill_trace_digests(self, conn) -> int:
-        """Fill `key_digest` / `result_key_digests` of rows stored before those columns existed, in batches.
-
-        Runs when the store opens, with the same logic as an insert (`row_key_digests`). Only rows with both columns NULL
-        are read (a partial index), by keyset on `id`; rows that name no key stay NULL, and the UPDATE only applies to a
-        row that is still unfilled and unchanged, so a concurrent tombstone, backfill or worker is never overwritten.
-        Skipped with a warning when there is no pepper to derive the digests (and without one when the pepper does not
-        match: the mismatch warning has been given). Returns how many rows were filled.
-        """
-        from bilinc.core.trace import row_key_digests
-
-        pending = "key_digest IS NULL AND result_key_digests IS NULL"
-        if self.trace_salt is None:
-            if not self.trace_pepper_mismatch and await conn.fetchval(f"SELECT 1 FROM trace_events WHERE {pending} LIMIT 1"):
-                logger.warning("trace digest backfill skipped: %s is not set or invalid", PEPPER_ENV)
-            return 0
-        filled = 0
-        last = ""
-        while True:
-            records = await conn.fetch(
-                f"SELECT id, payload::text AS payload FROM trace_events WHERE {pending} AND id > $1 ORDER BY id LIMIT $2",
-                last,
-                self._TRACE_BACKFILL_BATCH,
-            )
-            if not records:
-                break
-            last = records[-1]["id"]
-            updates = []
-            for record in records:
-                own, results = row_key_digests(json.loads(record["payload"] or "{}"), self.trace_salt)
-                results = results if results is not None and any(d is not None for d in results) else None
-                if own is not None or results is not None:
-                    updates.append((record["id"], own, results, record["payload"]))
-            if updates:
-                await conn.executemany(
-                    f"UPDATE trace_events SET key_digest = $2, result_key_digests = $3::text[] "
-                    f"WHERE id = $1 AND {pending} AND payload = $4::jsonb",
-                    updates,
-                )
-                filled += len(updates)
-        return filled
-
     def _derive_trace_salt(self) -> None:
         pepper = trace_pepper()
         self.trace_salt = derive_trace_salt(pepper, self.schema or "public") if pepper else None
-        self._trace_fingerprint = pepper_fingerprint(pepper) if pepper else None
+        self._trace_fingerprint = pepper_fingerprint(self.trace_salt) if self.trace_salt else None
         if pepper is None:
             logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
 
@@ -509,8 +448,6 @@ class PostgresBackend(StorageBackend):
                     key_digest TEXT,
                     result_key_digests TEXT[]
                 );
-                ALTER TABLE trace_events ADD COLUMN IF NOT EXISTS key_digest TEXT;
-                ALTER TABLE trace_events ADD COLUMN IF NOT EXISTS result_key_digests TEXT[];
                 CREATE INDEX IF NOT EXISTS idx_trace_events_prompt ON trace_events(session_id, prompt_id, at);
                 CREATE INDEX IF NOT EXISTS idx_trace_events_ref ON trace_events(ref_id);
                 CREATE INDEX IF NOT EXISTS idx_trace_events_kind_at ON trace_events(kind, at);
@@ -540,8 +477,6 @@ class PostgresBackend(StorageBackend):
                     cleaned_at DOUBLE PRECISION
                 )
             """)
-            await conn.execute("ALTER TABLE trace_purged ADD COLUMN IF NOT EXISTS rewritten_at DOUBLE PRECISION")
-            await conn.execute("ALTER TABLE trace_purged ADD COLUMN IF NOT EXISTS cleaned_at DOUBLE PRECISION")
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_trace_purged_pending ON trace_purged(purged_at) WHERE cleaned_at IS NULL"
             )
@@ -595,8 +530,6 @@ class PostgresBackend(StorageBackend):
                     # Built from unfolded text before v3: let the backfill rebuild them.
                     await conn.execute("UPDATE bilinc_entries SET tsv_at = NULL WHERE tsv IS NOT NULL")
                 await self._backfill_fts(conn)
-                if current is None or current["version"] < 4:
-                    await self._migrate_trace_indexes(conn)
                 if current is None or current["version"] < self.SCHEMA_VERSION:
                     await conn.execute(
                         "INSERT INTO schema_version (version, applied_at) VALUES ($1, $2) "
@@ -609,10 +542,7 @@ class PostgresBackend(StorageBackend):
                     await conn.execute(lock.format("pg_advisory_unlock"))
                 except Exception:
                     pass  # the pool's reset query releases it; keep the first error
-            # Rows stored before the digest columns existed get them now (after the pepper check: a pepper that does
-            # not match the stored digests must not stamp new digests over the old data).
             await self._check_trace_pepper(conn)
-            await self._backfill_trace_digests(conn)
             if self.schema:
                 # Fail closed: every table must resolve inside the tenant schema,
                 # so no query can fall through to a shared table in public.

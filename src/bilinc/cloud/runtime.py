@@ -699,15 +699,16 @@ class ProjectRuntimeManager:
         # Recall trace rows are written in the background; see bilinc.cloud.trace_log.
         self.trace_recorder = TraceRecorder()
         #: Projects whose store, when opened by this process, did not match the current pepper (a rotated or wrong
-        #: BILINC_TRACE_PEPPER; see `PostgresBackend._check_trace_pepper`). Sticky: only a restart with the right pepper
-        #: clears it. Each such project fails closed on its own (its purge, seal check and recall log answer
-        #: `trace_pepper_mismatch`, no trace row is written); /health reports how many there are and stays ready for the
-        #: others. Project ids only, never a key or digest.
+        #: BILINC_TRACE_PEPPER, or a store moved to another scope; see `PostgresBackend._check_trace_pepper`). Sticky: only
+        #: a restart with the right pepper clears it. There is one pepper for the whole fleet, so a mismatch is an ops
+        #: incident, not a tenant problem: `trace_pepper_mismatch` turns the worker's trace off (/health `trace_ready`
+        #: false, trace capabilities dropped) while the mismatched project also answers `trace_pepper_mismatch` (503)
+        #: on its own purge, seal check and recall log. Project ids only, never a key or digest.
         self.trace_pepper_mismatch_projects: set[str] = set()
 
     @property
     def trace_pepper_mismatch(self) -> bool:
-        """Whether any project opened by this process did not match the current pepper."""
+        """Whether any project opened by this process did not match the current pepper: trace is off for the whole worker."""
         return bool(self.trace_pepper_mismatch_projects)
 
     @staticmethod

@@ -33,11 +33,27 @@ def test_the_pepper_is_hex_and_at_least_32_bytes(monkeypatch):
     assert trace_pepper() is None
 
 
-def test_the_fingerprint_is_an_hmac_of_the_pepper_over_a_fixed_label():
+def test_the_fingerprint_is_an_hmac_of_the_derived_salt_over_a_fixed_label():
     pepper = bytes.fromhex(PEPPER_HEX)
-    assert pepper_fingerprint(pepper) == hmac.new(pepper, b"bilinc-trace-pepper-check:v1", hashlib.sha256).hexdigest()
-    assert pepper_fingerprint(b"\x01" * 32) != pepper_fingerprint(pepper)
-    assert PEPPER_HEX not in pepper_fingerprint(pepper)
+    salt = derive_trace_salt(pepper, "bilinc_p_1")
+    assert pepper_fingerprint(salt) == hmac.new(salt, b"bilinc-trace-pepper-check:v1", hashlib.sha256).hexdigest()
+    assert pepper_fingerprint(derive_trace_salt(b"\x01" * 32, "bilinc_p_1")) != pepper_fingerprint(salt)  # another pepper
+    assert pepper_fingerprint(derive_trace_salt(pepper, "bilinc_p_2")) != pepper_fingerprint(salt)  # another scope
+    assert PEPPER_HEX not in pepper_fingerprint(salt) and salt.hex() not in pepper_fingerprint(salt)
+
+
+def test_the_verdict_table():
+    from bilinc.core.trace import pepper_verdict
+
+    same, other = "a" * 64, "b" * 64
+    assert pepper_verdict(stored=same, current=same, row_matches=None, has_rows=True) == (True, False)
+    assert pepper_verdict(stored=same, current=same, row_matches=True, has_rows=True) == (True, False)
+    assert pepper_verdict(stored=same, current=other, row_matches=None, has_rows=False) == (False, False)
+    # an equal fingerprint is not enough while a stored digest row contradicts the salt
+    assert pepper_verdict(stored=same, current=same, row_matches=False, has_rows=True) == (False, False)
+    # no fingerprint: rows cannot be verified, an empty store is fresh
+    assert pepper_verdict(stored=None, current=same, row_matches=None, has_rows=True) == (False, False)
+    assert pepper_verdict(stored=None, current=same, row_matches=None, has_rows=False) == (True, True)
 
 
 def test_the_salt_is_an_hmac_of_the_pepper_over_the_project_scope():
@@ -58,8 +74,8 @@ async def test_the_backend_derives_its_salt_and_stores_none(tmp_path):
     conn = first._get_conn()
     # the only thing kept about the pepper is a one-way fingerprint of it
     meta = conn.execute("SELECT name, value FROM trace_meta").fetchall()
-    assert [tuple(row) for row in meta] == [("pepper_check", pepper_fingerprint(pepper))]
-    assert pepper_fingerprint(pepper) != first.trace_salt.hex() and pepper.hex() not in meta[0][1]
+    assert [tuple(row) for row in meta] == [("pepper_check", pepper_fingerprint(first.trace_salt))]
+    assert pepper_fingerprint(first.trace_salt) != first.trace_salt.hex() and pepper.hex() not in meta[0][1]
     await first.close()
     blob = (tmp_path / "a.db").read_bytes()
     assert first.trace_salt not in blob and first.trace_salt.hex().encode() not in blob
@@ -178,7 +194,7 @@ async def test_postgres_salt_is_derived_per_schema_and_not_stored():
         assert other.trace_salt != first.trace_salt
         async with first.pool.acquire() as conn:
             meta = [tuple(r) for r in await conn.fetch("SELECT name, value FROM trace_meta")]
-        assert meta == [("pepper_check", pepper_fingerprint(pepper))]  # a one-way fingerprint, not the pepper or a salt
+        assert meta == [("pepper_check", pepper_fingerprint(first.trace_salt))]  # a one-way fingerprint, not the pepper or a salt
     finally:
         async with second.pool.acquire() as conn:
             await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
