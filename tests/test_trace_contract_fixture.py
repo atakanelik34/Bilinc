@@ -25,12 +25,10 @@ from bilinc.cloud.service import (  # noqa: E402
 
 CONTRACT = json.loads((Path(__file__).parent / "contract" / "trace-contract.json").read_text())
 HEADERS = {"X-Bilinc-Sidecar-Token": "secret"}
-#: Routes and capabilities the sidecar has that the shared fixture does not cover yet (the site copy needs them).
-EXTRA_CAPABILITIES = {"trace_prune"}
-VERIFY_RESPONSE = {"seal_id": "evt_x", "checked": 2, "ok": True, "tombstoned": 0}
-VERIFY_PRUNED_RESPONSE = {**VERIFY_RESPONSE, "checked": 0, "pruned": True}
-PRUNE_REQUEST = {"older_than_days": 90}
-PRUNE_RESPONSE = {"seals_pruned": 1, "rows_pruned": 3, "older_than": 1791460000.5}
+VERIFY_RESPONSE = CONTRACT["seal_verify"]["response"]
+VERIFY_PRUNED_RESPONSE = {**VERIFY_RESPONSE, "checked": 0, **CONTRACT["seal_verify"]["optional_response_keys"]}
+PRUNE_REQUEST = CONTRACT["prune"]["request"]
+PRUNE_RESPONSE = CONTRACT["prune"]["response"]
 
 
 def json_type(value):
@@ -62,8 +60,7 @@ def assert_same_shape(expected, actual, path="$"):
 
 def test_capabilities_in_the_fixture_are_all_advertised_by_the_sidecar():
     assert set(CONTRACT["capabilities"]) <= set(SIDECAR_CAPABILITIES)
-    assert "trace_seal_verify" in SIDECAR_CAPABILITIES
-    assert EXTRA_CAPABILITIES <= set(SIDECAR_CAPABILITIES)
+    assert set(CONTRACT["sidecar_only_capabilities"]) <= set(SIDECAR_CAPABILITIES)
 
 
 @pytest.mark.parametrize(
@@ -121,8 +118,8 @@ def test_actual_sidecar_responses_have_the_fixtures_keys_and_types(tmp_path):
             assert_same_shape(fixture_purged if item["purged"] else fixture_kept, item)
 
 
-def test_verify_and_prune_shapes_are_pinned_here_until_the_fixture_has_them(tmp_path):
-    """The fixture has no verify or prune routes yet: these expectations are test-local (the site copy needs them)."""
+def test_verify_and_prune_shapes_match_the_fixture(tmp_path):
+    """The sidecar-only routes the site does not call yet; their shapes come from the fixture."""
     from bilinc.cloud.runtime import ProjectRuntimeManager
     import asyncio
 

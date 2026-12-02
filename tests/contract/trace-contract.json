@@ -5,9 +5,11 @@
     "Canonical example bodies for the site <-> sidecar trace contract (Trace spec M1).",
     "The same file lives in the site repo (tests/contract/trace-contract.json) and the sidecar repo; both sides validate it, the site against the bodies it sends and parses, the sidecar against its Pydantic models.",
     "Only keys and JSON types are contract. Values are examples. A key listed here is always present in what the site sends, so an optional key (actor_id_hash on a key without a holder) is shown filled in.",
-    "Write events: the server-side source comes only from trace.source. The top-level source and session_id are stored as claimed labels."
+    "Write events: the server-side source comes only from trace.source. Only the top-level source is stored as a claim (claimed_source). The top-level session_id is stored as the write event's session id (trace.session_id wins if set; a differing client value becomes claimed_session_id).",
+    "Sidecar-only routes (seal_verify, prune) are not called by the site yet: the site test expects no caller for them, and sidecar_only_capabilities need not be advertised by the site."
   ],
   "capabilities": ["recall_trace", "write_provenance", "trace_recall_log", "trace_seal_verify"],
+  "sidecar_only_capabilities": ["trace_seal_verify", "trace_prune"],
   "recall": {
     "request": {
       "query": "refund limit",
@@ -111,5 +113,22 @@
       ],
       "next_before": 1791460000.25
     }
+  },
+  "seal_verify": {
+    "status": "sidecar-only, not called by the site yet",
+    "route": "POST /v1/projects/{id}/trace/seals/{seal_id}/verify",
+    "request": null,
+    "response": { "seal_id": "evt_x", "checked": 2, "ok": true, "tombstoned": 0 },
+    "optional_response_keys": { "pruned": true },
+    "pruned_note": "pruned is present only when the seal's batch was pruned; then checked is 0 and ok is true.",
+    "error_404": { "detail": "seal_not_found" }
+  },
+  "prune": {
+    "status": "sidecar-only, not called by the site yet",
+    "route": "POST /v1/projects/{id}/trace/prune",
+    "request": { "older_than_days": 90 },
+    "request_constraints": { "older_than_days": "int 1..3650" },
+    "response": { "seals_pruned": 1, "rows_pruned": 3, "older_than": 1791460000.5 },
+    "optional_response_keys": { "skipped": true }
   }
 }
