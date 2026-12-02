@@ -318,3 +318,37 @@ async def test_a_purge_whose_trace_part_is_still_pending_says_so_and_finishes_la
     await manager.trace_recorder.drain(backend)
     assert KEY not in await stored_text("sqlite", backend)
     await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_key_written_again_after_its_purge_is_not_scrubbed_in_new_rows(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key=KEY, value="private note")
+    await manager.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    backend = (await manager.get_plane(project_id)).backend
+    salt = backend.trace_salt
+    # a straggler built before the key came back is still scrubbed
+    straggler = build_recall_event(query="q", profile="p", results=[{"key": KEY}], at=time.time(), attribution=None, salt=salt)
+
+    await manager.commit(project_id, key=KEY, value="a brand new note")  # the same name, new data
+    manager.trace_recorder.record(backend, straggler)
+    await manager.recall(project_id, query="brand new note", profile="balanced", trace=TRACE)
+    await manager.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
+    await manager.confirm(project_id, key=KEY, trace=TRACE)
+    await manager.trace_recorder.drain(backend)
+
+    rows = await backend.list_trace_events()
+    new_recalls = [r for r in rows if r["kind"] == "recall" and r["id"] != straggler["id"] and r["at"] > straggler["at"]]
+    assert new_recalls and all(
+        [item["key"] for item in r["payload"]["results"]] == [KEY] and not r["payload"]["results"][0].get("purged")
+        for r in new_recalls
+    ), "recalls after the re-commit show the key"
+    new_writes = [r for r in rows if r["kind"] == "write" and r["payload"].get("key") == KEY]
+    assert {r["payload"]["op"] for r in new_writes} == {"revise", "confirm"} and not any(r["payload"].get("purged") for r in new_writes)
+    stored_straggler = next(r for r in rows if r["id"] == straggler["id"])
+    assert stored_straggler["payload"]["results"][0]["key"] == tombstone_marker(salt, KEY)
+    old = [r for r in rows if r["kind"] == "write" and r["payload"].get("purged") and r["payload"]["key"] == tombstone_marker(salt, KEY)]
+    assert len(old) == 2  # the first revise and the purge event stay tombstoned
+    await manager.close()

@@ -969,6 +969,9 @@ class ProjectRuntimeManager:
             ttl=ttl,
         )
         success = bool(getattr(result, "success", False))
+        if success:
+            # The key may have been purged earlier in this process: rows built from now on keep its name.
+            self.trace_recorder.note_rewritten(getattr(plane, "backend", None), key)
         response = {
             "success": success,
             "operation": getattr(getattr(result, "operation", None), "value", None),
@@ -1499,6 +1502,8 @@ class ProjectRuntimeManager:
         connection's, else the caller's, and a differing client value is kept as `claimed_session_id`.
         """
         try:
+            if op in ("revise", "confirm"):
+                self.trace_recorder.note_rewritten(getattr(plane, "backend", None), key)  # before the row's own time
             row = build_write_event(
                 op=op,
                 key=key,

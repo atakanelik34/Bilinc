@@ -357,6 +357,9 @@ class _SealState:
     waiters: list = field(default_factory=list)
     #: `key_digest` -> monotonic time of a purge done in this process; bounded by PURGED_TTL and PURGED_MAX.
     purged: dict = field(default_factory=dict)
+    #: `key_digest` -> wall time the key was written again (commit/revise/confirm) after its purge. Only rows built
+    #: before that time are scrubbed for the digest; always a subset of `purged`.
+    rewritten: dict = field(default_factory=dict)
     #: Follow-up tombstones waiting for the lane; cancelled when the store's rows are abandoned or it closes.
     followups: set = field(default_factory=set)
 
@@ -431,14 +434,33 @@ class TraceRecorder:
             state.writer = None
 
     def _scrub(self, state: _SealState, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Rewrite rows that name a key purged in this process to the tombstone form, just before they are stored."""
+        """Rewrite rows that name a key purged in this process to the tombstone form, just before they are stored.
+
+        A key that was written again after its purge (`note_rewritten`) is only scrubbed in rows built before that.
+        """
         salt = getattr(state.backend, "trace_salt", None)
         if not state.purged or not isinstance(salt, bytes):
             return batch
         cutoff = time.monotonic() - PURGED_TTL
         for digest in [d for d, at in state.purged.items() if at < cutoff]:
-            del state.purged[digest]
-        return [scrub_purged_keys(row, state.purged, salt) for row in batch]
+            self._forget_purged(state, digest)
+        if not state.rewritten:
+            return [scrub_purged_keys(row, state.purged, salt) for row in batch]
+        scrubbed = []
+        for row in batch:
+            at = row.get("at")
+            live = {
+                digest: seen
+                for digest, seen in state.purged.items()
+                if digest not in state.rewritten or (isinstance(at, (int, float)) and at < state.rewritten[digest])
+            }
+            scrubbed.append(scrub_purged_keys(row, live, salt))
+        return scrubbed
+
+    @staticmethod
+    def _forget_purged(state: _SealState, digest: str) -> None:
+        state.purged.pop(digest, None)
+        state.rewritten.pop(digest, None)
 
     def note_purged(self, backend: Any, key: str) -> None:
         """Remember that `key` was purged in this process: rows still to be written are stored tombstoned.
@@ -450,9 +472,26 @@ class TraceRecorder:
         if not isinstance(salt, bytes):
             return
         state = self._state(backend)
-        state.purged[key_digest(salt, key)] = time.monotonic()
+        digest = key_digest(salt, key)
+        state.rewritten.pop(digest, None)  # a new purge covers every row built so far, whatever a rewrite said
+        state.purged[digest] = time.monotonic()
         while len(state.purged) > PURGED_MAX:
-            del state.purged[next(iter(state.purged))]
+            self._forget_purged(state, next(iter(state.purged)))
+
+    def note_rewritten(self, backend: Any, key: str) -> None:
+        """Remember that `key` was written again after a purge: rows built from now on keep its name.
+
+        Without this, a recall or write event for the re-created key would be stored tombstoned for the rest of
+        PURGED_TTL. Rows built before this call (a straggler from before the purge) are still scrubbed. Call it
+        before building the row that records the write. A no-op for a key this process has not purged.
+        """
+        salt = getattr(backend, "trace_salt", None)
+        state = self._seals.get(id(backend))
+        if state is None or not state.purged or not isinstance(salt, bytes):
+            return
+        digest = key_digest(salt, key)
+        if digest in state.purged:
+            state.rewritten.setdefault(digest, time.time())  # the first rewrite counts; later ones must not re-scrub rows built after it
 
     async def tombstone_key(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> tuple[int, bool]:
         """Land the queued rows, then tombstone every stored row that names `key`; returns `(rows rewritten, pending)`.
