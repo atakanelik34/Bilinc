@@ -15,6 +15,7 @@ SQLite always; the Postgres variants run only when BILINC_TEST_POSTGRES_DSN is s
 """
 
 import asyncio
+import contextlib
 import time
 import types
 
@@ -361,3 +362,26 @@ async def test_the_sweeps_try_guard_gives_a_round_up_when_the_pool_has_no_free_c
     async with backend.project_mutation_try_guard() as locked:
         assert locked is True
     await close_backend("postgres", backend)
+
+
+# --- E and F: the sweep keeps itself armed ---
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_that_holds_the_exclusion_but_not_the_seal_lock_reports_rows_still_pending(tmp_path):
+    backend = await open_backend("sqlite", tmp_path)
+    recorder = TraceRecorder(seal_interval=3600)
+    await pending_for("sqlite", backend, KEY)
+
+    @contextlib.asynccontextmanager
+    async def seal_lock_held_elsewhere():
+        yield False
+
+    backend.trace_seal_guard = seal_lock_held_elsewhere
+    assert await recorder._sweep_purges(backend) is True  # it did not get to look: another round is needed
+    assert any(names_key(r) for r in await backend.list_trace_events())
+
+    del backend.trace_seal_guard
+    assert await recorder._sweep_purges(backend) is False  # looked, finished, nothing left
+    await recorder.close()
+    await close_backend("sqlite", backend)

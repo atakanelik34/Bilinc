@@ -868,9 +868,11 @@ class TraceRecorder:
         worker that cannot take it skips, and the holder sweeps). Each row is tombstoned with `before = rewritten_at`
         (no bound while it is NULL) and then stamped `cleaned_at`. A row that fails is counted in
         `purge_sweep_failure_total` and stays pending for the next round; nothing here raises. Returns whether ledger
-        rows are still pending afterwards (a backlog larger than one round, a failed item, a skipped round), so the
-        caller arms another round instead of waiting for a write that may never come. A store with no registered
-        guard (a recorder used without the runtime) has no mutations to exclude. A PENDING (uncommitted) row is not the sweep's: the ledger holds no key name to check
+        rows are still pending afterwards (a backlog larger than one round, a failed item, a round skipped because a
+        mutation holds the exclusion or because another worker holds the seal lock, or any error), so the caller
+        arms another round instead of waiting for a write that may never come: it returns False only when it looked
+        and found nothing left. A store with no registered guard (a recorder used without the runtime) has no
+        mutations to exclude. A PENDING (uncommitted) row is not the sweep's: the ledger holds no key name to check
         whether the key is still alive, so a purge that died between its removal and its commit is finished by the next
         purge of that key (which commits it).
         """
@@ -890,7 +892,7 @@ class TraceRecorder:
                     if guard is None:
                         return await self._sweep_pending(backend)
                     async with guard() as acquired:
-                        return await self._sweep_pending(backend) if acquired else False
+                        return await self._sweep_pending(backend) if acquired else True  # not checked: look again
         except Exception as error:
             self._count_sweep_failure(error)
             return True
