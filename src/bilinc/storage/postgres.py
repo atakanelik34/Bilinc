@@ -1772,25 +1772,33 @@ class PostgresBackend(StorageBackend):
             )
         return int(result.split()[-1])
 
+    #: The ledger gate every stored-row tombstone shares: `$3` true skips it (the direct, ungated `tombstone_trace_key`);
+    #: otherwise a row is rewritten only when the key's ledger row is COMMITTED and the row is older than its
+    #: `rewritten_at` (any age while NULL). The cutoff is read here, inside the UPDATE, from the ledger row as it is now,
+    #: never from a value a caller read earlier: a worker that stamps the key between a caller's read and this statement
+    #: still keeps the name in the rows it writes afterwards.
+    _TOMBSTONE_GATE_SQL = (
+        "($3::boolean OR EXISTS (SELECT 1 FROM trace_purged p WHERE p.digest = $1::text AND p.committed_at IS NOT NULL "
+        "AND (p.rewritten_at IS NULL OR t.at < p.rewritten_at)))"
+    )
     #: Write rows found by `key_digest` (index): the key name becomes the marker (and `ref_id` too), `purged` is set.
     _TOMBSTONE_WRITES_SQL = (
-        "UPDATE trace_events SET "
-        "payload = jsonb_set(jsonb_set(payload, '{key}', to_jsonb($2::text)), '{purged}', 'true'::jsonb), "
-        "ref_id = CASE WHEN kind = 'write' THEN $2::text ELSE ref_id END, "
+        "UPDATE trace_events AS t SET "
+        "payload = jsonb_set(jsonb_set(t.payload, '{key}', to_jsonb($2::text)), '{purged}', 'true'::jsonb), "
+        "ref_id = CASE WHEN t.kind = 'write' THEN $2::text ELSE t.ref_id END, "
         "key_digest = NULL "
-        "WHERE key_digest = $1::text AND ($3::double precision IS NULL OR at < $3::double precision) RETURNING id"
+        "WHERE t.key_digest = $1::text AND " + _TOMBSTONE_GATE_SQL + " RETURNING t.id"
     )
     #: Recall rows found by containment in `result_key_digests` (GIN index), which is aligned with `payload->'results'`:
     #: the items at the matching positions get the marker and `purged`, the others are carried over in order, and the
     #: digest is cleared from its position.
     _TOMBSTONE_RECALLS_SQL = (
-        "UPDATE trace_events SET payload = jsonb_set(payload, '{results}', ("
-        "SELECT jsonb_agg(CASE WHEN result_key_digests[position] = $1::text "
+        "UPDATE trace_events AS t SET payload = jsonb_set(t.payload, '{results}', ("
+        "SELECT jsonb_agg(CASE WHEN t.result_key_digests[position] = $1::text "
         "THEN item || jsonb_build_object('key', $2::text, 'purged', true) ELSE item END ORDER BY position) "
-        "FROM jsonb_array_elements(payload->'results') WITH ORDINALITY AS results(item, position))), "
-        "result_key_digests = array_replace(result_key_digests, $1::text, NULL) "
-        "WHERE result_key_digests @> ARRAY[$1::text] "
-        "AND ($3::double precision IS NULL OR at < $3::double precision) RETURNING id"
+        "FROM jsonb_array_elements(t.payload->'results') WITH ORDINALITY AS results(item, position))), "
+        "result_key_digests = array_replace(t.result_key_digests, $1::text, NULL) "
+        "WHERE t.result_key_digests @> ARRAY[$1::text] AND " + _TOMBSTONE_GATE_SQL + " RETURNING t.id"
     )
     #: Whether any row still names the key (the same two index paths as the tombstone, read-only).
     _NAMES_KEY_SQL = (
@@ -1798,22 +1806,31 @@ class PostgresBackend(StorageBackend):
         "OR EXISTS (SELECT 1 FROM trace_events WHERE result_key_digests @> ARRAY[$1::text])"
     )
 
-    async def tombstone_trace_key(self, key: str, before: Optional[float] = None) -> int:
-        """`tombstone_trace_digest` for a key name (it only computes the digest)."""
+    async def tombstone_trace_key(self, key: str) -> int:
+        """Rewrite every stored row naming `key`, whatever the ledger says (direct use and tests); see `_tombstone`."""
         from bilinc.core.trace import key_digest
 
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
-        return await self.tombstone_trace_digest(key_digest(self.trace_salt, key), before=before)
+        return await self._tombstone(key_digest(self.trace_salt, key), ledger=False)
 
-    async def tombstone_trace_digest(self, digest: str, before: Optional[float] = None) -> int:
-        """Replace a purged key's name in recall results and write events, found by the key's digest; stored event hashes stay.
+    async def tombstone_trace_digest(self, digest: str) -> int:
+        """Replace a purged key's name in the stored rows the purge ledger says are due; stored event hashes stay.
 
-        With `before`, only rows written before that time (`at`) are rewritten: the key was written again then, and
-        its newer rows keep the name. Returns the number of rows rewritten. Write rows also get their `ref_id`
-        (`key@version`) replaced, and a rewritten row loses the digest from both derived columns.
-        Two set-based UPDATEs in one transaction, both found through an index: the cost does not grow with
-        the number of rows that do not name the key, there is no per-row round trip, and the name is not needed.
+        The one path every stored-row tombstone takes (the seal's, `finish_purge`, the sweep). The ledger row is read
+        inside the UPDATEs, not by the caller: only a COMMITTED row counts, and only trace rows older than its
+        `rewritten_at` are rewritten (any age while it is NULL), so a key written again since the caller looked keeps
+        its name in the rows built after the stamp. A digest with no committed row rewrites nothing.
+        """
+        return await self._tombstone(digest, ledger=True)
+
+    async def _tombstone(self, digest: str, *, ledger: bool) -> int:
+        """Replace a key's name in recall results and write events, found by the key's digest; returns the rows rewritten.
+
+        Write rows also get their `ref_id` (`key@version`) replaced, and a rewritten row loses the digest from both
+        derived columns. Two set-based UPDATEs in one transaction, both found through an index: the cost does not grow
+        with the number of rows that do not name the key, there is no per-row round trip, and the name is not needed.
+        `ledger` applies the ledger gate (`_TOMBSTONE_GATE_SQL`).
         """
         from bilinc.core.trace import digest_marker
 
@@ -1822,11 +1839,10 @@ class PostgresBackend(StorageBackend):
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
         marker = digest_marker(digest)
-        cutoff = None if before is None else float(before)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                writes = await conn.fetch(self._TOMBSTONE_WRITES_SQL, digest, marker, cutoff)
-                recalls = await conn.fetch(self._TOMBSTONE_RECALLS_SQL, digest, marker, cutoff)
+                writes = await conn.fetch(self._TOMBSTONE_WRITES_SQL, digest, marker, not ledger)
+                recalls = await conn.fetch(self._TOMBSTONE_RECALLS_SQL, digest, marker, not ledger)
         # A row can name the key in both slots and be touched by both statements: count distinct rows.
         return len({record["id"] for record in (*writes, *recalls)})
 

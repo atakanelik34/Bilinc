@@ -135,11 +135,11 @@ async def test_purge_retry_after_a_failed_trace_tombstone_still_clears_the_key(k
     real = backend.tombstone_trace_digest
     calls = []
 
-    async def failing_once(digest, before=None):
+    async def failing_once(digest):
         calls.append(digest)
         if len(calls) == 1:
             raise RuntimeError("store hiccup")
-        return await real(digest, before=before)
+        return await real(digest)
 
     monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
 

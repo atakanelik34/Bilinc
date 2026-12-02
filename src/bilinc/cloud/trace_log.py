@@ -290,20 +290,23 @@ async def _tombstone_purged_rows(backend: Any, rows: list[dict[str, Any]]) -> No
             if digest in ledger and ledger_scrubs(row, ledger[digest]):
                 due.add(digest)
     for digest in due:
-        await backend.tombstone_trace_digest(digest, before=ledger[digest])
+        # The cutoff is the ledger's as of the UPDATE itself, not `ledger[digest]` from the read above: a worker that
+        # rewrote the key in between keeps the name in the rows it wrote after its stamp.
+        await backend.tombstone_trace_digest(digest)
 
 
 async def _finish_ledger_row(backend: Any, row: dict[str, Any]) -> int:
     """Tombstone every stored row of the purge a ledger row records, then say so (`cleaned_at`). Returns rows rewritten.
 
-    Rows older than the row's `rewritten_at` go (all rows while it is NULL): the key came back at that time, and
-    rows built after it keep the name. `cleaned_at` is stamped only after the tombstone succeeded, and only if the
+    Rows older than the ledger row's `rewritten_at` go (all rows while it is NULL): the key came back at that time, and
+    rows built after it keep the name. The backend reads that cutoff from the CURRENT ledger row inside its UPDATE (the
+    `row` passed here may be stale), and a row that is not committed any more rewrites nothing. `cleaned_at` is stamped only after the tombstone succeeded, and only if the
     ledger row is still the one that was read (a new purge or a rewrite since leaves it pending for another pass).
     A pending (uncommitted) row is never finished: its purge may still fail with the key alive.
     """
     if row.get("committed_at") is None:
         return 0
-    changed = int(await backend.tombstone_trace_digest(row["digest"], before=row["rewritten_at"]))
+    changed = int(await backend.tombstone_trace_digest(row["digest"]))
     await backend.mark_trace_cleaned(row["digest"], row["purged_at"], row["rewritten_at"])
     return changed
 
@@ -871,8 +874,8 @@ class TraceRecorder:
         That is the invariant that keeps the sweep from overtaking a purge in flight: a purge holds the same exclusion
         from its ledger mark to its end, so a ledger row it has marked is never finished, or its undo (`restore_purge`)
         raced, by the sweep. Under the exclusion it takes the trace lane and, on Postgres, the per-schema seal lock (a
-        worker that cannot take it skips, and the holder sweeps). Each row is tombstoned with `before = rewritten_at`
-        (no bound while it is NULL) and then stamped `cleaned_at`. A row that fails is counted in
+        worker that cannot take it skips, and the holder sweeps). Each row is tombstoned by `tombstone_trace_digest`, whose
+        cutoff (`rewritten_at`, no bound while it is NULL) is read from the ledger inside the UPDATE, and then stamped `cleaned_at`. A row that fails is counted in
         `purge_sweep_failure_total` and stays pending for the next round; nothing here raises. Returns whether ledger
         rows are still pending afterwards (a backlog larger than one round, a failed item, a round skipped because a
         mutation holds the exclusion or because another worker holds the seal lock, or any error), so the caller

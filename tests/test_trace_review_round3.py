@@ -61,3 +61,98 @@ async def test_a_slow_plane_open_of_one_project_does_not_delay_a_commit_on_anoth
         release.set()
         await opening
         await manager.close()
+
+
+# --- 1: the stored-row tombstone reads the ledger cutoff inside its UPDATE ---
+
+
+def second_worker(kind, manager, tmp_path, monkeypatch):
+    """Another worker on the same project: a separate manager on Postgres; on SQLite (one process) the same manager."""
+    return manager_for(kind, tmp_path, monkeypatch) if kind == "postgres" else manager
+
+
+async def purged_with_a_straggler(kind, tmp_path, monkeypatch):
+    """A committed, cleaned purge of KEY plus one stored row that still names it (a straggler of a lost worker)."""
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    straggler = recall_row(backend, at=time.time() - 5)
+    await backend.append_trace_events([straggler])
+    assert names_key(straggler)
+    return manager, project_id, backend, straggler
+
+
+async def rewrite_on_the_other_worker(other, project_id):
+    await other.commit(project_id, key=KEY, value="a brand new note")  # stamps the ledger
+    await other.recall(project_id, query="brand new note", profile="balanced", trace=TRACE)  # built after the stamp
+    await other.trace_recorder.drain()
+
+
+async def rows_written_after_the_stamp(backend, stored):
+    [ledger] = await backend.trace_purge_rows(digests=[key_digest(backend.trace_salt, KEY)])
+    assert ledger["rewritten_at"] is not None
+    return [row for row in stored.values() if row["kind"] == "recall" and row["at"] >= ledger["rewritten_at"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_seal_never_tombstones_rows_written_after_a_rewrite_that_landed_after_its_ledger_read(kind, tmp_path, monkeypatch):
+    manager, project_id, backend, straggler = await purged_with_a_straggler(kind, tmp_path, monkeypatch)
+    other = second_worker(kind, manager, tmp_path, monkeypatch)
+    real = backend.trace_purged_digests
+    fired = []
+
+    async def read_then_rewrite(digests, **kwargs):
+        found = await real(digests, **kwargs)
+        if kwargs.get("committed_only") and not fired:
+            fired.append(True)
+            await rewrite_on_the_other_worker(other, project_id)  # the stamp lands between the read and the UPDATE
+        return found
+
+    monkeypatch.setattr(backend, "trace_purged_digests", read_then_rewrite)
+    await trace_log.seal_pending(backend)
+
+    assert fired
+    stored = {row["id"]: row for row in await backend.list_trace_events()}
+    assert not names_key(stored[straggler["id"]])  # built before the key came back: scrubbed
+    fresh = await rows_written_after_the_stamp(backend, stored)
+    assert fresh and all(names_key(row) for row in fresh)  # built after the stamp: keep the name
+    await manager.close()
+    if other is not manager:
+        await other.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_finishing_a_stale_ledger_row_never_tombstones_rows_written_after_the_stamp(kind, tmp_path, monkeypatch):
+    manager, project_id, backend, straggler = await purged_with_a_straggler(kind, tmp_path, monkeypatch)
+    other = second_worker(kind, manager, tmp_path, monkeypatch)
+    [stale] = await backend.trace_purge_rows(digests=[key_digest(backend.trace_salt, KEY)])
+    assert stale["rewritten_at"] is None
+    await rewrite_on_the_other_worker(other, project_id)  # the sweep / finish_purge read `stale` before this
+
+    await trace_log._finish_ledger_row(backend, stale)
+
+    stored = {row["id"]: row for row in await backend.list_trace_events()}
+    assert not names_key(stored[straggler["id"]])
+    fresh = await rows_written_after_the_stamp(backend, stored)
+    assert fresh and all(names_key(row) for row in fresh)
+    await manager.close()
+    if other is not manager:
+        await other.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_tombstone_by_digest_rewrites_nothing_for_a_pending_or_unknown_row(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    salt = backend.trace_salt
+    await backend.append_trace_events([recall_row(backend, at=1.0)])
+    digest = key_digest(salt, KEY)
+    assert await backend.tombstone_trace_digest(digest) == 0  # no ledger row
+    await backend.mark_trace_purged(KEY)
+    assert await backend.tombstone_trace_digest(digest) == 0  # pending
+    assert KEY in await stored_text(kind, backend)
+    await mark_committed(backend)
+    assert await backend.tombstone_trace_digest(digest) == 1
+    assert KEY not in await stored_text(kind, backend)
+    await close_backend(kind, backend)

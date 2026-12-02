@@ -1348,22 +1348,31 @@ class SQLiteBackend(StorageBackend):
             raise
         return deleted
 
-    async def tombstone_trace_key(self, key: str, before: Optional[float] = None) -> int:
-        """`tombstone_trace_digest` for a key name (it only computes the digest)."""
+    async def tombstone_trace_key(self, key: str) -> int:
+        """Rewrite every stored row naming `key`, whatever the ledger says (direct use and tests); see `_tombstone`."""
         from bilinc.core.trace import key_digest
 
         if self.trace_salt is None:
             raise ValueError("trace_pepper_unavailable")
-        return await self.tombstone_trace_digest(key_digest(self.trace_salt, key), before=before)
+        return await self._tombstone(key_digest(self.trace_salt, key), ledger=False)
 
-    async def tombstone_trace_digest(self, digest: str, before: Optional[float] = None) -> int:
-        """Replace a purged key's name in recall results and write events, found by the key's digest; stored event hashes stay.
+    async def tombstone_trace_digest(self, digest: str) -> int:
+        """Replace a purged key's name in the stored rows the purge ledger says are due; stored event hashes stay.
+
+        The one path every stored-row tombstone takes (the seal's, `finish_purge`, the sweep). The ledger row is read
+        by the same statement that selects the rows, not by the caller: only a COMMITTED row counts, and only trace
+        rows older than its `rewritten_at` are rewritten (any age while it is NULL), so a key written again since the
+        caller looked keeps its name in the rows built after the stamp. A digest with no committed row rewrites nothing.
+        """
+        return await self._tombstone(digest, ledger=True)
+
+    async def _tombstone(self, digest: str, *, ledger: bool) -> int:
+        """Replace a key's name in recall results and write events, found by the key's digest; stored event hashes stay.
 
         The name is never needed: rows are found through the derived `key_digest` / `result_key_digests` columns and the
-        name is read from each row (and checked against the digest). With `before`, only rows written before that
-        time (`at`) are rewritten: the key was written again then, and its newer rows keep the name. Returns the
-        number of rows rewritten. Write rows also get their `ref_id` (`key@version`) replaced, and a rewritten row
-        loses the digest from both columns, so a repeated tombstone finds nothing left to do.
+        name is read from each row (and checked against the digest). Returns the number of rows rewritten. Write rows
+        also get their `ref_id` (`key@version`) replaced, and a rewritten row loses the digest from both columns, so a
+        repeated tombstone finds nothing left to do. `ledger` applies the ledger gate of `tombstone_trace_digest`.
         """
         from bilinc.core.trace import digest_marker, tombstone_payload_by_digest
 
@@ -1373,7 +1382,7 @@ class SQLiteBackend(StorageBackend):
         c = self._get_conn()
         marker = digest_marker(digest)
         updates: list[tuple] = []
-        for row in self._rows_naming_trace_digest(digest, before):
+        for row in self._rows_naming_trace_digest(digest, ledger=ledger):
             payload = json.loads(row["payload"] or "{}")
             updated, hit = tombstone_payload_by_digest(payload, digest, salt)
             if not hit:
@@ -1401,20 +1410,25 @@ class SQLiteBackend(StorageBackend):
             raise
         return len(updates)
 
-    def _rows_naming_trace_digest(self, digest: str, before: Optional[float] = None) -> list:
-        """Rows whose derived digest columns hold `digest` (only rows older than `before`, when given).
+    def _rows_naming_trace_digest(self, digest: str, *, ledger: bool = False) -> list:
+        """Rows whose derived digest columns hold `digest`; with `ledger`, only those the purge ledger says are due.
 
-        The write rows come through the `key_digest` index; recall rows through a LIKE on the JSON array (a digest is
-        hex, so it has nothing to escape). The exact match is made on the parsed payload afterwards.
+        The ledger gate is part of the SELECT (a COMMITTED row for the digest, and the trace row older than its
+        `rewritten_at`, any age while NULL), so the cutoff is the ledger's as of this read. The write rows come through
+        the `key_digest` index; recall rows through a LIKE on the JSON array (a digest is hex, so it has nothing to
+        escape). The exact match is made on the parsed payload afterwards.
         """
         sql = (
             "SELECT id, kind, payload, key_digest, result_key_digests FROM trace_events "
             "WHERE (key_digest = ? OR result_key_digests LIKE ?)"
         )
         params: list = [digest, f'%"{digest}"%']
-        if before is not None:
-            sql += " AND at < ?"
-            params.append(float(before))
+        if ledger:
+            sql += (
+                " AND EXISTS (SELECT 1 FROM trace_purged p WHERE p.digest = ? AND p.committed_at IS NOT NULL "
+                "AND (p.rewritten_at IS NULL OR trace_events.at < p.rewritten_at))"
+            )
+            params.append(digest)
         return self._get_conn().execute(sql, params).fetchall()
 
     async def has_trace_key(self, key: str) -> bool:

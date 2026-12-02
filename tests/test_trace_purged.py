@@ -336,11 +336,11 @@ async def test_a_failed_tombstone_leaves_the_data_removed_and_a_retry_finishes_i
     real = backend.tombstone_trace_digest
     calls = []
 
-    async def failing_once(digest, before=None):
+    async def failing_once(digest):
         calls.append(digest)
         if len(calls) == 1:
             raise RuntimeError("store hiccup")
-        return await real(digest, before=before)
+        return await real(digest)
 
     monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
 
@@ -713,7 +713,7 @@ async def test_the_digest_columns_hold_digests_only_and_a_tombstone_clears_them(
     assert key_digest(salt, KEY) in text and key_digest(salt, "keep") in text
     assert KEY not in text and "jane" not in text and "keep" not in text.replace(key_digest(salt, "keep"), "")
 
-    await backend.tombstone_trace_digest(key_digest(salt, KEY))
+    await backend.tombstone_trace_key(KEY)
 
     text = await digest_columns(kind, backend)
     assert key_digest(salt, KEY) not in text  # nothing names it any more
@@ -733,11 +733,11 @@ async def test_a_503_purge_then_an_immediate_recommit_is_finished_by_the_next_se
     real = backend.tombstone_trace_digest
     calls = []
 
-    async def failing_once(digest, before=None):
+    async def failing_once(digest):
         calls.append(digest)
         if len(calls) == 1:
             raise RuntimeError("store hiccup")
-        return await real(digest, before=before)
+        return await real(digest)
 
     monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
 
@@ -814,11 +814,11 @@ async def test_a_failed_sweep_item_is_counted_and_retried_in_the_next_round(kind
     real = backend.tombstone_trace_digest
     calls = []
 
-    async def failing_once(digest, before=None):
+    async def failing_once(digest):
         calls.append(digest)
         if len(calls) == 1:
             raise RuntimeError("store hiccup")
-        return await real(digest, before=before)
+        return await real(digest)
 
     monkeypatch.setattr(backend, "tombstone_trace_digest", failing_once)
 
@@ -894,7 +894,7 @@ async def test_finish_purge_spends_one_deadline_on_the_drain_and_the_lane(kind, 
 async def test_the_recall_log_hides_the_name_of_a_key_whose_purge_is_pending(kind, tmp_path, monkeypatch):
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
 
-    async def failing(digest, before=None):
+    async def failing(digest):
         raise RuntimeError("store hiccup")
 
     monkeypatch.setattr(backend, "tombstone_trace_digest", failing)
@@ -1048,10 +1048,10 @@ async def test_a_retry_after_a_503_succeeds_once_no_stored_row_names_the_key_any
     real = backend.tombstone_trace_digest
     failing = {"on": True}
 
-    async def hiccup(digest, before=None):
+    async def hiccup(digest):
         if failing["on"]:
             raise RuntimeError("store hiccup")
-        return await real(digest, before=before)
+        return await real(digest)
 
     monkeypatch.setattr(backend, "tombstone_trace_digest", hiccup)
     with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
@@ -1180,7 +1180,7 @@ async def test_a_row_naming_the_key_in_both_slots_is_counted_once(kind, tmp_path
     both["payload"]["key"] = KEY  # one row that names the key twice: as its own key and as a result
     await backend.append_trace_events([both])
 
-    assert await backend.tombstone_trace_digest(key_digest(salt, KEY)) == 1
+    assert await backend.tombstone_trace_key(KEY) == 1
     assert KEY not in await stored_text(kind, backend)
     await close_backend(kind, backend)
 
