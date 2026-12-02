@@ -1215,3 +1215,120 @@ async def test_a_row_naming_the_key_in_both_slots_is_counted_once(kind, tmp_path
     assert await backend.tombstone_trace_digest(key_digest(salt, KEY)) == 1
     assert KEY not in await stored_text(kind, backend)
     await close_backend(kind, backend)
+
+
+# --- review round 3: a key created again during the purge, failed-purge settling, the sweep's grace window ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_key_created_again_after_the_removal_keeps_its_name_and_only_old_rows_are_tombstoned(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    other = manager_for(kind, tmp_path, monkeypatch)  # another worker on the same project store
+    real = manager._purge_key
+
+    async def reborn(plane_, key, reason, files):
+        out = await real(plane_, key, reason, files)
+        # the other worker creates the key between the removal and the purge's ledger re-assert
+        await other.commit(project_id, key=KEY, value="a brand new note")
+        await other.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
+        await other.trace_recorder.drain()
+        return out
+
+    monkeypatch.setattr(manager, "_purge_key", reborn)
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    await manager.trace_recorder.drain(backend)
+
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is not None  # the re-assert did not clear the stamp: the new life is not purged
+    rows = await backend.list_trace_events()
+    named = [r for r in rows if names_key(r)]
+    assert [(r["kind"], r["payload"].get("op")) for r in named] == [("write", "revise")]  # only the new life's row
+    assert not any(r["payload"].get("purged") for r in named)
+    assert (await cleaned_at_of(kind, backend))[key_digest(backend.trace_salt, KEY)] is not None
+    await other.close()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_key_created_again_without_a_stamp_gets_one_from_the_purge(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    other = manager_for(kind, tmp_path, monkeypatch)
+    real = manager._purge_key
+
+    async def reborn(plane_, key, reason, files):
+        out = await real(plane_, key, reason, files)
+
+        async def lost_stamp(name):
+            return 0  # the other worker's best-effort ledger stamp is lost
+
+        other_backend = (await other.get_plane(project_id)).backend
+        monkeypatch.setattr(other_backend, "mark_trace_rewritten", lost_stamp)
+        await other.commit(project_id, key=KEY, value="a brand new note")
+        return out
+
+    monkeypatch.setattr(manager, "_purge_key", reborn)
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is not None  # stamped by the purge itself, so rows built from now on keep the name
+    await manager.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
+    await manager.trace_recorder.drain(backend)
+    assert [r["payload"].get("op") for r in await backend.list_trace_events() if names_key(r)] == ["revise"]
+    await other.close()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_failed_purge_whose_key_was_created_again_keeps_the_ledger_and_the_sweep_spares_the_new_life(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    manager.trace_recorder.purge_sweep_grace = 0.0
+    other = manager_for(kind, tmp_path, monkeypatch)
+    real = manager._purge_key
+
+    async def reborn_then_fail(plane_, key, reason, files):
+        await real(plane_, key, reason, files)  # the removal happened ...
+        await other.commit(project_id, key=KEY, value="a brand new note")  # ... the key came back (another worker) ...
+        await other.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
+        await other.trace_recorder.drain()
+        raise RuntimeError("store hiccup")  # ... and the purge call failed afterwards
+
+    monkeypatch.setattr(manager, "_purge_key", reborn_then_fail)
+    with pytest.raises(RuntimeError, match="store hiccup"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    assert await backend.load(KEY) is not None
+    [(_, _, rewritten_at, cleaned_at)] = [tuple(r) for r in await ledger_full(kind, backend)]
+    assert rewritten_at is not None and cleaned_at is None  # the purge stays in force, stamped, still to be finished
+
+    await manager.trace_recorder.drain(backend)
+    await manager.trace_recorder.seal(backend)  # the sweep finishes the pre-purge rows
+
+    named = [r for r in await backend.list_trace_events() if names_key(r)]
+    assert [(r["kind"], r["payload"].get("op")) for r in named] == [("write", "revise")]
+    assert (await cleaned_at_of(kind, backend))[key_digest(backend.trace_salt, KEY)] is not None
+    await other.close()
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_settling_a_failed_purge_restores_only_when_nothing_was_removed(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    mark = await manager.trace_recorder.mark_purge(backend, KEY)
+
+    await manager._settle_failed_purge(plane, KEY, mark, removal_done=True)  # removed, key alive again: the row stays
+    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
+    assert rewritten_at is not None
+
+    mark = await manager.trace_recorder.mark_purge(backend, KEY)
+    await manager._settle_failed_purge(plane, KEY, mark, removal_done=False)  # nothing removed, key alive: undone
+    assert [tuple(r) for r in await ledger_full(kind, backend)][0][2] is not None  # back to the stamped row it was
+
+    await manager.forget(project_id, key=KEY, reason="gone", purge=False, trace=TRACE)
+    mark = await manager.trace_recorder.mark_purge(backend, KEY)
+    await manager._settle_failed_purge(plane, KEY, mark, removal_done=False)  # key gone (the removal raised late): kept
+    [(_, purged_at, rewritten_at)] = await purged_rows(kind, backend)
+    assert purged_at == mark.purged_at and rewritten_at is None
+    await manager.close()
