@@ -458,3 +458,34 @@ async def test_a_plane_with_trace_state_still_drops_its_exclusion_when_it_closes
     await manager._evict_plane(project)
     assert manager.trace_recorder._exclusions == {}
     await manager.close()
+
+
+# --- H: the mismatch set shrinks ---
+
+
+@pytest.mark.asyncio
+async def test_the_mismatch_set_empties_when_the_project_is_reopened_matching_and_when_it_is_purged(tmp_path, monkeypatch):
+    first = runtime_module.ProjectRuntimeManager(tmp_path)
+    keep, gone = "44444444-4444-4444-8444-444444444444", "55555555-5555-4555-8555-555555555555"
+    for project in (keep, gone):
+        await first.commit(project, key=KEY, value="private note")
+        await first.revise(project, key=KEY, value="private note 2", trace=TRACE)
+    await first.trace_recorder.drain()
+    await first.close()
+    right_pepper = __import__("os").environ[PEPPER_ENV]
+    monkeypatch.setenv(PEPPER_ENV, "cd" * 32)
+
+    manager = runtime_module.ProjectRuntimeManager(tmp_path)
+    await manager.get_plane(keep)
+    await manager.get_plane(gone)
+    assert manager.trace_pepper_mismatch_projects == {keep, gone} and manager.trace_pepper_mismatch is True
+
+    monkeypatch.setenv("BILINC_PURGE_ENABLED", "true")
+    await manager.purge_project(gone)  # the mismatched store is deleted
+    assert manager.trace_pepper_mismatch_projects == {keep}
+
+    await manager._evict_plane(keep)
+    monkeypatch.setenv(PEPPER_ENV, right_pepper)  # the pepper is right again for the reopened store
+    await manager.get_plane(keep)
+    assert manager.trace_pepper_mismatch_projects == set() and manager.trace_pepper_mismatch is False
+    await manager.close()

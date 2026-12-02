@@ -795,8 +795,9 @@ class ProjectRuntimeManager:
         # Recall trace rows are written in the background; see bilinc.cloud.trace_log.
         self.trace_recorder = TraceRecorder()
         #: Projects whose store, when opened by this process, did not match the current pepper (a rotated or wrong
-        #: BILINC_TRACE_PEPPER, or a store moved to another scope; see `PostgresBackend._check_trace_pepper`). Sticky: only
-        #: a restart with the right pepper clears it. There is one pepper for the whole fleet, so a mismatch is an ops
+        #: BILINC_TRACE_PEPPER, or a store moved to another scope; see `PostgresBackend._check_trace_pepper`). A project
+        #: leaves the set when its store is reopened and matches (an evicted plane, a project purged and created again) or
+        #: when the project is purged; otherwise only a restart with the right pepper clears it. There is one pepper for the whole fleet, so a mismatch is an ops
         #: incident, not a tenant problem: `trace_pepper_mismatch` turns the worker's trace off (/health `trace_ready`
         #: false, trace capabilities dropped) while the mismatched project also answers `trace_pepper_mismatch` (503)
         #: on its own purge, seal check and recall log. Project ids only, never a key or digest.
@@ -868,6 +869,8 @@ class ProjectRuntimeManager:
             plane.query_encoder = query_encoder
             if getattr(plane.backend, "trace_pepper_mismatch", False):
                 self.trace_pepper_mismatch_projects.add(normalized)
+            else:
+                self.trace_pepper_mismatch_projects.discard(normalized)  # reopened and matching: the worker's trace comes back
             # A purge a restart left unfinished is swept without a write; the sweep runs under the mutation exclusion.
             await self.trace_recorder.attach(plane.backend, exclusion=self._sweep_exclusion(normalized, plane.backend))
 
@@ -2181,6 +2184,7 @@ class ProjectRuntimeManager:
             await self._evict_plane(normalized)
             if directory.exists():
                 shutil.rmtree(directory)
+            self.trace_pepper_mismatch_projects.discard(normalized)  # the mismatched store is gone
             receipt["purged"] = True
         return receipt
 
