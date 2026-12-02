@@ -170,6 +170,7 @@ async def test_postgres_drops_the_name_based_trace_indexes_when_it_opens(tmp_pat
         await conn.execute(
             "CREATE INDEX idx_trace_events_recall_results ON trace_events USING GIN (payload jsonb_path_ops) WHERE kind = 'recall'"
         )
+        await conn.execute("DELETE FROM schema_version WHERE version >= 4")  # a schema from before the v4 migration
 
     again = new_backend("postgres", tmp_path, schema=backend.schema)
     await again.init()
@@ -534,3 +535,35 @@ async def test_a_stored_fingerprint_decides_before_any_row_is_looked_at(kind, tm
     assert rotated.trace_pepper_mismatch is True and rotated.trace_salt is None
     await rotated.close()
     await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not DSN, reason="BILINC_TEST_POSTGRES_DSN not set")
+async def test_postgres_makes_the_trace_indexes_once_per_schema_version_not_on_every_open(tmp_path):
+    pytest.importorskip("asyncpg")
+    backend = new_backend("postgres", tmp_path)
+    await backend.init()
+
+    async def index_names(b):
+        async with b.pool.acquire() as conn:
+            return {r["indexname"] for r in await conn.fetch("SELECT indexname FROM pg_indexes WHERE tablename = 'trace_events' AND schemaname = current_schema()")}
+
+    assert "idx_trace_events_digest_backfill" in await index_names(backend)  # made by the migration of a new schema
+    async with backend.pool.acquire() as conn:
+        assert await conn.fetchval("SELECT MAX(version) FROM schema_version") == backend.SCHEMA_VERSION
+        await conn.execute("DROP INDEX idx_trace_events_digest_backfill")
+
+    second = new_backend("postgres", tmp_path, schema=backend.schema)
+    await second.init()  # an ordinary open of a schema that is up to date: nothing is created or dropped
+    assert "idx_trace_events_digest_backfill" not in await index_names(second)
+
+    async with second.pool.acquire() as conn:
+        await conn.execute("DELETE FROM schema_version WHERE version >= 4")  # an older schema
+    third = new_backend("postgres", tmp_path, schema=backend.schema)
+    await third.init()
+    assert "idx_trace_events_digest_backfill" in await index_names(third)  # migrated once, and recorded
+    async with third.pool.acquire() as conn:
+        assert await conn.fetchval("SELECT MAX(version) FROM schema_version") == backend.SCHEMA_VERSION
+    await third.close()
+    await second.close()
+    await close_backend("postgres", backend)

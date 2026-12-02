@@ -142,7 +142,9 @@ _ENTRY_COLUMNS = ", ".join((
 
 class PostgresBackend(StorageBackend):
     # v3: the ``tsv`` text is folded (see fts_document); v2 rows are rebuilt once.
-    SCHEMA_VERSION = 3
+    # v4: the trace digest indexes (the backfill's work list, and the drop of the old name-based ones) are made once,
+    # under the migration lock, instead of on every open (see ``_migrate_trace_indexes``).
+    SCHEMA_VERSION = 4
     # The full sweep keeps entities saved or relinked this recently (another writer may be linking them).
     ORPHAN_SWEEP_MIN_AGE_SECONDS = 3600.0
 
@@ -226,6 +228,21 @@ class PostgresBackend(StorageBackend):
             return None
         results = list(record["result_key_digests"]) if record["result_key_digests"] is not None else None
         return stored_digest_matches_salt(json.loads(record["payload"] or "{}"), record["key_digest"], results, self.trace_salt)
+
+    async def _migrate_trace_indexes(self, conn) -> None:
+        """Schema v4, run once per schema under the migration lock (never on an ordinary open).
+
+        Older versions indexed the key NAME (an expression index and a GIN over the payload); purged names would
+        outlive the purge in those index pages, and the digest columns replaced them, so both are dropped. The
+        backfill's work list is the partial index of rows with neither digest column: after the first backfill only rows
+        that name no key (tombstoned, empty recalls) are in it, so opening a store reads next to nothing.
+        """
+        await conn.execute("DROP INDEX IF EXISTS idx_trace_events_write_key")
+        await conn.execute("DROP INDEX IF EXISTS idx_trace_events_recall_results")
+        await conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_events_digest_backfill ON trace_events(id) "
+            "WHERE key_digest IS NULL AND result_key_digests IS NULL"
+        )
 
     async def _backfill_trace_digests(self, conn) -> int:
         """Fill `key_digest` / `result_key_digests` of rows stored before those columns existed, in batches.
@@ -578,6 +595,8 @@ class PostgresBackend(StorageBackend):
                     # Built from unfolded text before v3: let the backfill rebuild them.
                     await conn.execute("UPDATE bilinc_entries SET tsv_at = NULL WHERE tsv IS NOT NULL")
                 await self._backfill_fts(conn)
+                if current is None or current["version"] < 4:
+                    await self._migrate_trace_indexes(conn)
                 if current is None or current["version"] < self.SCHEMA_VERSION:
                     await conn.execute(
                         "INSERT INTO schema_version (version, applied_at) VALUES ($1, $2) "
@@ -590,16 +609,6 @@ class PostgresBackend(StorageBackend):
                     await conn.execute(lock.format("pg_advisory_unlock"))
                 except Exception:
                     pass  # the pool's reset query releases it; keep the first error
-            # Older versions indexed the key NAME (an expression index and a GIN over the payload); purged names would
-            # outlive the purge in those index pages, and the digest columns replaced them. Dropped when a store opens.
-            await conn.execute("DROP INDEX IF EXISTS idx_trace_events_write_key")
-            await conn.execute("DROP INDEX IF EXISTS idx_trace_events_recall_results")
-            # The backfill's work list: rows with neither digest column. After the first backfill only rows that name
-            # no key (tombstoned, empty recalls) are in it, so opening a store reads next to nothing.
-            await conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_trace_events_digest_backfill ON trace_events(id) "
-                "WHERE key_digest IS NULL AND result_key_digests IS NULL"
-            )
             # Rows stored before the digest columns existed get them now (after the pepper check: a pepper that does
             # not match the stored digests must not stamp new digests over the old data).
             await self._check_trace_pepper(conn)
