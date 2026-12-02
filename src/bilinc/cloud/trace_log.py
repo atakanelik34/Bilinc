@@ -227,6 +227,23 @@ async def _purged_among(backend: Any, rows: list[dict[str, Any]]) -> dict[str, f
     return dict(await lookup(list(digests)))
 
 
+async def scrub_rows(backend: Any, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Rewrite rows that name a key in the purge ledger to the tombstone form (the rows themselves are not changed).
+
+    One ledger lookup for the whole list, so a purge by any worker is seen. A key written again since its purge is
+    only scrubbed in rows older than the ledger's `rewritten_at` (see `ledger_scrubs`). Used before rows are stored
+    and before stored rows are shown, so a pending purge never exposes a name. Raises when the ledger cannot be read.
+    """
+    ledger = await _purged_among(backend, rows)
+    if not ledger:
+        return rows
+    out = []
+    for row in rows:
+        purged = {digest for digest, rewritten_at in ledger.items() if ledger_scrubs(row, rewritten_at)}
+        out.append(scrub_purged_keys(row, purged, backend.trace_salt))
+    return out
+
+
 async def _tombstone_purged_rows(backend: Any, rows: list[dict[str, Any]]) -> None:
     """Rewrite stored rows that name a purged key before they are sealed (a worker that never saw the purge may have written them).
 
@@ -551,19 +568,8 @@ class TraceRecorder:
 
     @staticmethod
     async def _scrub(backend: Any, batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Rewrite rows that name a purged key to the tombstone form, just before they are stored.
-
-        The purge ledger is read per batch (one query), so a purge by any worker is seen. A key written again since
-        its purge is only scrubbed in rows older than the ledger's `rewritten_at` (see `ledger_scrubs`).
-        """
-        ledger = await _purged_among(backend, batch)
-        if not ledger:
-            return batch
-        out = []
-        for row in batch:
-            purged = {digest for digest, rewritten_at in ledger.items() if ledger_scrubs(row, rewritten_at)}
-            out.append(scrub_purged_keys(row, purged, backend.trace_salt))
-        return out
+        """Rewrite rows that name a purged key to the tombstone form, just before they are stored (see `scrub_rows`)."""
+        return await scrub_rows(backend, batch)
 
     async def mark_purge(self, backend: Any, key: str) -> bool:
         """Record the purge in the project's ledger; call it before anything is removed. False when the backend has no trace log.
@@ -582,9 +588,10 @@ class TraceRecorder:
         return True
 
     async def finish_purge(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> int:
-        """Drain the queue (bounded by `timeout`), then tombstone every stored row naming `key` under the trace lane.
+        """Drain the queue, then tombstone every stored row naming `key` under the trace lane.
 
-        Returns how many rows were rewritten. The tombstone runs while this store's lane is held, so no batch of this
+        `timeout` is one budget for the drain and the wait for the lane together. Returns how many rows were
+        rewritten. The tombstone runs while this store's lane is held, so no batch of this
         process is mid-insert, and it stamps the ledger row's `cleaned_at` when it is done. If the drain or the lane
         runs out of time, or the tombstone raises, this raises `trace_cleanup_incomplete` (retryable): the ledger
         already makes every writer and the next seal scrub what is left, a repeated purge tombstones again, and the
@@ -596,9 +603,11 @@ class TraceRecorder:
         if not isinstance(salt, bytes):
             raise ValueError("trace_pepper_unavailable")
         digest = key_digest(salt, key)
-        drained = await self.drain(backend, timeout=timeout)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)  # one budget for the drain and the lane together
+        drained = await self.drain(backend, timeout=max(0.0, deadline - loop.time()))
         state = self._state(backend)
-        held = await _acquire(state.sem, timeout)
+        held = await _acquire(state.sem, max(0.0, deadline - loop.time()))
         rows = 0
         failed = not held
         try:
@@ -740,7 +749,8 @@ class TraceRecorder:
             seal_id: str | None = None
             try:
                 async with state.sem:  # the writer waits its turn; recalls never touch this
-                    await self._sweep_purges(state.backend)  # finish unfinished purges first (never raises)
+                    if await self._sweep_purges(state.backend):  # finish unfinished purges first (never raises)
+                        self._arm(state)  # some are left (a full round, or a failed item): look again in one interval
                     for _ in range(20):  # a backlog larger than SEAL_LIMIT takes several seals
                         sealed_id, count, skipped = await _seal_batch(state.backend, SEAL_LIMIT)
                         seal_id = sealed_id or seal_id
@@ -761,33 +771,59 @@ class TraceRecorder:
                 self._arm(state)
             return seal_id
 
-    async def _sweep_purges(self, backend: Any) -> None:
+    async def _sweep_purges(self, backend: Any) -> bool:
         """Finish the purges whose tombstone never completed: up to PURGE_SWEEP_LIMIT ledger rows with `cleaned_at` NULL.
 
         Runs at the start of a seal round, so it holds the same trace lane and seal lock as the seal (on Postgres the
         per-schema advisory lock too; a worker that cannot take it skips, and the holder sweeps). Each row is
         tombstoned with `before = rewritten_at` (no bound while it is NULL) and then stamped `cleaned_at`. A row that
         fails is counted in `purge_sweep_failure_total` and stays pending for the next round; nothing here raises.
+        Returns whether ledger rows are still pending afterwards (a backlog larger than one round, a failed item),
+        so the caller arms another round instead of waiting for a write that may never come.
         """
         if any(getattr(backend, name, None) is None for name in LEDGER_METHODS):
-            return
+            return False
         guard = getattr(backend, "trace_seal_guard", None)
         try:
             if guard is None:
-                await self._sweep_pending(backend)
-            else:
-                async with guard() as acquired:
-                    if acquired:
-                        await self._sweep_pending(backend)
+                return await self._sweep_pending(backend)
+            async with guard() as acquired:
+                return await self._sweep_pending(backend) if acquired else False
         except Exception as error:
             self._count_sweep_failure(error)
+            return True
 
-    async def _sweep_pending(self, backend: Any) -> None:
-        for row in await backend.trace_purge_rows(pending_only=True, limit=PURGE_SWEEP_LIMIT):
+    async def _sweep_pending(self, backend: Any) -> bool:
+        rows = await backend.trace_purge_rows(pending_only=True, limit=PURGE_SWEEP_LIMIT)
+        for row in rows:
             try:
                 await _finish_ledger_row(backend, row)
             except Exception as error:
                 self._count_sweep_failure(error)
+        return bool(rows) and bool(await backend.trace_purge_rows(pending_only=True, limit=1))
+
+    async def attach(self, backend: Any) -> None:
+        """Called when a store is opened: if it has purges whose tombstone never finished (a restart, a lost worker),
+        arm a seal round, whose sweep finishes them even if no row is ever written to this project again.
+
+        Cheap (one ledger read), skips a store without a trace log, ledger or pepper, creates no per-store state when
+        nothing is pending, and never raises: it must not fail opening a project.
+        """
+        try:
+            if (
+                not hasattr(backend, "append_trace_event")
+                or not isinstance(getattr(backend, "trace_salt", None), bytes)
+                or any(getattr(backend, name, None) is None for name in LEDGER_METHODS)
+            ):
+                return
+            if not await backend.trace_purge_rows(pending_only=True, limit=1):
+                return
+            state = self._state(backend)
+            if not state.released and not state.closing:
+                self._arm(state)
+        except Exception as error:
+            # The exception type only: driver messages can quote rows and logs outlive a purge.
+            logger.warning("pending trace purges could not be looked up when the store opened (%s)", type(error).__name__)
 
     def _count_sweep_failure(self, error: Exception) -> None:
         self.purge_sweep_failure_total += 1

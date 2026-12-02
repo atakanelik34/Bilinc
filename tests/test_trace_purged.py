@@ -7,6 +7,7 @@ before they insert and seals check it before they hash. Rows are permanent: a ke
 SQLite always; the Postgres variants run only when BILINC_TEST_POSTGRES_DSN is set.
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -837,3 +838,185 @@ async def test_one_sweep_round_takes_at_most_a_bounded_number_of_ledger_rows(kin
     assert all(c is not None for c in (await cleaned_at_of(kind, backend)).values())
     await recorder.close()
     await close_backend(kind, backend)
+
+
+# --- review round: one deadline, a scrubbed recall log, a sweep that starts on its own ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_finish_purge_spends_one_deadline_on_the_drain_and_the_lane(kind, tmp_path, monkeypatch):
+    from bilinc.cloud import trace_log
+
+    backend = await open_backend(kind, tmp_path)
+    recorder = TraceRecorder(seal_interval=3600)
+    lane = recorder._state(backend).sem
+    await lane.acquire()
+    recorder.record(backend, recall_row(backend, "fine"))  # queued: the writer waits for the held lane
+    waited = []
+    real = trace_log._acquire
+
+    async def spy(sem, timeout):
+        waited.append(timeout)
+        return await real(sem, timeout)
+
+    monkeypatch.setattr(trace_log, "_acquire", spy)
+    started = time.monotonic()
+
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+        await recorder.finish_purge(backend, KEY, timeout=0.3)
+
+    assert time.monotonic() - started < 0.5  # one budget, not a drain budget plus a lane budget
+    assert waited and waited[0] < 0.1  # the drain spent the budget, so almost nothing is left for the lane
+    lane.release()
+    await recorder.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_recall_log_hides_the_name_of_a_key_whose_purge_is_pending(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+
+    async def failing(digest, before=None):
+        raise RuntimeError("store hiccup")
+
+    monkeypatch.setattr(backend, "tombstone_trace_digest", failing)
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    assert any(names_key(r) for r in await backend.list_trace_events())  # still stored: the cleanup is pending
+
+    log = await manager.recall_log(project_id)
+
+    assert KEY not in repr(log) and "jane" not in repr(log)
+    items = [item for entry in log["recalls"] for item in entry["results"]]
+    assert any(item["purged"] is True and item["key"] is None for item in items)
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_recall_log_still_shows_a_key_written_again_after_its_purge(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    await manager.commit(project_id, key=KEY, value="a brand new note")
+    await manager.recall(project_id, query="brand new note", profile="balanced", trace=TRACE)
+    await manager.trace_recorder.drain(backend)
+
+    log = await manager.recall_log(project_id)
+
+    names = [item["key"] for entry in log["recalls"] for item in entry["results"] if not item["purged"]]
+    assert KEY in names  # the newest recall came after the stamp and keeps the name
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_opening_a_store_with_a_pending_purge_starts_the_sweep_without_any_write(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    salt = backend.trace_salt
+    await backend.append_trace_events(
+        [
+            recall_row(backend, at=1.0),
+            build_write_event(op="revise", key=KEY, entry_version="v1", at=2.0, attribution=TRACE, salt=salt),
+        ]
+    )
+    await backend.mark_trace_purged(KEY)  # the process died here: marked, never tombstoned
+
+    async def at_once(_seconds):
+        await asyncio.sleep(0)
+
+    restarted = TraceRecorder(seal_interval=3600, sleep=at_once)
+    await restarted.attach(backend)  # the store is opened; nothing is ever written to it
+    for _ in range(200):
+        if (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is not None:
+            break
+        await asyncio.sleep(0.01)
+
+    assert (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is not None
+    assert KEY not in await stored_text(kind, backend)
+    await restarted.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_sweep_carries_on_until_more_than_one_rounds_worth_of_pending_purges_are_done(kind, tmp_path):
+    from bilinc.cloud import trace_log
+
+    backend = await open_backend(kind, tmp_path)
+    count = trace_log.PURGE_SWEEP_LIMIT + 5
+    for index in range(count):
+        await backend.mark_trace_purged(f"key-{index}")
+
+    async def at_once(_seconds):
+        await asyncio.sleep(0)
+
+    restarted = TraceRecorder(seal_interval=3600, sleep=at_once)
+    await restarted.attach(backend)
+    for _ in range(300):
+        if not await backend.trace_purge_rows(pending_only=True, limit=1):
+            break
+        await asyncio.sleep(0.01)
+
+    assert await backend.trace_purge_rows(pending_only=True) == []  # no write ever arrived, and the backlog still cleared
+    await restarted.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_opening_a_clean_store_starts_nothing(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+    await backend.mark_trace_purged(KEY)
+    recorder = TraceRecorder(seal_interval=3600)
+    await recorder.finish_purge(backend, KEY)  # done: nothing pending
+    recorder2 = TraceRecorder(seal_interval=3600)
+
+    await recorder2.attach(backend)
+
+    assert recorder2._seals == {}  # no seal state, no timer for a store with nothing to sweep
+    await recorder.close()
+    await recorder2.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_failing_ledger_read_never_fails_opening_a_store(kind, tmp_path):
+    backend = await open_backend(kind, tmp_path)
+
+    async def broken(**kwargs):
+        raise RuntimeError("store hiccup")
+
+    backend.trace_purge_rows = broken
+    recorder = TraceRecorder(seal_interval=3600)
+
+    await recorder.attach(backend)  # logs, never raises
+
+    assert recorder._seals == {}
+    await recorder.close()
+    await close_backend(kind, backend)
+
+
+@pytest.mark.asyncio
+async def test_the_manager_arms_the_sweep_when_it_opens_a_project_with_a_pending_purge(tmp_path):
+    project_id = str(uuid4())
+    first = ProjectRuntimeManager(tmp_path)
+    await first.commit(project_id, key=KEY, value="private note")
+    await first.revise(project_id, key=KEY, value="private note 2", trace=TRACE)
+    await first.trace_recorder.drain()
+    await first.close()
+    from bilinc.storage.postgres_tenancy import project_schema
+
+    offline = SQLiteBackend(str(first.db_path(project_id)), trace_scope=project_schema(project_id))
+    await offline.init()
+    await offline.mark_trace_purged(KEY)  # the process died after marking a purge: never tombstoned
+    await offline.close()
+
+    second = ProjectRuntimeManager(tmp_path)  # a restart
+    plane = await second.get_plane(project_id)
+
+    state = second.trace_recorder._seals.get(id(plane.backend))
+    assert state is not None and state.timer is not None  # armed on open, with no write
+    await second.close()

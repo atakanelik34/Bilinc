@@ -35,7 +35,7 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from bilinc.cloud.project_settings import load_project_settings
-from bilinc.cloud.trace_log import LEDGER_METHODS, PRUNE_MIN_DAYS, TraceRecorder, verify_trace_seal
+from bilinc.cloud.trace_log import LEDGER_METHODS, PRUNE_MIN_DAYS, TraceRecorder, scrub_rows, verify_trace_seal
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
@@ -758,6 +758,7 @@ class ProjectRuntimeManager:
                 plane.agm_engine.load_beliefs_from_entries(entries)
 
             plane.query_encoder = query_encoder
+            await self.trace_recorder.attach(plane.backend)  # a purge a restart left unfinished is swept without a write
 
             self._planes[normalized] = plane
             self._last_used.setdefault(normalized, self._clock())
@@ -1276,7 +1277,10 @@ class ProjectRuntimeManager:
         await self.trace_recorder.drain(backend, timeout=TRACE_DRAIN_TIMEOUT)
         rows = await list_events(kind="recall", before=before, limit=limit + 1, newest_first=True)
         page = rows[:limit]
-        recalls = [_recall_log_item(row) for row in page]
+        # A purge whose tombstone is still pending must not show its key's name: scrub by the ledger before building
+        # items (the cursor below still uses the stored rows' `at`, which scrubbing does not change).
+        shown = await scrub_rows(backend, page)
+        recalls = [_recall_log_item(row) for row in shown]
         return {"recalls": recalls, "next_before": page[-1]["at"] if len(rows) > limit else None}
 
     @_leased_plane
