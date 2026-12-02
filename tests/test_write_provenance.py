@@ -132,7 +132,9 @@ async def test_purge_logs_one_purge_event_and_unsuccessful_writes_log_none(tmp_p
     await manager.forget(project_id, key="k", reason="erasure", purge=True, trace=TRACE)
     rows = await write_events(manager, project_id)
     assert [row["payload"]["op"] for row in rows] == ["purge"]
-    assert rows[0]["payload"]["key"] == "k" and rows[0]["payload"]["entry_version"]
+    # the purge's own event is tombstoned by the purge itself: marker instead of the key, version kept
+    assert rows[0]["payload"]["key"].startswith("purged:") and rows[0]["payload"]["purged"] is True
+    assert rows[0]["payload"]["entry_version"]
     await manager.close()
 
 

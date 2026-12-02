@@ -1469,25 +1469,42 @@ class PostgresBackend(StorageBackend):
         return int(result.split()[-1])
 
     async def tombstone_trace_key(self, key: str) -> int:
-        """Replace a purged key's name in recall results; stored event hashes stay (like purged ledger payloads)."""
-        from bilinc.core.trace import tombstone_payload
+        """Replace a purged key's name in recall results and write events; stored event hashes stay.
+
+        Returns the number of rows rewritten. Write rows also get their `ref_id` (`key@version`) replaced.
+        """
+        from bilinc.core.trace import tombstone_marker, tombstone_payload
 
         if not self._initialized:
             await self.init()
+        marker = tombstone_marker(key)
         async with self.pool.acquire() as conn:
-            records = await conn.fetch(
-                "SELECT id, payload FROM trace_events WHERE kind = 'recall' "
-                "AND payload->'results' @> jsonb_build_array(jsonb_build_object('key', $1::text))",
-                key,
-            )
-            changed = 0
-            for record in records:
-                payload = record["payload"]
-                updated, hit = tombstone_payload(json.loads(payload) if isinstance(payload, str) else payload, key)
-                if hit:
-                    await conn.execute(
-                        "UPDATE trace_events SET payload = $2::jsonb WHERE id = $1", record["id"], json.dumps(updated, sort_keys=True)
-                    )
+            async with conn.transaction():
+                records = await conn.fetch(
+                    "SELECT id, kind, payload FROM trace_events WHERE "
+                    "(kind = 'recall' AND payload->'results' @> jsonb_build_array(jsonb_build_object('key', $1::text))) "
+                    "OR (kind = 'write' AND payload->>'key' = $1::text) FOR UPDATE",
+                    key,
+                )
+                changed = 0
+                for record in records:
+                    payload = record["payload"]
+                    updated, hit = tombstone_payload(json.loads(payload) if isinstance(payload, str) else payload, key)
+                    if not hit:
+                        continue
+                    if record["kind"] == "write":
+                        await conn.execute(
+                            "UPDATE trace_events SET payload = $2::jsonb, ref_id = $3 WHERE id = $1",
+                            record["id"],
+                            json.dumps(updated, sort_keys=True),
+                            marker,
+                        )
+                    else:
+                        await conn.execute(
+                            "UPDATE trace_events SET payload = $2::jsonb WHERE id = $1",
+                            record["id"],
+                            json.dumps(updated, sort_keys=True),
+                        )
                     changed += 1
         return changed
 

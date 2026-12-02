@@ -1534,10 +1534,22 @@ class ProjectRuntimeManager:
                 source=source,
                 session_id=session_id,
             )
+        if purge:
+            # After the purge's own write event is stored (never inside _purge_key: that would race it),
+            # so the key name does not outlive the purge in the trace log either.
+            response["purged"]["trace_events"] = await self._tombstone_trace(plane, key)
         if warnings:
             response["warnings"] = warnings
         response["state_version"] = state_version(plane)
         return response
+
+    async def _tombstone_trace(self, plane: StatePlane, key: str) -> int:
+        """Land pending trace writes for this store, then tombstone every trace row that names the key."""
+        tombstone = getattr(plane.backend, "tombstone_trace_key", None)
+        if tombstone is None:
+            return 0
+        await self.trace_recorder.drain(plane.backend)
+        return int(await tombstone(key))
 
     def _snapshot_files(self, project_id: str, *, strict: bool = False) -> list[tuple[Path, dict[str, Any]]]:
         """Load the project's snapshot files.

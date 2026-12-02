@@ -1139,23 +1139,36 @@ class SQLiteBackend(StorageBackend):
         return int(cursor.rowcount or 0)
 
     async def tombstone_trace_key(self, key: str) -> int:
-        """Replace a purged key's name in recall results; stored event hashes stay (like purged ledger payloads)."""
-        from bilinc.core.trace import tombstone_payload
+        """Replace a purged key's name in recall results and write events; stored event hashes stay.
+
+        Returns the number of rows rewritten. Write rows also get their `ref_id` (`key@version`) replaced.
+        """
+        from bilinc.core.trace import tombstone_marker, tombstone_payload
 
         c = self._get_conn()
         # Payloads are stored with json.dumps (ASCII escapes), so search for the key as JSON text.
-        # Escape the LIKE escape character first, then the wildcards.
+        # Escape the LIKE escape character first, then the wildcards. LIKE only narrows; the exact match
+        # is made on the parsed payload (a key that merely contains this one must not be touched).
         needle = json.dumps(key)[1:-1]
         pattern = "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         rows = c.execute(
-            "SELECT id, payload FROM trace_events WHERE kind = 'recall' AND payload LIKE ? ESCAPE '\\'", (pattern,)
+            "SELECT id, kind, payload FROM trace_events WHERE kind IN ('recall', 'write') AND payload LIKE ? ESCAPE '\\'",
+            (pattern,),
         ).fetchall()
+        marker = tombstone_marker(key)
         changed = 0
         for row in rows:
             updated, hit = tombstone_payload(json.loads(row["payload"] or "{}"), key)
-            if hit:
+            if not hit:
+                continue
+            if row["kind"] == "write":
+                c.execute(
+                    "UPDATE trace_events SET payload = ?, ref_id = ? WHERE id = ?",
+                    (json.dumps(updated, sort_keys=True), marker, row["id"]),
+                )
+            else:
                 c.execute("UPDATE trace_events SET payload = ? WHERE id = ?", (json.dumps(updated, sort_keys=True), row["id"]))
-                changed += 1
+            changed += 1
         c.commit()
         return changed
 

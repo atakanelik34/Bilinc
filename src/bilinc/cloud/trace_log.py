@@ -70,7 +70,10 @@ async def seal_pending(backend: Any, *, limit: int = SEAL_LIMIT) -> str | None:
 
 
 def _is_tombstoned(row: dict[str, Any]) -> bool:
-    results = (row.get("payload") or {}).get("results")
+    payload = row.get("payload") or {}
+    if payload.get("purged") is True:  # write events
+        return True
+    results = payload.get("results")  # recall events
     return isinstance(results, list) and any(isinstance(item, dict) and item.get("purged") for item in results)
 
 

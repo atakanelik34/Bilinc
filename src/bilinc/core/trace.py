@@ -165,20 +165,32 @@ def build_write_event(
     return row
 
 
+def tombstone_marker(key: str) -> str:
+    return "purged:" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+
+
 def tombstone_payload(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], bool]:
-    """Replace a purged key's name in recall results. The stored event hash is left as it was."""
-    results = payload.get("results")
-    if not isinstance(results, list):
-        return payload, False
-    marker = "purged:" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    """Replace a purged key's name in a trace payload. The stored event hash is left as it was.
+
+    Recall events hold the key in `results` items; write events hold it in `payload.key`
+    (matched by exact equality, never by prefix) and get `payload.purged = true`.
+    """
+    marker = tombstone_marker(key)
     changed = False
-    rows = []
-    for item in results:
-        if isinstance(item, dict) and item.get("key") == key:
-            rows.append({**item, "key": marker, "purged": True})
-            changed = True
-        else:
-            rows.append(item)
-    if not changed:
-        return payload, False
-    return {**payload, "results": rows}, True
+    out = dict(payload)
+    results = payload.get("results")
+    if isinstance(results, list):
+        rows = []
+        for item in results:
+            if isinstance(item, dict) and item.get("key") == key:
+                rows.append({**item, "key": marker, "purged": True})
+                changed = True
+            else:
+                rows.append(item)
+        if changed:
+            out["results"] = rows
+    if isinstance(payload.get("key"), str) and payload["key"] == key:
+        out["key"] = marker
+        out["purged"] = True
+        changed = True
+    return (out, True) if changed else (payload, False)
