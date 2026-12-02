@@ -418,3 +418,35 @@ async def test_a_key_recreated_by_a_rollback_stamps_the_ledger_and_keeps_its_nam
     fresh = [r for r in await backend.list_trace_events() if r["kind"] == "recall" and r["at"] >= after["rewritten_at"]]
     assert fresh and all(names_key(r) for r in fresh)
     await manager.close()
+
+
+# --- 9: a stamp lost because the store has no usable salt is counted, not dropped silently ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_stamp_lost_to_a_pepper_mismatch_is_counted_and_logged_and_the_write_still_succeeds(kind, tmp_path, monkeypatch, caplog):
+    import logging
+
+    from bilinc.core.trace import PEPPER_ENV
+
+    first = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    await first.commit(project_id, key=KEY, value="private note")
+    await first.trace_recorder.drain()
+    await first.close()
+    monkeypatch.setenv(PEPPER_ENV, "cd" * 32)  # another pepper: the store is found mismatched when it opens
+
+    manager = manager_for(kind, tmp_path, monkeypatch)
+    plane = await manager.get_plane(project_id)
+    assert plane.backend.trace_salt is None and plane.backend.trace_pepper_mismatch is True
+    with pytest.raises(ValueError, match="trace_pepper_unavailable"):
+        await plane.backend.mark_trace_rewritten(KEY)  # no longer a silent 0
+
+    with caplog.at_level(logging.DEBUG, logger="bilinc.cloud.runtime"):
+        result = await manager.commit(project_id, key=KEY, value="a new note")
+    assert result["success"] is True  # the write itself is untouched
+    assert manager.trace_recorder.ledger_failure_total == 1
+    messages = " ".join(r.getMessage() for r in caplog.records if r.name == "bilinc.cloud.runtime")
+    assert "ledger stamp" in messages and "ValueError" in messages and "private note" not in messages
+    await manager.close()

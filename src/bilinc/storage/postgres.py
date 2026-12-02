@@ -1991,11 +1991,16 @@ class PostgresBackend(StorageBackend):
         never deleted. The stamp is this host's clock, but never earlier than 1 ms after the row's `purged_at` (which
         may come from another host): a purge's own event carries `purged_at` as its time, so it is always older than the
         stamp and is scrubbed whatever the clocks say.
+
+        Raises `trace_pepper_unavailable` when the store has no usable salt (see below); the write that led here is
+        already done, and `ProjectRuntimeManager._stamp_trace_rewrite` counts the failed stamp.
         """
         from bilinc.core.trace import key_digest
 
         if self.trace_salt is None:
-            return 0  # no pepper, so nothing was ever recorded
+            # No usable salt (no pepper, or one that does not match the store): the stamp cannot be made. Raised, not
+            # returned as 0, so the caller counts and logs a stamp that was lost instead of dropping it silently.
+            raise ValueError("trace_pepper_unavailable")
         if not self._initialized:
             await self.init()
         async with self.pool.acquire() as conn:
