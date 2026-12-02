@@ -23,6 +23,7 @@ class EventOperation(str, Enum):
     SNAPSHOT = "snapshot"
     CLAIM_PROJECTED = "claim_projected"
     EVAL_RECEIPT = "eval_receipt"
+    TRACE_SEAL = "trace_seal"
 
 
 _EVENT_TYPES = {
@@ -33,6 +34,7 @@ _EVENT_TYPES = {
     EventOperation.SNAPSHOT.value: "bilinc.memory.snapshot",
     EventOperation.CLAIM_PROJECTED.value: "bilinc.claim.projected",
     EventOperation.EVAL_RECEIPT.value: "bilinc.eval.receipt.created",
+    EventOperation.TRACE_SEAL.value: "bilinc.trace.sealed",
 }
 
 _SECRET_PATTERNS = [

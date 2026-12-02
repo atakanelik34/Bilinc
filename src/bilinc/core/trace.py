@@ -1,0 +1,138 @@
+"""Trace events (recall, write, bind, tool_event): ids, canonical hashes and seal batches.
+
+Pure functions, no I/O. Rows hold key names, versions, scores and hashes; never memory values,
+and never query text (that needs the workspace "trace detail" setting, which M1 does not have).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from typing import Any, Iterable, Optional
+
+TRUST_SERVER = "server_observed"
+TRUST_CLIENT = "client_reported"
+
+_PREFIXES = {"recall": "rcl", "write": "wrt", "bind": "bnd", "tool_event": "tev"}
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+#: Columns the event hash commits to. `event_hash` and `sealed_by` are excluded on purpose:
+#: the first is the result, the second is set later by the seal.
+HASHED_FIELDS = (
+    "id",
+    "kind",
+    "trust",
+    "at",
+    "received_at",
+    "actor_id_hash",
+    "connection",
+    "source",
+    "session_id",
+    "prompt_id",
+    "tool_use_id",
+    "ref_id",
+    "payload",
+)
+
+
+def _ulid(now: Optional[float] = None) -> str:
+    millis = int((time.time() if now is None else now) * 1000)
+    value = (millis << 80) | int.from_bytes(os.urandom(10), "big")
+    chars = []
+    for _ in range(26):
+        chars.append(_CROCKFORD[value & 31])
+        value >>= 5
+    return "".join(reversed(chars))
+
+
+def new_trace_id(kind: str, now: Optional[float] = None) -> str:
+    prefix = _PREFIXES.get(kind)
+    if prefix is None:
+        raise ValueError("invalid_trace_kind")
+    return f"{prefix}_{_ulid(now)}"
+
+
+def query_hash(query: str) -> str:
+    return hashlib.sha256(str(query).strip().encode("utf-8")).hexdigest()
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def canonical_event_hash(row: dict[str, Any]) -> str:
+    body = {field: row.get(field) for field in HASHED_FIELDS}
+    return hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()
+
+
+def batch_hash(event_hashes: Iterable[str]) -> str:
+    return hashlib.sha256("".join(event_hashes).encode("utf-8")).hexdigest()
+
+
+def _result_rows(results: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in results or []:
+        if not isinstance(item, dict) or not isinstance(item.get("key"), str):
+            continue
+        score = item.get("score")
+        rows.append(
+            {
+                "key": item["key"],
+                "entry_version": item.get("entry_version"),
+                "rank": len(rows) + 1,
+                "score": float(score) if isinstance(score, (int, float)) else None,
+                # Filled by the statements layer (M2); null until then.
+                "claim_status": None,
+            }
+        )
+    return rows
+
+
+def build_recall_event(
+    *,
+    query: str,
+    profile: str,
+    results: Any,
+    at: float,
+    attribution: Optional[dict[str, Any]],
+) -> dict[str, Any]:
+    who = attribution or {}
+    row: dict[str, Any] = {
+        "id": new_trace_id("recall", at),
+        "kind": "recall",
+        "trust": TRUST_SERVER,
+        "at": float(at),
+        "received_at": float(at),
+        "actor_id_hash": who.get("actor_id_hash"),
+        "connection": who.get("connection"),
+        "source": who.get("source"),
+        "session_id": who.get("session_id"),
+        "prompt_id": None,
+        "tool_use_id": None,
+        "ref_id": None,
+        "payload": {"query_hash": query_hash(query), "profile": profile, "results": _result_rows(results)},
+        "sealed_by": None,
+    }
+    row["event_hash"] = canonical_event_hash(row)
+    return row
+
+
+def tombstone_payload(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], bool]:
+    """Replace a purged key's name in recall results. The stored event hash is left as it was."""
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return payload, False
+    marker = "purged:" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    changed = False
+    rows = []
+    for item in results:
+        if isinstance(item, dict) and item.get("key") == key:
+            rows.append({**item, "key": marker, "purged": True})
+            changed = True
+        else:
+            rows.append(item)
+    if not changed:
+        return payload, False
+    return {**payload, "results": rows}, True
