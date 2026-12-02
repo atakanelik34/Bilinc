@@ -389,3 +389,32 @@ async def test_a_mark_that_commits_and_then_raises_for_a_key_already_gone_keeps_
     assert retry["success"] is True
     assert not any(names_key(r) for r in await backend.list_trace_events())
     await manager.close()
+
+
+# --- 8: a key a rollback brings back keeps its name in the rows built afterwards ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("committed", [True, False])
+async def test_a_key_recreated_by_a_rollback_stamps_the_ledger_and_keeps_its_name_in_new_rows(kind, committed, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    snapshot = await manager.create_snapshot(project_id)
+    await manager.forget(project_id, key=KEY, reason="plain forget")  # gone, so the rollback has to re-create it
+    if committed:
+        await mark_committed(backend)  # a purge of the name that happened elsewhere
+    else:
+        await backend.mark_trace_purged(KEY)  # a purge that is pending
+    [before] = await backend.trace_purge_rows()
+    assert before["rewritten_at"] is None
+
+    await manager.rollback_execute(project_id, snapshot_id=snapshot.id, reason="restore", expected_current_root=None)
+    assert await backend.load(KEY) is not None
+
+    [after] = await backend.trace_purge_rows()
+    assert after["rewritten_at"] is not None  # stamped
+    await manager.recall(project_id, query="customer note", profile="balanced", trace=TRACE)
+    await manager.trace_recorder.drain(backend)
+    fresh = [r for r in await backend.list_trace_events() if r["kind"] == "recall" and r["at"] >= after["rewritten_at"]]
+    assert fresh and all(names_key(r) for r in fresh)
+    await manager.close()

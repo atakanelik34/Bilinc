@@ -2527,6 +2527,9 @@ class ProjectRuntimeManager:
                     metadata={"rollback": True, "snapshot_id": snapshot_id, "reason": reason},
                 )
             (updated if existing else created).append(key)
+            # A key that comes back through a rollback is written again like any other: its purge-ledger row (if it was
+            # ever purged) is stamped, or its new trace rows would be scrubbed as stragglers of the purge.
+            await self._stamp_trace_rewrite(plane, key)
 
         if plane.enable_audit and plane.audit:
             plane.audit.log(
