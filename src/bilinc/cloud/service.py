@@ -314,7 +314,8 @@ def create_app(
         # Trace is off for the whole worker while the pepper is missing or any project this process opened did not
         # match it. There is one pepper for the fleet, so a mismatch is an ops incident, not a tenant problem: the
         # worker drops the trace capabilities (the mismatched project still answers 503 `trace_pepper_mismatch` on its
-        # own purge, seal check and recall log) until it is restarted with the right pepper.
+        # own purge, seal check and recall log) until those projects are purged or reopened matching, or the worker is
+        # restarted with the right pepper.
         ready = trace_ready() and not manager.trace_pepper_mismatch
         return {
             "status": "ok",

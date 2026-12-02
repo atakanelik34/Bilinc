@@ -181,8 +181,8 @@ async def test_a_failed_purge_of_a_live_key_restores_the_ledger_exactly_even_wit
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     other = second_worker(kind, manager, tmp_path, monkeypatch)
     other_backend = (await other.get_plane(project_id)).backend
-    await manager.trace_recorder.seal(backend)  # sealed rows: only the sweep could still touch them (a seal also scrubs
-    # the unsealed rows of a key whose mark it sees, which is write-time protection and hides names, never shows them)
+    await manager.trace_recorder.seal(backend)  # sealed rows: only the sweep could still touch them (a seal never rewrites
+    # a pending mark's rows either: only committed ledger rows are tombstoned in stored rows)
     before = [tuple(r) for r in await ledger_full(kind, backend)]
 
     async def failing_removal(name):
