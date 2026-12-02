@@ -283,6 +283,7 @@ async def test_non_time_queries_keep_the_fused_recall_payload(tmp_path):
             expected = await plane.recall_profiled(query=query, profile="balanced", limit=5)
             expected["state_version"] = state_version(plane)
             await manager._attach_provenance(plane, expected.get("results"))
+            payload.pop("recall_id")  # logged separately; the rest is the pre-change payload
             assert payload == expected, query
             assert "routed" not in payload and "time_window" not in payload
     finally:

@@ -50,6 +50,8 @@ SIDECAR_CAPABILITIES = [
     # snapshots; DELETE /v1/projects/{id} removes a whole project.
     "memory_purge",
     "project_purge",
+    # Recall returns `recall_id` and logs a `recall` trace event; `trace` carries who asked.
+    "recall_trace",
 ]
 
 
@@ -67,6 +69,15 @@ class CommitRequest(BaseModel):
     if_absent: bool = False
 
 
+class TraceAttribution(BaseModel):
+    """Who asked, as the control plane saw it. Ids arrive already hashed; raw user ids never reach the sidecar."""
+
+    actor_id_hash: str | None = Field(default=None, max_length=128)
+    connection: str | None = Field(default=None, max_length=128)
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+
+
 class RecallRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4096)
     profile: str = "balanced"
@@ -74,6 +85,7 @@ class RecallRequest(BaseModel):
     memory_types: list[str] | None = None
     explain: bool = False
     query_timestamp: str | None = Field(default=None, max_length=64)
+    trace: TraceAttribution | None = None
 
 
 class ReviseRequest(BaseModel):
@@ -245,6 +257,8 @@ def create_app(
             "status": "ok",
             "runtimeIsolation": "project_filesystem",
             "capabilities": SIDECAR_CAPABILITIES,
+            # Recall trace rows that never reached the store since this process started.
+            "trace_drop_total": manager.trace_recorder.drop_total,
         }
 
     @app.post("/v1/projects/{project_id}/commit")

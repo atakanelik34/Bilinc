@@ -35,9 +35,11 @@ from typing import Any, Awaitable, Callable
 from uuid import UUID
 
 from bilinc.cloud.project_settings import load_project_settings
+from bilinc.cloud.trace_log import TraceRecorder
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
+from bilinc.core.trace import build_recall_event, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
 from bilinc.storage.sqlite import SQLiteBackend
@@ -570,6 +572,8 @@ class ProjectRuntimeManager:
         self._last_used: dict[str, float] = {}
         self._closing: dict[asyncio.Task, str] = {}
         self._reaper_task: asyncio.Task | None = None
+        # Recall trace rows are written in the background; see bilinc.cloud.trace_log.
+        self.trace_recorder = TraceRecorder()
 
     @staticmethod
     def normalize_project_id(project_id: str) -> str:
@@ -683,6 +687,11 @@ class ProjectRuntimeManager:
         """Close what a plane holds; never raises. The same routine serves eviction, purge and shutdown."""
         backend = getattr(plane, "backend", None)
         schema = getattr(backend, "schema", None)
+        # Let this store's pending trace writes land before it closes (bounded; best effort).
+        try:
+            await asyncio.wait_for(self.trace_recorder.drain(backend), self._close_timeout)
+        except asyncio.TimeoutError:
+            logger.warning("Pending trace writes did not finish before the plane closed")
         if self._indexer is not None and schema:
             self._indexer.forget_tenant(schema)
         close = getattr(backend, "close", None)
@@ -877,6 +886,45 @@ class ProjectRuntimeManager:
 
     @_leased_plane
     async def recall(
+        self,
+        project_id: str,
+        *,
+        query: str,
+        profile: str,
+        limit: int = 10,
+        memory_types: list[str] | None = None,
+        explain: bool = False,
+        query_timestamp: str | None = None,
+        trace: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Recall, then log what was returned. Both recall paths (time window and profiled) pass here.
+
+        The log write runs in the background: the caller gets `recall_id` without waiting for it,
+        and a logging failure never fails the recall (it is counted in `trace_recorder.drop_total`).
+        """
+        payload = await self._recall_payload(
+            project_id,
+            query=query,
+            profile=profile,
+            limit=limit,
+            memory_types=memory_types,
+            explain=explain,
+            query_timestamp=query_timestamp,
+        )
+        try:
+            plane = await self.get_plane(project_id)
+            row = build_recall_event(
+                query=query, profile=profile, results=payload.get("results"), at=time.time(), attribution=trace
+            )
+            recall_id = row["id"]
+            self.trace_recorder.record(getattr(plane, "backend", None), row)
+        except Exception:
+            logger.warning("recall trace event could not be built", exc_info=True)
+            self.trace_recorder.count_drop()
+            recall_id = new_trace_id("recall")
+        return {"recall_id": recall_id, **payload}
+
+    async def _recall_payload(
         self,
         project_id: str,
         *,
@@ -1820,6 +1868,7 @@ class ProjectRuntimeManager:
         return response
 
     async def close(self) -> None:
+        await self.trace_recorder.close()  # pending trace writes land before the planes close
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             try:
