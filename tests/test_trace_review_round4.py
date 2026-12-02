@@ -219,7 +219,7 @@ async def test_a_rollback_stamps_each_key_before_restoring_it_and_a_partial_fail
     with pytest.raises(RuntimeError, match="store hiccup"):
         await manager.rollback_execute(project_id, snapshot_id=snapshot.id, reason="restore", expected_current_root=None)
 
-    assert order == [("stamp", first), ("restore", first), ("stamp", second), ("restore", second)]
+    assert order == [("stamp", first), ("stamp", second), ("restore", first), ("restore", second)]  # every stamp first
     assert await backend.load(first) is not None and await backend.load(second) is None
     stamped = {row[0]: row[2] for row in await full_ledger(kind, backend)}
     salt = backend.trace_salt

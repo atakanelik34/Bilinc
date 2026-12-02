@@ -1273,9 +1273,15 @@ class ProjectRuntimeManager:
         The log write runs in the background: the caller gets `recall_id` without waiting for it,
         and a logging failure never fails the recall (it is counted in `trace_recorder.drop_total`).
 
-        The row's time is taken BEFORE anything is read: a recall that read a key's old life, and finishes after that key
-        was purged and written again, must not get a time later than the rewrite stamp (it would keep the purged name).
+        The row's time is taken after the plane is open and BEFORE anything is read: a recall that read a key's old life,
+        and finishes after that key was purged and written again, must not get a time later than the rewrite stamp (it
+        would keep the purged name), and a slow plane open must not push it far before the read either (a live key's new
+        rows would lose their name).
+
+        The row goes only to the plane the recall read from, and only while that plane is still the project's open one:
+        a workspace purge that evicted it meanwhile must not have its key names written into a re-created project.
         """
+        plane = await self.get_plane(project_id)
         at = time.time()
         payload = await self._recall_payload(
             project_id,
@@ -1285,9 +1291,13 @@ class ProjectRuntimeManager:
             memory_types=memory_types,
             explain=explain,
             query_timestamp=query_timestamp,
+            plane=plane,
         )
         try:
-            plane = await self.get_plane(project_id)
+            if self._planes.get(self.normalize_project_id(project_id)) is not plane:
+                # The plane was evicted (a workspace purge, say) while the recall read: log nothing anywhere.
+                self.trace_recorder.count_drop()
+                return {"recall_id": new_trace_id("recall"), **payload}
             salt = _trace_salt(plane)
             if salt is None:
                 # No pepper: skip building the row (the store already warned once); just count the drop.
@@ -1319,8 +1329,10 @@ class ProjectRuntimeManager:
         memory_types: list[str] | None = None,
         explain: bool = False,
         query_timestamp: str | None = None,
+        plane: StatePlane | None = None,
     ) -> dict[str, Any]:
-        plane = await self.get_plane(project_id)
+        if plane is None:
+            plane = await self.get_plane(project_id)
 
         # Validate before dispatching, so an unknown memory type is rejected
         # even on a runtime that could not have filtered by it anyway.
@@ -2559,6 +2571,16 @@ class ProjectRuntimeManager:
         updated: list[str] = []
         deleted: list[str] = []
 
+        # Every key the rollback will create or update is stamped in the purge ledger BEFORE anything changes: a key
+        # that comes back is written again like any other (its new trace rows must keep their name), and a refused
+        # stamp (the retryable `audit_store_unavailable`) must leave the project untouched, so the same preview can be
+        # executed again.
+        for key, target_entry_state in sorted(target_state.items()):
+            existing = await plane.backend.load(key)
+            if existing and existing.to_dict() == target_entry_state:
+                continue
+            await self._stamp_trace_before_write(plane, key)
+
         for key in sorted(set(current_state) - set(target_state)):
             existing = await plane.backend.load(key)
             await plane.backend.delete(key)
@@ -2579,10 +2601,8 @@ class ProjectRuntimeManager:
                 continue
 
             restored = plane._coerce_audit_state_entry(key, target_entry_state)
-            # A key that comes back through a rollback is written again like any other: its purge-ledger row (if it was
-            # ever purged) is stamped BEFORE the key is restored, or its new trace rows would be scrubbed as stragglers of
-            # the purge. A rollback that fails part way leaves stamps on keys, never unstamped restored keys.
-            await self._stamp_trace_before_write(plane, key)
+            # Stamped above, before the first change (a rollback that fails part way leaves stamps, never unstamped
+            # restored keys).
             await plane._restore_backend_entry(restored)
             if hasattr(plane.backend, "delete_claims_for_memory_key"):
                 await plane.backend.delete_claims_for_memory_key(key)
