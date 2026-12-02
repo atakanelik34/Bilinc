@@ -1943,15 +1943,17 @@ class ProjectRuntimeManager:
         # The ledger first: from here on every writer and seal scrubs the key's name, whatever happens next. The whole
         # sequence below runs under the project's mutation exclusion, so no other writer can create the key again until
         # this call has returned or raised, and the background sweep cannot finish the ledger row meanwhile.
-        mark = await self.trace_recorder.mark_purge(plane.backend, key) if purge else None
-        # The purge's own event is stamped with the ledger row's `purged_at` (the store's clock, one host's, whatever
-        # happens to the key after the call): `mark_trace_rewritten` never stamps `rewritten_at` below it, so the event
-        # is older than the first write's stamp even when that write comes from a worker whose clock is behind.
-        purge_at = mark.purged_at if mark is not None else time.time()
-
+        mark = None
         removed = False
         response: dict[str, Any] = {}
         try:
+            # Inside the try: an error or a cancellation after the ledger row was written but before the mark came back
+            # still reaches the settle below, which finds the row by the key's digest when there is no mark.
+            mark = await self.trace_recorder.mark_purge(plane.backend, key) if purge else None
+            # The purge's own event is stamped with the ledger row's `purged_at` (the store's clock, one host's, whatever
+            # happens to the key after the call): `mark_trace_rewritten` never stamps `rewritten_at` below it, so the event
+            # is older than the first write's stamp even when that write comes from a worker whose clock is behind.
+            purge_at = mark.purged_at if mark is not None else time.time()
             if existing is not None:
                 removed = await plane.forget(key)
                 if plane.enable_audit and plane.audit:
@@ -2056,18 +2058,40 @@ class ProjectRuntimeManager:
         Nothing can create the key between the failure and this look: the exclusion is held until the call returns.
         Best effort (never masks the purge's own error).
         """
-        if mark is None:
-            return
         try:
             # A failed removal on SQLite can leave a transaction open on the shared connection, which the ledger write
             # below would commit: drop it first (the removal is all or nothing, and it did not finish).
             discard = getattr(plane.backend, "discard_open_transaction", None)
             if discard is not None:
                 discard()
-            if await plane.backend.load(key) is not None:
-                await self.trace_recorder.restore_purge(plane.backend, mark)
+            if mark is not None:
+                if await plane.backend.load(key) is not None:
+                    await self.trace_recorder.restore_purge(plane.backend, mark)
+            else:
+                await self._settle_unmarked_purge(plane, key)
         except Exception as error:
             logger.warning("trace purge ledger could not be reconciled after a failed purge (%s)", type(error).__name__)
+
+    async def _settle_unmarked_purge(self, plane: Any, key: str) -> None:
+        """`mark_purge` raised or was cancelled, so there is no mark: it may still have committed its ledger row first.
+
+        Reads the key's ledger row by its digest. Key alive and the row PENDING: nothing was removed (the mark comes
+        before the removal), so the row is removed, compare-and-set on the `purged_at` just read (a purge another worker
+        recorded since stays). The row as it was before the mark is not known here, so a key that had an older ledger
+        row (purged, then written again) loses it as well; that only means rows written before the stamp that are still
+        in flight stop being scrubbed. Key absent, or a committed row: left alone (the purge is in force, a retry
+        commits and finishes it).
+        """
+        backend = plane.backend
+        salt = getattr(backend, "trace_salt", None)
+        read, restore = getattr(backend, "trace_purge_rows", None), getattr(backend, "restore_trace_purged", None)
+        if not isinstance(salt, bytes) or read is None or restore is None:
+            return
+        rows = await read(digests=[key_digest(salt, key)])
+        if not rows or rows[0].get("committed_at") is not None:
+            return
+        if await backend.load(key) is not None:
+            await restore(rows[0]["digest"], None, rows[0]["purged_at"])
 
     def _snapshot_files(self, project_id: str, *, strict: bool = False) -> list[tuple[Path, dict[str, Any]]]:
         """Load the project's snapshot files.

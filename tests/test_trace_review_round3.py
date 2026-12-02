@@ -341,3 +341,51 @@ async def test_a_failed_delete_leaves_the_claims_mentions_and_embeddings_of_the_
     assert await backend.load(key) is not None  # alive, so the purge was undone, not half done
     assert await backend.trace_purge_rows() == []  # and its ledger row went back (restore) without committing a delete
     await manager.close()
+
+
+# --- 6: a mark that commits its ledger row and then fails still settles ---
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_mark_that_commits_and_then_raises_leaves_no_pending_row_for_a_live_key(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    real = backend.mark_trace_purged
+
+    async def commits_then_fails(key):
+        await real(key)  # the ledger row is written (pending) ...
+        raise RuntimeError("connection reset")  # ... but the caller never gets the mark
+
+    monkeypatch.setattr(backend, "mark_trace_purged", commits_then_fails)
+    with pytest.raises(RuntimeError, match="connection reset"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    assert await backend.load(KEY) is not None  # nothing was removed
+    assert await backend.trace_purge_rows() == []  # and the pending row is gone
+    stored = await backend.list_trace_events()
+    assert any(names_key(row) for row in stored)  # the key's stored history is intact
+    await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_mark_that_commits_and_then_raises_for_a_key_already_gone_keeps_the_pending_row(kind, tmp_path, monkeypatch):
+    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
+    await manager.forget(project_id, key=KEY, reason="plain forget")  # the key is gone; its trace is not purged yet
+    real = backend.mark_trace_purged
+
+    async def commits_then_fails(key):
+        await real(key)
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(backend, "mark_trace_purged", commits_then_fails)
+    with pytest.raises(RuntimeError, match="connection reset"):
+        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    [row] = await backend.trace_purge_rows()
+    assert row["committed_at"] is None  # the purge stays in force, pending, for the retry to commit
+    monkeypatch.setattr(backend, "mark_trace_purged", real)
+    retry = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+    assert retry["success"] is True
+    assert not any(names_key(r) for r in await backend.list_trace_events())
+    await manager.close()
