@@ -91,7 +91,9 @@
       "state_version": "root_9",
       "purged": { "audit_rows": 3, "snapshots": 1, "events": 2, "trace_events": 3 }
     },
-    "site_response_purged": { "auditRows": 3, "snapshots": 1, "events": 2, "traceEvents": 3 }
+    "site_response_purged": { "auditRows": 3, "snapshots": 1, "events": 2, "traceEvents": 3 },
+    "optional_purged_keys": { "trace_pending": true },
+    "trace_pending_note": "purged.trace_pending is present (true) only when the trace tombstone could not finish within the request (a trace batch was still being stored); the sidecar finishes it in the background. Site copy: tracePending."
   },
   "recall_log": {
     "request": { "limit": 50, "before": 1791460099.123456 },

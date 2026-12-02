@@ -64,6 +64,8 @@ DRAIN_TIMEOUT = 5.0
 #: Purged keys remembered per store (by digest) so a row recorded after the purge cannot bring the name back.
 PURGED_TTL = 900.0
 PURGED_MAX = 4096
+#: How long a follow-up tombstone waits for the trace lane (a batch that was in flight when a purge timed out).
+TOMBSTONE_FOLLOWUP_TIMEOUT = 120.0
 
 
 async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int, bool]:
@@ -355,6 +357,8 @@ class _SealState:
     waiters: list = field(default_factory=list)
     #: `key_digest` -> monotonic time of a purge done in this process; bounded by PURGED_TTL and PURGED_MAX.
     purged: dict = field(default_factory=dict)
+    #: Follow-up tombstones waiting for the lane; cancelled when the store's rows are abandoned or it closes.
+    followups: set = field(default_factory=set)
 
 
 class TraceRecorder:
@@ -450,20 +454,23 @@ class TraceRecorder:
         while len(state.purged) > PURGED_MAX:
             del state.purged[next(iter(state.purged))]
 
-    async def tombstone_key(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> int:
-        """Land the queued rows, then tombstone every stored row that names `key`; returns the rows rewritten.
+    async def tombstone_key(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> tuple[int, bool]:
+        """Land the queued rows, then tombstone every stored row that names `key`; returns `(rows rewritten, pending)`.
 
         The key is remembered (`note_purged`) while the trace lane is held, so no insert is in flight when the
         tombstone statement runs and every row written afterwards by this process is rewritten on its way in.
         If the queue does not drain or the lane stays busy within `timeout`, the purge goes ahead anyway:
-        the remembered key still scrubs whatever is written later. Not covered: a row queued in ANOTHER worker
-        process (each worker has its own queue), which can still be stored with the name for as long as it
-        takes that worker to write it (seconds, bounded by its drain/seal cadence); a repeated purge of the
+        the remembered key still scrubs whatever is written later. A batch the writer had already scrubbed (it
+        names the key) and is still inserting when the lane timed out would commit after the statement, so in
+        that case a follow-up tombstone waits for the lane and runs again once that batch is stored, and
+        `pending` is True: the trace part of the purge is not finished yet. Not covered: a row queued in ANOTHER
+        worker process (each worker has its own queue), which can still be stored with the name for as long as
+        it takes that worker to write it (seconds, bounded by its drain/seal cadence); a repeated purge of the
         same key clears it.
         """
         tombstone = getattr(backend, "tombstone_trace_key", None)
         if tombstone is None:
-            return 0
+            return 0, False
         if getattr(backend, "trace_salt", None) is None:
             raise ValueError("trace_pepper_unavailable")  # no pepper: never touch trace rows with a raw key
         await self.drain(backend, timeout=timeout)
@@ -476,10 +483,31 @@ class TraceRecorder:
             pass
         try:
             self.note_purged(backend, key)
-            return int(await tombstone(key))
+            rows = int(await tombstone(key))
         finally:
             if held:
                 state.sem.release()
+        if not held:
+            task = asyncio.get_running_loop().create_task(self._tombstone_when_free(state, key, tombstone))
+            state.followups.add(task)
+            self._tasks[task] = backend
+            task.add_done_callback(lambda done: (self._forget(done), state.followups.discard(done)))
+        return rows, not held
+
+    async def _tombstone_when_free(self, state: _SealState, key: str, tombstone: Callable[[str], Awaitable[Any]]) -> None:
+        """Run the tombstone again once the lane frees, i.e. after any batch that was in flight has been stored."""
+        try:
+            await asyncio.wait_for(state.sem.acquire(), TOMBSTONE_FOLLOWUP_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("follow-up trace tombstone gave up waiting for the trace lane")
+            return
+        try:
+            if not state.released:
+                await tombstone(key)
+        except Exception as error:
+            logger.warning("follow-up trace tombstone failed (%s)", type(error).__name__)
+        finally:
+            state.sem.release()
 
     async def _insert(self, backend: Any, batch: list[dict[str, Any]]) -> int:
         """Store a batch; returns how many rows were stored. Drops (and counts) what the store refuses.
@@ -523,6 +551,8 @@ class TraceRecorder:
         writer = state.writer
         if writer is not None and not writer.done():
             writer.cancel()  # its in-flight batch counts itself done on the way out
+        for task in list(state.followups):
+            task.cancel()  # the batch it waited for will never land
         if pending:
             self.count_drop(pending)
         return pending

@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 
+from bilinc.cloud import runtime as runtime_module
 from bilinc.cloud import trace_log
 from bilinc.cloud.runtime import ProjectRuntimeManager
 from bilinc.cloud.trace_log import TraceRecorder, seal_pending, verify_trace_seal
@@ -227,7 +228,7 @@ async def test_a_queued_row_is_scrubbed_even_when_the_purge_cannot_wait_for_it(t
     async with recorder._state(backend).sem:  # a long seal holds the trace lane
         recorder.record(backend, queued)
         # neither the drain nor the lane frees up within the timeout: the purge goes ahead and remembers the key
-        assert await recorder.tombstone_key(backend, KEY, timeout=0.05) == 0
+        assert await recorder.tombstone_key(backend, KEY, timeout=0.05) == (0, True)
     assert await recorder.drain(backend) is True
 
     [row] = await backend.list_trace_events()
@@ -247,3 +248,73 @@ async def test_the_purged_key_memory_is_bounded(tmp_path, monkeypatch):
     for index in range(10):
         recorder.note_purged(backend, f"key-{index}")
     assert len(recorder._state(backend).purged) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_batch_already_in_flight_when_the_lane_times_out_is_tombstoned_once_it_lands(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "inflight.db"))
+    await backend.init()
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    salt = backend.trace_salt
+    gate = asyncio.Event()
+    real = backend.append_trace_events
+
+    async def held(items):
+        await gate.wait()  # the writer is stuck in its insert, holding the lane, with an already scrubbed batch
+        return await real(items)
+
+    backend.append_trace_events = held
+    queued = build_recall_event(query="q", profile="p", results=[{"key": KEY}, {"key": "keep"}], at=1.0, attribution=None, salt=salt)
+    recorder.record(backend, queued)
+    await asyncio.sleep(0.05)  # the writer has taken the row and is inside the hung insert
+
+    rows, pending = await recorder.tombstone_key(backend, KEY, timeout=0.05)
+
+    assert pending is True, "the purge could not finish synchronously and says so"
+    gate.set()
+    assert await recorder.drain(backend) is True  # the writer lands, then the follow-up tombstone runs
+    [row] = await backend.list_trace_events()
+    assert row["payload"]["results"][0]["key"] == tombstone_marker(salt, KEY)
+    assert row["payload"]["results"][0]["purged"] is True
+    assert KEY not in await stored_text("sqlite", backend)
+    assert canonical_event_hash(row, salt) == row["event_hash"]
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_a_purge_that_gets_the_lane_reports_no_pending_trace_work(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "free.db"))
+    await backend.init()
+    recorder = TraceRecorder(seal_interval=3600, sleep=NeverSleep())
+    assert await recorder.tombstone_key(backend, KEY) == (0, False)
+    await recorder.close()
+
+
+@pytest.mark.asyncio
+async def test_a_purge_whose_trace_part_is_still_pending_says_so_and_finishes_later(tmp_path, monkeypatch):
+    monkeypatch.setattr(runtime_module, "TRACE_DRAIN_TIMEOUT", 0.05)
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key=KEY, value="private note")
+    await manager.trace_recorder.drain()
+    backend = (await manager.get_plane(project_id)).backend
+    gate = asyncio.Event()
+    real = backend.append_trace_events
+
+    async def held(items):
+        await gate.wait()
+        return await real(items)
+
+    backend.append_trace_events = held
+    manager.trace_recorder.record(
+        backend, build_recall_event(query="q", profile="p", results=[{"key": KEY}], at=time.time(), attribution=None, salt=backend.trace_salt)
+    )
+    await asyncio.sleep(0.05)
+
+    result = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
+
+    assert result["purged"]["trace_pending"] is True
+    gate.set()
+    await manager.trace_recorder.drain(backend)
+    assert KEY not in await stored_text("sqlite", backend)
+    await manager.close()

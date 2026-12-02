@@ -1681,7 +1681,7 @@ class ProjectRuntimeManager:
             # Nothing left to purge but the trace log may still name the key: an earlier purge can have
             # removed the audit rows and then failed on the trace tombstone. Tombstoning is idempotent, so a
             # retry finishes it; only when no trace row names the key either is the key really unknown.
-            trace_retried = await self._tombstone_trace(plane, key)
+            trace_retried, _ = await self._tombstone_trace(plane, key)
             if not trace_retried:
                 raise ValueError("memory_not_found")
 
@@ -1723,14 +1723,20 @@ class ProjectRuntimeManager:
         if purge:
             # After the purge's own write event is stored (never inside _purge_key: that would race it),
             # so the key name does not outlive the purge in the trace log either.
-            response["purged"]["trace_events"] = trace_retried + await self._tombstone_trace(plane, key)
+            rows, pending = await self._tombstone_trace(plane, key)
+            response["purged"]["trace_events"] = trace_retried + rows
+            if pending:
+                # A trace batch was still being stored when the lane timed out; a follow-up finishes it.
+                response["purged"]["trace_pending"] = True
         if warnings:
             response["warnings"] = warnings
         response["state_version"] = state_version(plane)
         return response
 
-    async def _tombstone_trace(self, plane: StatePlane, key: str) -> int:
+    async def _tombstone_trace(self, plane: StatePlane, key: str) -> tuple[int, bool]:
         """Land pending trace writes for this store, then tombstone every trace row that names the key.
+
+        Returns (rows rewritten, pending): pending means a follow-up still has to finish the trace part.
 
         The recorder also remembers the key, so a recall that raced the purge cannot store the name afterwards
         (within this process; see `TraceRecorder.tombstone_key`).
