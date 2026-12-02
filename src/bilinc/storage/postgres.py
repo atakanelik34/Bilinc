@@ -540,6 +540,7 @@ class PostgresBackend(StorageBackend):
         memory_key: Optional[str] = None,
         ids: Optional[List[str]] = None,
         limit: Optional[int] = None,
+        newest_first: bool = False,
     ) -> List[MemoryEvent]:
         if not self._initialized:
             await self.init()
@@ -560,7 +561,7 @@ class PostgresBackend(StorageBackend):
         sql = "SELECT * FROM memory_events"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY time ASC, id ASC"
+        sql += " ORDER BY time DESC, id DESC" if newest_first else " ORDER BY time ASC, id ASC"
         if limit is not None:
             params.append(int(limit))
             sql += f" LIMIT ${len(params)}"

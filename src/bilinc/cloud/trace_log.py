@@ -42,10 +42,63 @@ async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int, bool]:
         return (*await _seal_batch_locked(backend, limit), False)
 
 
+async def _stamp(backend: Any, ids: list[str], seal_id: str) -> int:
+    """Stamp rows with the seal that covers them, retrying a failed stamp a couple of times."""
+    marked = 0
+    for attempt in range(3):
+        try:
+            marked = await backend.mark_trace_sealed(ids, seal_id)
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(0)
+    if marked != len(ids):
+        logger.warning("trace seal %s covers %d rows but only %d were stamped", seal_id, len(ids), marked)
+    return marked
+
+
+async def _finish_interrupted_seal(backend: Any, rows: list[dict[str, Any]]) -> tuple[str, int] | None:
+    """If the latest seal was appended but its rows were not (all) stamped, stamp the rest with that same seal.
+
+    A stamp can fail after the ledger append (store hiccup). Writing a second seal over the same rows would leave
+    the first one verifying as `checked 0` (a false alarm), so the retry completes the first. The unsealed rows are
+    only claimed when the seal's own `batch_hash` proves they are exactly its missing rows: the already stamped
+    rows plus the oldest unsealed ones must re-hash to it. Anything else is left to a normal new seal.
+    Returns (seal id, rows stamped now), or None when there is nothing to finish.
+    """
+    latest = await backend.list_memory_events(operation=EventOperation.TRACE_SEAL.value, newest_first=True, limit=1)
+    if not latest:
+        return None
+    seal = latest[0]
+    body = seal.payload_json
+    body = json.loads(body) if isinstance(body, str) else (body or {})
+    count = body.get("count")
+    if not isinstance(count, int) or not body.get("batch_hash"):
+        return None
+    stamped = await backend.list_trace_events(sealed_by=seal.id)
+    missing = count - len(stamped)
+    if missing <= 0 or missing > len(rows):
+        return None
+    rest = rows[:missing]
+    covered = sorted([*stamped, *rest], key=lambda row: (row["at"], row["id"]))
+    if (
+        covered[0]["id"] != body.get("from_id")
+        or covered[-1]["id"] != body.get("to_id")
+        or batch_hash([row["event_hash"] for row in covered]) != body["batch_hash"]
+    ):
+        return None
+    await _stamp(backend, [row["id"] for row in rest], seal.id)
+    return seal.id, len(rest)
+
+
 async def _seal_batch_locked(backend: Any, limit: int) -> tuple[str | None, int]:
     rows = await backend.list_trace_events(unsealed_only=True, limit=limit)
     if not rows:
         return None, 0
+    finished = await _finish_interrupted_seal(backend, rows)
+    if finished is not None:
+        return finished
     payload = {
         "from_id": rows[0]["id"],
         "to_id": rows[-1]["id"],
@@ -60,18 +113,7 @@ async def _seal_batch_locked(backend: Any, limit: int) -> tuple[str | None, int]
         source="bilinc.cloud.trace",
         payload_json=payload,
     )
-    ids = [row["id"] for row in rows]
-    marked = 0
-    for attempt in range(3):
-        try:
-            marked = await backend.mark_trace_sealed(ids, event.id)
-            break
-        except Exception:
-            if attempt == 2:
-                raise
-            await asyncio.sleep(0)
-    if marked != len(ids):
-        logger.warning("trace seal %s covers %d rows but only %d were stamped", event.id, len(ids), marked)
+    await _stamp(backend, [row["id"] for row in rows], event.id)
     return event.id, len(rows)
 
 

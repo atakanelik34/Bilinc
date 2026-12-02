@@ -1138,17 +1138,32 @@ class SQLiteBackend(StorageBackend):
         rows = self._get_conn().execute(sql, params).fetchall()
         return [{**dict(row), "payload": json.loads(row["payload"] or "{}")} for row in rows]
 
+    #: Ids per `IN (...)` list: well under SQLite's 999-variable limit on older builds.
+    _TRACE_STAMP_CHUNK = 500
+
     async def mark_trace_sealed(self, ids: List[str], seal_id: str) -> int:
-        """Stamp unsealed rows with the seal that covers them; already sealed rows are left alone."""
+        """Stamp unsealed rows with the seal that covers them; already sealed rows are left alone.
+
+        The ids go in chunks of at most 500 bound variables, all in one transaction: all stamped or none.
+        """
         if not ids:
             return 0
         c = self._get_conn()
-        cursor = c.execute(
-            f"UPDATE trace_events SET sealed_by = ? WHERE sealed_by IS NULL AND id IN ({', '.join('?' for _ in ids)})",
-            [seal_id, *ids],
-        )
-        c.commit()
-        return int(cursor.rowcount or 0)
+        marked = 0
+        try:
+            for start in range(0, len(ids), self._TRACE_STAMP_CHUNK):
+                chunk = ids[start : start + self._TRACE_STAMP_CHUNK]
+                cursor = c.execute(
+                    "UPDATE trace_events SET sealed_by = ? WHERE sealed_by IS NULL "
+                    f"AND id IN ({', '.join('?' for _ in chunk)})",
+                    [seal_id, *chunk],
+                )
+                marked += int(cursor.rowcount or 0)
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return marked
 
     async def tombstone_trace_key(self, key: str) -> int:
         """Replace a purged key's name in recall results and write events; stored event hashes stay.
@@ -1192,8 +1207,9 @@ class SQLiteBackend(StorageBackend):
         memory_key: Optional[str] = None,
         ids: Optional[List[str]] = None,
         limit: Optional[int] = None,
+        newest_first: bool = False,
     ) -> List[MemoryEvent]:
-        """Return semantic memory events ordered oldest-first."""
+        """Return semantic memory events ordered oldest-first (newest-first with `newest_first`)."""
         params: list[object] = []
         clauses: list[str] = []
         if operation is not None:
@@ -1211,7 +1227,7 @@ class SQLiteBackend(StorageBackend):
         sql = "SELECT * FROM memory_events"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY rowid ASC"
+        sql += " ORDER BY rowid DESC" if newest_first else " ORDER BY rowid ASC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))
