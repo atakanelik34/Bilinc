@@ -193,6 +193,37 @@ class SQLiteBackend(StorageBackend):
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_events_operation ON memory_events (operation)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_events_memory_key ON memory_events (memory_key)")
 
+        # Append-only trace log (spec 5.1): inserts, reads and the sealed_by stamp; nothing else.
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS trace_events (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                trust TEXT NOT NULL,
+                at REAL NOT NULL,
+                received_at REAL NOT NULL,
+                actor_id_hash TEXT,
+                connection TEXT,
+                source TEXT,
+                session_id TEXT,
+                prompt_id TEXT,
+                tool_use_id TEXT,
+                ref_id TEXT,
+                payload TEXT NOT NULL DEFAULT '{}',
+                sealed_by TEXT,
+                event_hash TEXT NOT NULL
+            )
+        """)
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_prompt ON trace_events (session_id, prompt_id, at)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_ref ON trace_events (ref_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_kind_at ON trace_events (kind, at)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_events_unsealed ON trace_events (at, id) WHERE sealed_by IS NULL"
+        )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem ON trace_events (session_id, tool_use_id, kind) "
+            "WHERE tool_use_id IS NOT NULL"
+        )
+
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS claims (
                 id TEXT PRIMARY KEY,
@@ -1044,6 +1075,89 @@ class SQLiteBackend(StorageBackend):
         )
         c.commit()
         return int(cursor.rowcount or 0)
+
+    _TRACE_COLUMNS = (
+        "id", "kind", "trust", "at", "received_at", "actor_id_hash", "connection", "source",
+        "session_id", "prompt_id", "tool_use_id", "ref_id", "payload", "sealed_by", "event_hash",
+    )
+
+    async def append_trace_event(self, row: dict) -> bool:
+        """Insert one trace event; False when its id or (session_id, tool_use_id, kind) is already stored."""
+        c = self._get_conn()
+        values = [row.get(column) for column in self._TRACE_COLUMNS]
+        values[self._TRACE_COLUMNS.index("payload")] = json.dumps(row.get("payload") or {}, sort_keys=True)
+        cursor = c.execute(
+            f"INSERT OR IGNORE INTO trace_events ({', '.join(self._TRACE_COLUMNS)}) "
+            f"VALUES ({', '.join('?' for _ in self._TRACE_COLUMNS)})",
+            values,
+        )
+        c.commit()
+        return bool(cursor.rowcount)
+
+    async def list_trace_events(
+        self,
+        *,
+        kind: Optional[str] = None,
+        unsealed_only: bool = False,
+        sealed_by: Optional[str] = None,
+        before: Optional[float] = None,
+        limit: Optional[int] = None,
+        newest_first: bool = False,
+    ) -> List[dict]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if unsealed_only:
+            clauses.append("sealed_by IS NULL")
+        if sealed_by is not None:
+            clauses.append("sealed_by = ?")
+            params.append(sealed_by)
+        if before is not None:
+            clauses.append("at < ?")
+            params.append(before)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if newest_first else "ASC"
+        sql = f"SELECT {', '.join(self._TRACE_COLUMNS)} FROM trace_events{where} ORDER BY at {order}, id {order}"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = self._get_conn().execute(sql, params).fetchall()
+        return [{**dict(row), "payload": json.loads(row["payload"] or "{}")} for row in rows]
+
+    async def mark_trace_sealed(self, ids: List[str], seal_id: str) -> int:
+        """Stamp unsealed rows with the seal that covers them; already sealed rows are left alone."""
+        if not ids:
+            return 0
+        c = self._get_conn()
+        cursor = c.execute(
+            f"UPDATE trace_events SET sealed_by = ? WHERE sealed_by IS NULL AND id IN ({', '.join('?' for _ in ids)})",
+            [seal_id, *ids],
+        )
+        c.commit()
+        return int(cursor.rowcount or 0)
+
+    async def tombstone_trace_key(self, key: str) -> int:
+        """Replace a purged key's name in recall results; stored event hashes stay (like purged ledger payloads)."""
+        from bilinc.core.trace import tombstone_payload
+
+        c = self._get_conn()
+        # Payloads are stored with json.dumps (ASCII escapes), so search for the key as JSON text.
+        # Escape the LIKE escape character first, then the wildcards.
+        needle = json.dumps(key)[1:-1]
+        pattern = "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        rows = c.execute(
+            "SELECT id, payload FROM trace_events WHERE kind = 'recall' AND payload LIKE ? ESCAPE '\\'", (pattern,)
+        ).fetchall()
+        changed = 0
+        for row in rows:
+            updated, hit = tombstone_payload(json.loads(row["payload"] or "{}"), key)
+            if hit:
+                c.execute("UPDATE trace_events SET payload = ? WHERE id = ?", (json.dumps(updated, sort_keys=True), row["id"]))
+                changed += 1
+        c.commit()
+        return changed
 
     async def list_memory_events(
         self,

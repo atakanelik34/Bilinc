@@ -345,6 +345,32 @@ class PostgresBackend(StorageBackend):
                 CREATE INDEX IF NOT EXISTS idx_memory_events_memory_key ON memory_events(memory_key);
                 CREATE INDEX IF NOT EXISTS idx_memory_events_time ON memory_events(time);
             """)
+            # Append-only trace log (spec 5.1): inserts, reads and the sealed_by stamp; nothing else.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS trace_events (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    trust TEXT NOT NULL,
+                    at DOUBLE PRECISION NOT NULL,
+                    received_at DOUBLE PRECISION NOT NULL,
+                    actor_id_hash TEXT,
+                    connection TEXT,
+                    source TEXT,
+                    session_id TEXT,
+                    prompt_id TEXT,
+                    tool_use_id TEXT,
+                    ref_id TEXT,
+                    payload JSONB NOT NULL DEFAULT '{}',
+                    sealed_by TEXT,
+                    event_hash TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_trace_events_prompt ON trace_events(session_id, prompt_id, at);
+                CREATE INDEX IF NOT EXISTS idx_trace_events_ref ON trace_events(ref_id);
+                CREATE INDEX IF NOT EXISTS idx_trace_events_kind_at ON trace_events(kind, at);
+                CREATE INDEX IF NOT EXISTS idx_trace_events_unsealed ON trace_events(at, id) WHERE sealed_by IS NULL;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem
+                    ON trace_events(session_id, tool_use_id, kind) WHERE tool_use_id IS NOT NULL;
+            """)
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -1366,6 +1392,104 @@ class PostgresBackend(StorageBackend):
                 json.dumps({"purged": True}),
             )
         return int(result.split()[-1])
+
+    _TRACE_COLUMNS = (
+        "id", "kind", "trust", "at", "received_at", "actor_id_hash", "connection", "source",
+        "session_id", "prompt_id", "tool_use_id", "ref_id", "payload", "sealed_by", "event_hash",
+    )
+
+    @staticmethod
+    def _trace_row(record) -> dict:
+        row = dict(record)
+        payload = row.get("payload")
+        row["payload"] = json.loads(payload) if isinstance(payload, str) else (payload or {})
+        return row
+
+    async def append_trace_event(self, row: dict) -> bool:
+        """Insert one trace event; False when its id or (session_id, tool_use_id, kind) is already stored."""
+        if not self._initialized:
+            await self.init()
+        values = [row.get(column) for column in self._TRACE_COLUMNS]
+        values[self._TRACE_COLUMNS.index("payload")] = json.dumps(row.get("payload") or {}, sort_keys=True)
+        placeholders = ", ".join(
+            f"${i}::jsonb" if column == "payload" else f"${i}" for i, column in enumerate(self._TRACE_COLUMNS, start=1)
+        )
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                f"INSERT INTO trace_events ({', '.join(self._TRACE_COLUMNS)}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+                *values,
+            )
+        return result.split()[-1] == "1"
+
+    async def list_trace_events(
+        self,
+        *,
+        kind: Optional[str] = None,
+        unsealed_only: bool = False,
+        sealed_by: Optional[str] = None,
+        before: Optional[float] = None,
+        limit: Optional[int] = None,
+        newest_first: bool = False,
+    ) -> List[dict]:
+        if not self._initialized:
+            await self.init()
+        clauses: list[str] = []
+        params: list[object] = []
+        if kind is not None:
+            params.append(kind)
+            clauses.append(f"kind = ${len(params)}")
+        if unsealed_only:
+            clauses.append("sealed_by IS NULL")
+        if sealed_by is not None:
+            params.append(sealed_by)
+            clauses.append(f"sealed_by = ${len(params)}")
+        if before is not None:
+            params.append(before)
+            clauses.append(f"at < ${len(params)}")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if newest_first else "ASC"
+        sql = f"SELECT {', '.join(self._TRACE_COLUMNS)} FROM trace_events{where} ORDER BY at {order}, id {order}"
+        if limit is not None:
+            params.append(int(limit))
+            sql += f" LIMIT ${len(params)}"
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch(sql, *params)
+        return [self._trace_row(record) for record in records]
+
+    async def mark_trace_sealed(self, ids: List[str], seal_id: str) -> int:
+        """Stamp unsealed rows with the seal that covers them; already sealed rows are left alone."""
+        if not ids:
+            return 0
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE trace_events SET sealed_by = $1 WHERE sealed_by IS NULL AND id = ANY($2::text[])", seal_id, ids
+            )
+        return int(result.split()[-1])
+
+    async def tombstone_trace_key(self, key: str) -> int:
+        """Replace a purged key's name in recall results; stored event hashes stay (like purged ledger payloads)."""
+        from bilinc.core.trace import tombstone_payload
+
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch(
+                "SELECT id, payload FROM trace_events WHERE kind = 'recall' "
+                "AND payload->'results' @> jsonb_build_array(jsonb_build_object('key', $1::text))",
+                key,
+            )
+            changed = 0
+            for record in records:
+                payload = record["payload"]
+                updated, hit = tombstone_payload(json.loads(payload) if isinstance(payload, str) else payload, key)
+                if hit:
+                    await conn.execute(
+                        "UPDATE trace_events SET payload = $2::jsonb WHERE id = $1", record["id"], json.dumps(updated, sort_keys=True)
+                    )
+                    changed += 1
+        return changed
 
     async def delete_claims_for_memory_key(self, memory_key: str) -> int:
         if not self._initialized:
