@@ -7,7 +7,8 @@ so a slow or locked store never delays recall, and a failed write is logged and 
 Seals (spec 5.2): written rows are sealed into the `memory_events` hash chain as one `trace_seal`
 event, 500 rows or 60 s after the first unsealed write, and once more when a store closes.
 Sealing runs in background tasks under a per-store lock and never fails or delays a recall; a
-failed seal is counted in `seal_failure_total` and retried, the rows simply stay unsealed.
+failed seal is counted in `seal_failure_total` and retried, the rows simply stay unsealed. A round
+skipped because another worker holds the Postgres seal lock re-arms the timer the same way.
 """
 
 from __future__ import annotations
@@ -26,19 +27,19 @@ logger = logging.getLogger(__name__)
 SEAL_LIMIT = 5000
 
 
-async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int]:
-    """Seal one batch. On Postgres this runs under a per-schema advisory lock, so two workers never seal at once.
+async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int, bool]:
+    """Seal one batch; returns (seal id, row count, skipped). On Postgres this runs under a per-schema advisory lock, so two workers never seal at once.
 
     A worker that cannot take the lock skips the round: its rows stay unsealed and join the next seal
     (this process's, or another worker's). Stores without `trace_seal_guard` (SQLite) are single-writer.
     """
     guard = getattr(backend, "trace_seal_guard", None)
     if guard is None:
-        return await _seal_batch_locked(backend, limit)
+        return (*await _seal_batch_locked(backend, limit), False)
     async with guard() as acquired:
         if not acquired:
-            return None, 0
-        return await _seal_batch_locked(backend, limit)
+            return None, 0, True
+        return (*await _seal_batch_locked(backend, limit), False)
 
 
 async def _seal_batch_locked(backend: Any, limit: int) -> tuple[str | None, int]:
@@ -80,7 +81,7 @@ async def seal_pending(backend: Any, *, limit: int = SEAL_LIMIT) -> str | None:
     Returns the seal's memory event id, or None when nothing was unsealed (no empty seal is written).
     Callers that can race (the recorder) serialize on a per-store lock.
     """
-    seal_id, _ = await _seal_batch(backend, limit)
+    seal_id, _, _ = await _seal_batch(backend, limit)
     return seal_id
 
 
@@ -213,8 +214,13 @@ class TraceRecorder:
             seal_id: str | None = None
             try:
                 for _ in range(20):  # a backlog larger than SEAL_LIMIT takes several seals
-                    sealed_id, count = await _seal_batch(state.backend, SEAL_LIMIT)
+                    sealed_id, count, skipped = await _seal_batch(state.backend, SEAL_LIMIT)
                     seal_id = sealed_id or seal_id
+                    if skipped:
+                        # Another worker holds the seal lock. The rows stay unsealed; without a timer they
+                        # would wait for the next write, which may never come, so look again in one interval.
+                        self._arm(state)
+                        break
                     if count < SEAL_LIMIT:
                         break
             except Exception:

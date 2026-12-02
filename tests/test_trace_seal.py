@@ -459,3 +459,46 @@ async def test_postgres_two_workers_sealing_at_once_write_one_seal():
             await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
         await first.close()
         await second.close()
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_seal_round_re_arms_the_timer_and_the_next_round_seals(tmp_path):
+    from contextlib import asynccontextmanager
+
+    real = await backend_at(tmp_path)
+    holder = {"locked": True}
+
+    class Guarded:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def trace_seal_guard(self):
+            @asynccontextmanager
+            async def guard():
+                yield not holder["locked"]
+
+            return guard()
+
+    guarded = Guarded()
+    sleep = ManualSleep()
+    recorder = TraceRecorder(seal_interval=60, seal_batch=500, sleep=sleep)
+    recorder.record(guarded, row(1.0))
+    await recorder.drain()
+    await asyncio.sleep(0)
+    assert sleep.calls == 1
+
+    sleep.fire()  # 60 s up: the lock is held elsewhere, so the round is skipped
+    await asyncio.sleep(0)
+    await recorder.drain()
+    await asyncio.sleep(0)
+    assert len(await real.list_trace_events(unsealed_only=True)) == 1
+    assert recorder.seal_failure_total == 0
+    assert sleep.calls == 2  # the timer was re-armed, not dropped
+
+    holder["locked"] = False
+    sleep.fire()  # the next 60 s: the lock is free
+    await asyncio.sleep(0)
+    await recorder.drain()
+    assert await real.list_trace_events(unsealed_only=True) == []
+    assert len(await seals_of(real)) == 1
+    await recorder.close()
