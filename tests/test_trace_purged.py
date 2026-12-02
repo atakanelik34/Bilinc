@@ -712,6 +712,7 @@ async def test_a_503_purge_then_an_immediate_recommit_is_finished_by_the_next_se
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     salt = backend.trace_salt
     recorder = manager.trace_recorder
+    recorder.purge_sweep_grace = 0.0  # this test is about the sweep itself, not its grace window
     pre_seal = await recorder.seal(backend)  # the pre-purge rows are SEALED and still name the key
     assert any(names_key(r) for r in await backend.list_trace_events(sealed_by=pre_seal))
     real = backend.tombstone_trace_digest
@@ -762,7 +763,7 @@ async def ledger_full(kind, backend):
 async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_round(kind, tmp_path):
     backend = await open_backend(kind, tmp_path)
     salt = backend.trace_salt
-    sealer = TraceRecorder(seal_interval=3600)
+    sealer = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
     await backend.append_trace_events(
         [
             recall_row(backend, at=1.0),
@@ -774,7 +775,7 @@ async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_roun
     assert KEY in await stored_text(kind, backend)
 
     other = await second_instance(kind, backend)  # the restarted process
-    fresh = TraceRecorder(seal_interval=3600)
+    fresh = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
     await fresh.seal(other)
 
     assert KEY not in await stored_text(kind, backend)
@@ -792,7 +793,7 @@ async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_roun
 async def test_a_failed_sweep_item_is_counted_and_retried_in_the_next_round(kind, tmp_path, monkeypatch):
     backend = await open_backend(kind, tmp_path)
     salt = backend.trace_salt
-    recorder = TraceRecorder(seal_interval=3600)
+    recorder = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
     await backend.append_trace_event(recall_row(backend, at=1.0))
     await backend.mark_trace_purged(KEY)
     real = backend.tombstone_trace_digest
@@ -824,7 +825,7 @@ async def test_one_sweep_round_takes_at_most_a_bounded_number_of_ledger_rows(kin
     from bilinc.cloud import trace_log
 
     backend = await open_backend(kind, tmp_path)
-    recorder = TraceRecorder(seal_interval=3600)
+    recorder = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
     count = trace_log.PURGE_SWEEP_LIMIT + 5
     for index in range(count):
         await backend.mark_trace_purged(f"key-{index}")
@@ -860,13 +861,14 @@ async def test_finish_purge_spends_one_deadline_on_the_drain_and_the_lane(kind, 
         return await real(sem, timeout)
 
     monkeypatch.setattr(trace_log, "_acquire", spy)
+    monkeypatch.setattr(trace_log, "FINISH_PURGE_LANE_MIN_WAIT", 0.05)
     started = time.monotonic()
 
     with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
         await recorder.finish_purge(backend, KEY, timeout=0.3)
 
-    assert time.monotonic() - started < 0.5  # one budget, not a drain budget plus a lane budget
-    assert waited and waited[0] < 0.1  # the drain spent the budget, so almost nothing is left for the lane
+    assert time.monotonic() - started < 0.5  # one budget plus the small guaranteed lane wait, not two budgets
+    assert waited and waited[0] == pytest.approx(0.05)  # the drain spent the budget: only the guaranteed minimum is left
     lane.release()
     await recorder.close()
     await close_backend(kind, backend)
@@ -925,7 +927,7 @@ async def test_opening_a_store_with_a_pending_purge_starts_the_sweep_without_any
     async def at_once(_seconds):
         await asyncio.sleep(0)
 
-    restarted = TraceRecorder(seal_interval=3600, sleep=at_once)
+    restarted = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0, sleep=at_once)
     await restarted.attach(backend)  # the store is opened; nothing is ever written to it
     for _ in range(200):
         if (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is not None:
@@ -951,7 +953,7 @@ async def test_the_sweep_carries_on_until_more_than_one_rounds_worth_of_pending_
     async def at_once(_seconds):
         await asyncio.sleep(0)
 
-    restarted = TraceRecorder(seal_interval=3600, sleep=at_once)
+    restarted = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0, sleep=at_once)
     await restarted.attach(backend)
     for _ in range(300):
         if not await backend.trace_purge_rows(pending_only=True, limit=1):
@@ -1332,3 +1334,79 @@ async def test_settling_a_failed_purge_restores_only_when_nothing_was_removed(ki
     [(_, purged_at, rewritten_at)] = await purged_rows(kind, backend)
     assert purged_at == mark.purged_at and rewritten_at is None
     await manager.close()
+
+
+class FakeClock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+async def only_row(backend):
+    [row] = await backend.list_trace_events()
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_sweep_leaves_a_ledger_row_alone_until_its_purge_cannot_be_in_flight_any_more(kind, tmp_path):
+    from bilinc.cloud.trace_log import TRACE_PURGE_SWEEP_GRACE
+
+    backend = await open_backend(kind, tmp_path)
+    clock = FakeClock(time.time())
+    recorder = TraceRecorder(seal_interval=3600, clock=clock)
+    row = recall_row(backend)
+    await backend.append_trace_events([row])
+    await recorder.seal(backend)  # sealed already: only the sweep can touch it from here
+    mark = await recorder.mark_purge(backend, KEY)  # a purge whose request is in flight
+
+    clock.now = mark.purged_at + 1
+    assert await recorder._sweep_purges(backend) is True  # still pending, and says so (the next round looks again)
+    assert names_key(await only_row(backend))  # a seal round in that window did not tombstone the live key's row
+
+    await recorder.restore_purge(backend, mark)  # the purge failed with the key alive: undone
+    clock.now = mark.purged_at + TRACE_PURGE_SWEEP_GRACE + 1
+    assert await recorder._sweep_purges(backend) is False
+    assert names_key(await only_row(backend))  # nothing left in the ledger: the key's history stays
+
+    mark = await recorder.mark_purge(backend, KEY)  # a purge that really happened
+    clock.now = mark.purged_at + TRACE_PURGE_SWEEP_GRACE + 1
+    await recorder._sweep_purges(backend)
+    assert not names_key(await only_row(backend))
+    assert (await cleaned_at_of(kind, backend))[mark.digest] is not None
+    await recorder.close()
+    await close_backend(kind, backend)
+
+
+def test_the_sweep_grace_is_longer_than_the_purge_request_deadline():
+    from bilinc.cloud import trace_log
+
+    assert trace_log.TRACE_PURGE_SWEEP_GRACE > 2 * trace_log.PURGE_REQUEST_DEADLINE
+    assert trace_log.PURGE_REQUEST_DEADLINE > trace_log.DRAIN_TIMEOUT
+    assert trace_log.TraceRecorder().purge_sweep_grace == trace_log.TRACE_PURGE_SWEEP_GRACE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_drain_that_used_the_whole_budget_still_gets_a_tombstone_attempt_on_a_free_lane(kind, tmp_path, monkeypatch):
+    backend = await open_backend(kind, tmp_path)
+    recorder = TraceRecorder(seal_interval=3600)
+    await backend.append_trace_events([recall_row(backend)])
+    await recorder.mark_purge(backend, KEY)
+
+    async def slow_drain(*args, timeout=None, **kwargs):
+        await asyncio.sleep(timeout or 0)  # spends the whole budget and gives up
+        return False
+
+    real_drain = recorder.drain
+    monkeypatch.setattr(recorder, "drain", slow_drain)
+    with pytest.raises(ValueError, match="trace_cleanup_incomplete"):
+        await recorder.finish_purge(backend, KEY, timeout=0.05)
+    monkeypatch.setattr(recorder, "drain", real_drain)  # the real one again for close()
+
+    assert not names_key(await only_row(backend))  # the lane was free: the rows were tombstoned in this very call
+    assert (await cleaned_at_of(kind, backend))[key_digest(backend.trace_salt, KEY)] is not None
+    await recorder.close()
+    await close_backend(kind, backend)

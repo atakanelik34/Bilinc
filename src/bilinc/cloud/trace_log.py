@@ -32,6 +32,7 @@ import asyncio
 import collections
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -81,6 +82,16 @@ LEDGER_METHODS = (
 )
 #: Unfinished ledger rows (`cleaned_at` NULL) one seal round finishes before it seals.
 PURGE_SWEEP_LIMIT = 20
+#: Longest a purge request is assumed to stay in flight, from `mark_purge` to its failed-purge restore (the drain budget
+#: plus the removal of the audit rows and snapshots, with a wide margin for a large project).
+PURGE_REQUEST_DEADLINE = 60.0
+#: A ledger row is only finished by the background sweep once its `purged_at` is older than this. Until then its purge
+#: may still be in flight and fail with the key alive, which `restore_purge` undoes: a sweep that tombstoned a live
+#: key's rows in that window could not be taken back. Twice the request deadline, plus the drain budget.
+TRACE_PURGE_SWEEP_GRACE = 2 * PURGE_REQUEST_DEADLINE + DRAIN_TIMEOUT
+#: The lane wait `finish_purge` always gets, even when the drain used up the whole budget: a drain that timed out
+#: must still be followed by a tombstone attempt in the same call (bounded, so a busy lane cannot hold the request).
+FINISH_PURGE_LANE_MIN_WAIT = 2.0
 
 
 async def _seal_batch(backend: Any, limit: int) -> tuple[str | None, int, bool]:
@@ -496,6 +507,8 @@ class TraceRecorder:
         max_queue: int = MAX_QUEUE,
         max_total: int = MAX_QUEUE_TOTAL,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        clock: Callable[[], float] = time.time,
+        purge_sweep_grace: float = TRACE_PURGE_SWEEP_GRACE,
     ) -> None:
         self.seal_interval = seal_interval
         self.seal_batch = seal_batch
@@ -504,6 +517,10 @@ class TraceRecorder:
         #: Rows waiting in every store's queue right now (the process-wide count `max_total` caps).
         self._queued = 0
         self._sleep = sleep  # injected by tests so no real 60 s wait is needed
+        #: Wall clock the purge sweep measures a ledger row's age with (the ledger's `purged_at` is wall time); tests inject one.
+        self._clock = clock
+        #: How old a ledger row must be before the sweep finishes it (see `TRACE_PURGE_SWEEP_GRACE`).
+        self.purge_sweep_grace = purge_sweep_grace
         #: Seal attempts that raised; their rows stay unsealed and join the next batch.
         self.seal_failure_total = 0
         #: Ledger rows the purge sweep could not finish (the row stays pending and is retried in the next seal round).
@@ -615,7 +632,8 @@ class TraceRecorder:
     async def finish_purge(self, backend: Any, key: str, *, timeout: float = DRAIN_TIMEOUT) -> int:
         """Drain the queue, then tombstone every stored row naming `key` under the trace lane.
 
-        `timeout` is one budget for the drain and the wait for the lane together. Returns how many rows were
+        `timeout` is one budget for the drain and the wait for the lane together (the lane always gets at least
+        `FINISH_PURGE_LANE_MIN_WAIT`, so a drain that timed out is still followed by a tombstone attempt). Returns how many rows were
         rewritten. The tombstone runs while this store's lane is held, so no batch of this
         process is mid-insert, and it stamps the ledger row's `cleaned_at` when it is done. If the drain or the lane
         runs out of time, or the tombstone raises, this raises `trace_cleanup_incomplete` (retryable): the ledger
@@ -632,7 +650,8 @@ class TraceRecorder:
         deadline = loop.time() + max(0.0, timeout)  # one budget for the drain and the lane together
         drained = await self.drain(backend, timeout=max(0.0, deadline - loop.time()))
         state = self._state(backend)
-        held = await _acquire(state.sem, max(0.0, deadline - loop.time()))
+        # A drain that used the whole budget still leaves the lane a short, bounded wait, so the tombstone is attempted.
+        held = await _acquire(state.sem, max(FINISH_PURGE_LANE_MIN_WAIT, deadline - loop.time()))
         rows = 0
         failed = not held
         try:
@@ -801,7 +820,9 @@ class TraceRecorder:
 
         Runs at the start of a seal round, so it holds the same trace lane and seal lock as the seal (on Postgres the
         per-schema advisory lock too; a worker that cannot take it skips, and the holder sweeps). Each row is
-        tombstoned with `before = rewritten_at` (no bound while it is NULL) and then stamped `cleaned_at`. A row that
+        tombstoned with `before = rewritten_at` (no bound while it is NULL) and then stamped `cleaned_at`. Only rows
+        whose `purged_at` is older than `purge_sweep_grace` are finished: a purge still in flight may fail with the key
+        alive and undo its mark (`restore_purge`), and tombstoned rows cannot be given their name back. A row that
         fails is counted in `purge_sweep_failure_total` and stays pending for the next round; nothing here raises.
         Returns whether ledger rows are still pending afterwards (a backlog larger than one round, a failed item),
         so the caller arms another round instead of waiting for a write that may never come.
@@ -822,7 +843,12 @@ class TraceRecorder:
 
     async def _sweep_pending(self, backend: Any) -> bool:
         rows = await backend.trace_purge_rows(pending_only=True, limit=PURGE_SWEEP_LIMIT)
+        # Oldest purge first, so the rows still inside the grace window (their purge request may be in flight and may
+        # yet be restored) come last; they stay pending and are looked at again once they are old enough.
+        cutoff = self._clock() - self.purge_sweep_grace
         for row in rows:
+            if not (row["purged_at"] <= cutoff):
+                continue
             try:
                 await _finish_ledger_row(backend, row)
             except Exception as error:
