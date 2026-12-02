@@ -43,6 +43,12 @@ bilinc quicktest    # one hosted commit, one recall and a status check
 
 Every write records where it came from and returns a version you can pass back, so a change is refused if the memory moved since you read it. Forget requires a reason and revise accepts one. In the remote connector, recall shows when each memory was last confirmed and marks entries past their review window as possibly outdated; nothing is hidden or deleted by that check.
 
+## Benchmark
+
+On [DolphinBench](https://dolphinbench.ai/leaderboard), Mem0's open benchmark for agent memory, the Hermes agent with GPT 5.6 Luna and Bilinc as its memory passed **443 of 600 tasks (73.8%)** for $55.61. On the published leaderboard (read 25 November 2026) the best memory system on the same harness and model was Mem0 with 424 of 600 (70.7%) for $96.21; with no external memory the same setup passed 394.
+
+Method, per-persona results and the full table: [bilinc.space/benchmark](https://bilinc.space/benchmark?utm_source=github&utm_medium=readme&utm_campaign=bilinc). Grade files and a verify script: [ReARCLabs/bilinc-dolphinbench-results](https://github.com/ReARCLabs/bilinc-dolphinbench-results), archived as [doi:10.5281/zenodo.24525418](https://doi.org/10.5281/zenodo.24525418).
+
 ## Similar is not the same as current
 
 <p align="center"><img src="https://raw.githubusercontent.com/ReARCLabs/bilinc/9774f8a97fb16b16cea10b974e9179e6f41df826/docs/assets/similar-vs-current.png" alt="Search over saved text returns three similar answers to 'where do we deploy?' and cannot say which is current. Bilinc recall returns the key deploy.target with value production, who wrote it, why and when it was confirmed, with its history from v1 staging to v2 production." width="100%"></p>
