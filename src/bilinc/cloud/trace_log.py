@@ -9,7 +9,7 @@ counted, so that id may point at nothing; `trace_drop_total` is the measure of h
 
 Trace inserts and seals share a per-store semaphore of one, so trace work holds at most one pool connection
 while a seal runs (its lock connection plus one more for the ledger append and stamps) and never more than
-that; the project pool has four, so recalls always have connections left.
+that; the project pool has five (a running mutation holds one of them for its project lock), so recalls always have connections left.
 
 Seals (spec 5.2): written rows are sealed into the `memory_events` hash chain as one `trace_seal`
 event, 500 rows or 60 s after the first unsealed write, and once more when a store closes.
@@ -24,15 +24,21 @@ row of the table stays once a purge has happened (the one case it goes is the un
 the key still alive, see `restore_purge`): writing the key again only stamps `rewritten_at`, and a row naming the key
 is scrubbed when `rewritten_at` is NULL or the row is older than it (`ledger_scrubs`), so a straggler built before the key came
 back is still scrubbed while rows built after it keep the name. A new purge of the key clears the stamp again.
+
+One invariant keeps the purge flow simple: a purge's whole sequence and every other durable mutation of the same project
+are mutually exclusive (the runtime's per-project lock, and on Postgres an advisory lock shared by every worker), and
+the background sweep finishes a ledger row only while it holds that exclusion in try mode (`_sweep_purges`, through the
+guard the runtime registers in `attach`). So nothing can re-create a key mid-purge, and the sweep can neither overtake a
+purge in flight nor race the undo of one.
 """
 
 from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import json
 import logging
-import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -82,13 +88,6 @@ LEDGER_METHODS = (
 )
 #: Unfinished ledger rows (`cleaned_at` NULL) one seal round finishes before it seals.
 PURGE_SWEEP_LIMIT = 20
-#: Longest a purge request is assumed to stay in flight, from `mark_purge` to its failed-purge restore (the drain budget
-#: plus the removal of the audit rows and snapshots, with a wide margin for a large project).
-PURGE_REQUEST_DEADLINE = 60.0
-#: A ledger row is only finished by the background sweep once its `purged_at` is older than this. Until then its purge
-#: may still be in flight and fail with the key alive, which `restore_purge` undoes: a sweep that tombstoned a live
-#: key's rows in that window could not be taken back. Twice the request deadline, plus the drain budget.
-TRACE_PURGE_SWEEP_GRACE = 2 * PURGE_REQUEST_DEADLINE + DRAIN_TIMEOUT
 #: The lane wait `finish_purge` always gets, even when the drain used up the whole budget: a drain that timed out
 #: must still be followed by a tombstone attempt in the same call (bounded, so a busy lane cannot hold the request).
 FINISH_PURGE_LANE_MIN_WAIT = 2.0
@@ -507,8 +506,6 @@ class TraceRecorder:
         max_queue: int = MAX_QUEUE,
         max_total: int = MAX_QUEUE_TOTAL,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
-        clock: Callable[[], float] = time.time,
-        purge_sweep_grace: float = TRACE_PURGE_SWEEP_GRACE,
     ) -> None:
         self.seal_interval = seal_interval
         self.seal_batch = seal_batch
@@ -517,10 +514,9 @@ class TraceRecorder:
         #: Rows waiting in every store's queue right now (the process-wide count `max_total` caps).
         self._queued = 0
         self._sleep = sleep  # injected by tests so no real 60 s wait is needed
-        #: Wall clock the purge sweep measures a ledger row's age with (the ledger's `purged_at` is wall time); tests inject one.
-        self._clock = clock
-        #: How old a ledger row must be before the sweep finishes it (see `TRACE_PURGE_SWEEP_GRACE`).
-        self.purge_sweep_grace = purge_sweep_grace
+        #: Per store, the try-guard of the project's mutation exclusion (see `attach`): `(backend, guard)`, the backend
+        #: kept so its id cannot be reused while the entry lives.
+        self._exclusions: dict[int, tuple[Any, Callable[[], Any]]] = {}
         #: Seal attempts that raised; their rows stay unsealed and join the next batch.
         self.seal_failure_total = 0
         #: Ledger rows the purge sweep could not finish (the row stays pending and is retried in the next seal round).
@@ -792,9 +788,11 @@ class TraceRecorder:
             state.unsealed = 0
             seal_id: str | None = None
             try:
+                # Finish unfinished purges first (never raises). It takes the project's mutation exclusion before the
+                # trace lane, the same order a purge uses, and gives both back before the seal below takes the lane.
+                if await self._sweep_purges(state.backend):
+                    self._arm(state)  # some are left (a full round, a failed item, or a mutation running): look again in one interval
                 async with state.sem:  # the writer waits its turn; recalls never touch this
-                    if await self._sweep_purges(state.backend):  # finish unfinished purges first (never raises)
-                        self._arm(state)  # some are left (a full round, or a failed item): look again in one interval
                     for _ in range(20):  # a backlog larger than SEAL_LIMIT takes several seals
                         sealed_id, count, skipped = await _seal_batch(state.backend, SEAL_LIMIT)
                         seal_id = sealed_id or seal_id
@@ -818,50 +816,73 @@ class TraceRecorder:
     async def _sweep_purges(self, backend: Any) -> bool:
         """Finish the purges whose tombstone never completed: up to PURGE_SWEEP_LIMIT ledger rows with `cleaned_at` NULL.
 
-        Runs at the start of a seal round, so it holds the same trace lane and seal lock as the seal (on Postgres the
-        per-schema advisory lock too; a worker that cannot take it skips, and the holder sweeps). Each row is
-        tombstoned with `before = rewritten_at` (no bound while it is NULL) and then stamped `cleaned_at`. Only rows
-        whose `purged_at` is older than `purge_sweep_grace` are finished: a purge still in flight may fail with the key
-        alive and undo its mark (`restore_purge`), and tombstoned rows cannot be given their name back. A row that
-        fails is counted in `purge_sweep_failure_total` and stays pending for the next round; nothing here raises.
-        Returns whether ledger rows are still pending afterwards (a backlog larger than one round, a failed item),
-        so the caller arms another round instead of waiting for a write that may never come.
+        Runs at the start of a seal round, and only while it holds the project's mutation exclusion in try mode (the
+        guard the runtime registered in `attach`): when a mutation of the project is running, in this process or
+        on Postgres in another worker, the round is skipped (this returns True, so the caller arms another round).
+        That is the invariant that keeps the sweep from overtaking a purge in flight: a purge holds the same exclusion
+        from its ledger mark to its end, so a ledger row it has marked is never finished, or its undo (`restore_purge`)
+        raced, by the sweep. Under the exclusion it takes the trace lane and, on Postgres, the per-schema seal lock (a
+        worker that cannot take it skips, and the holder sweeps). Each row is tombstoned with `before = rewritten_at`
+        (no bound while it is NULL) and then stamped `cleaned_at`. A row that fails is counted in
+        `purge_sweep_failure_total` and stays pending for the next round; nothing here raises. Returns whether ledger
+        rows are still pending afterwards (a backlog larger than one round, a failed item, a skipped round), so the
+        caller arms another round instead of waiting for a write that may never come. A store with no registered
+        guard (a recorder used without the runtime) has no mutations to exclude.
         """
         if any(getattr(backend, name, None) is None for name in LEDGER_METHODS):
             return False
         if not isinstance(getattr(backend, "trace_salt", None), bytes):
             return False  # no pepper, or one that does not match the stored digests: nothing can be tombstoned (quietly)
-        guard = getattr(backend, "trace_seal_guard", None)
+        state = self._state(backend)
         try:
-            if guard is None:
-                return await self._sweep_pending(backend)
-            async with guard() as acquired:
-                return await self._sweep_pending(backend) if acquired else False
+            if not await backend.trace_purge_rows(pending_only=True, limit=1):
+                return False
+            async with self._project_exclusion(backend) as held:
+                if not held:
+                    return True
+                async with state.sem:
+                    guard = getattr(backend, "trace_seal_guard", None)
+                    if guard is None:
+                        return await self._sweep_pending(backend)
+                    async with guard() as acquired:
+                        return await self._sweep_pending(backend) if acquired else False
         except Exception as error:
             self._count_sweep_failure(error)
             return True
 
+    @contextlib.asynccontextmanager
+    async def _project_exclusion(self, backend: Any):
+        """The project's mutation exclusion in try mode: yields whether it is held (always True without a registered guard)."""
+        entry = self._exclusions.get(id(backend))
+        if entry is None or entry[0] is not backend:
+            yield True
+            return
+        async with entry[1]() as held:
+            yield bool(held)
+
     async def _sweep_pending(self, backend: Any) -> bool:
         rows = await backend.trace_purge_rows(pending_only=True, limit=PURGE_SWEEP_LIMIT)
-        # Oldest purge first, so the rows still inside the grace window (their purge request may be in flight and may
-        # yet be restored) come last; they stay pending and are looked at again once they are old enough.
-        cutoff = self._clock() - self.purge_sweep_grace
         for row in rows:
-            if not (row["purged_at"] <= cutoff):
-                continue
             try:
                 await _finish_ledger_row(backend, row)
             except Exception as error:
                 self._count_sweep_failure(error)
         return bool(rows) and bool(await backend.trace_purge_rows(pending_only=True, limit=1))
 
-    async def attach(self, backend: Any) -> None:
+    async def attach(self, backend: Any, *, exclusion: Callable[[], Any] | None = None) -> None:
         """Called when a store is opened: if it has purges whose tombstone never finished (a restart, a lost worker),
         arm a seal round, whose sweep finishes them even if no row is ever written to this project again.
+
+        `exclusion` is the runtime's try-guard for this project's durable mutations: a callable returning an async
+        context manager that yields whether the exclusion is held, without waiting (see `_sweep_purges`). It is
+        registered first, whatever the store holds, and dropped when the store is released. The recorder never imports
+        the runtime, so this callback is the only link between them.
 
         Cheap (one ledger read), skips a store without a trace log, ledger or pepper, creates no per-store state when
         nothing is pending, and never raises: it must not fail opening a project.
         """
+        if exclusion is not None:
+            self._exclusions[id(backend)] = (backend, exclusion)
         try:
             if (
                 not hasattr(backend, "append_trace_event")
@@ -936,6 +957,9 @@ class TraceRecorder:
             timer, state.timer = state.timer, None  # a failed final seal re-armed; the store is going away
             if self._seals.get(id(backend)) is state:
                 del self._seals[id(backend)]
+            entry = self._exclusions.get(id(backend))
+            if entry is not None and entry[0] is backend:
+                del self._exclusions[id(backend)]
             if timer is not None:
                 timer.cancel()
                 await asyncio.gather(timer, return_exceptions=True)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import inspect
 import json
@@ -128,25 +129,46 @@ def _leased_plane(
 
 
 def _serialized_project_mutation(
-    method: Callable[..., Awaitable[Any]],
-) -> Callable[..., Awaitable[Any]]:
-    """Serialize durable mutations per project without blocking other tenants."""
+    method: Callable[..., Awaitable[Any]] | None = None,
+    *,
+    cross_process: bool = True,
+) -> Any:
+    """Serialize durable mutations per project without blocking other tenants.
 
-    @wraps(method)
-    async def wrapped(
-        self: ProjectRuntimeManager,
-        project_id: str,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        lock = await self._project_mutation_lock(project_id)
-        async with lock:
-            result = await method(self, project_id, *args, **kwargs)
-        if self._indexer is not None:
-            self._indexer.nudge()
-        return result
+    Two layers, taken in this order: the project's asyncio lock (this process), then, on a backend that offers
+    `project_mutation_guard()` (Postgres), its cross-process lock, so several workers on one database are serialized
+    too. Together they make every durable mutation of a project, and a purge's whole sequence, mutually exclusive; the
+    background purge sweep takes the same exclusion in try mode (`_sweep_exclusion`). The cross-process layer waits at
+    most 30 s and then raises the retryable `audit_store_unavailable`. Only the methods themselves run under it: their
+    inner writes (plane, audit, ledger) are not decorated and never ask for the lock again.
 
-    return wrapped
+    `cross_process=False` is for `purge_project`, which drops the project's schema and closes its pool: there is no
+    store left to hold a lock on, and no plane may be opened for it.
+    """
+
+    def decorate(inner: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        @wraps(inner)
+        async def wrapped(
+            self: ProjectRuntimeManager,
+            project_id: str,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            lock = await self._project_mutation_lock(project_id)
+            async with lock:
+                guard = await self._cross_process_guard(project_id) if cross_process else None
+                if guard is None:
+                    result = await inner(self, project_id, *args, **kwargs)
+                else:
+                    async with guard():
+                        result = await inner(self, project_id, *args, **kwargs)
+            if self._indexer is not None:
+                self._indexer.nudge()
+            return result
+
+        return wrapped
+
+    return decorate if method is None else decorate(method)
 
 
 def _scan_write(
@@ -159,8 +181,8 @@ def _scan_write(
 ) -> ScanResult:
     """Reject provider-shaped secrets and redact credential fields before anything is stored.
 
-    It runs before the project plane is loaded, so a rejected write costs no
-    storage work. Logs name the rule and field, never the value.
+    It runs before the write touches storage (on Postgres the mutation wrapper has opened the plane already, for the
+    cross-process lock), so a rejected write stores nothing. Logs name the rule and field, never the value.
     """
     if not scanning_enabled():
         return ScanResult(value=value, metadata=metadata, reason=reason)
@@ -772,7 +794,8 @@ class ProjectRuntimeManager:
             plane.query_encoder = query_encoder
             if getattr(plane.backend, "trace_pepper_mismatch", False):
                 self.trace_pepper_mismatch_projects.add(normalized)
-            await self.trace_recorder.attach(plane.backend)  # a purge a restart left unfinished is swept without a write
+            # A purge a restart left unfinished is swept without a write; the sweep runs under the mutation exclusion.
+            await self.trace_recorder.attach(plane.backend, exclusion=self._sweep_exclusion(normalized, plane.backend))
 
             self._planes[normalized] = plane
             self._last_used.setdefault(normalized, self._clock())
@@ -966,6 +989,42 @@ class ProjectRuntimeManager:
         normalized = self.normalize_project_id(project_id)
         async with self._lock:
             return self._mutation_locks.setdefault(normalized, asyncio.Lock())
+
+    async def _cross_process_guard(self, project_id: str) -> Callable[[], Any] | None:
+        """The backend's cross-process mutation guard, or None (SQLite: one process, the asyncio lock is enough).
+
+        On Postgres this opens the project's plane (every mutation does that straight away anyway), which is why a
+        write that is refused for its content costs a plane open there before the refusal.
+        """
+        normalized = self.normalize_project_id(project_id)
+        plane = self._planes.get(normalized)
+        if plane is None and os.getenv("BILINC_STORAGE_BACKEND", "sqlite").lower() == "postgres":
+            plane = await self.get_plane(normalized)
+        return getattr(getattr(plane, "backend", None), "project_mutation_guard", None)
+
+    def _sweep_exclusion(self, normalized: str, backend: Any) -> Callable[[], Any]:
+        """The purge sweep's way into the project's mutation exclusion, in try mode (registered with the recorder at attach).
+
+        Returns a callable giving an async context manager that yields True when this caller now holds the exclusion
+        (the project's asyncio lock, and on Postgres the advisory lock too) and False, without waiting, when a mutation
+        of the project is running here or in another worker.
+        """
+
+        @contextlib.asynccontextmanager
+        async def exclusion():
+            lock = self._mutation_locks.setdefault(normalized, asyncio.Lock())
+            if lock.locked():
+                yield False
+                return
+            async with lock:
+                try_guard = getattr(backend, "project_mutation_try_guard", None)
+                if try_guard is None:
+                    yield True
+                else:
+                    async with try_guard() as held:
+                        yield held
+
+        return exclusion
 
     @_leased_plane
     @_serialized_project_mutation
@@ -2029,7 +2088,7 @@ class ProjectRuntimeManager:
         return {"audit_rows": audit_rows, "events": events, "snapshots": snapshots}
 
     @_leased_plane
-    @_serialized_project_mutation
+    @_serialized_project_mutation(cross_process=False)
     async def purge_project(self, project_id: str, *, dry_run: bool = False) -> dict[str, Any]:
         """Delete everything the runtime holds for a project: its schema or database, snapshots and files.
 

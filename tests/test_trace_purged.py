@@ -712,7 +712,6 @@ async def test_a_503_purge_then_an_immediate_recommit_is_finished_by_the_next_se
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     salt = backend.trace_salt
     recorder = manager.trace_recorder
-    recorder.purge_sweep_grace = 0.0  # this test is about the sweep itself, not its grace window
     pre_seal = await recorder.seal(backend)  # the pre-purge rows are SEALED and still name the key
     assert any(names_key(r) for r in await backend.list_trace_events(sealed_by=pre_seal))
     real = backend.tombstone_trace_digest
@@ -763,7 +762,7 @@ async def ledger_full(kind, backend):
 async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_round(kind, tmp_path):
     backend = await open_backend(kind, tmp_path)
     salt = backend.trace_salt
-    sealer = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
+    sealer = TraceRecorder(seal_interval=3600)
     await backend.append_trace_events(
         [
             recall_row(backend, at=1.0),
@@ -775,7 +774,7 @@ async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_roun
     assert KEY in await stored_text(kind, backend)
 
     other = await second_instance(kind, backend)  # the restarted process
-    fresh = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
+    fresh = TraceRecorder(seal_interval=3600)
     await fresh.seal(other)
 
     assert KEY not in await stored_text(kind, backend)
@@ -793,7 +792,7 @@ async def test_a_new_process_finishes_an_unfinished_purge_in_its_first_seal_roun
 async def test_a_failed_sweep_item_is_counted_and_retried_in_the_next_round(kind, tmp_path, monkeypatch):
     backend = await open_backend(kind, tmp_path)
     salt = backend.trace_salt
-    recorder = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
+    recorder = TraceRecorder(seal_interval=3600)
     await backend.append_trace_event(recall_row(backend, at=1.0))
     await backend.mark_trace_purged(KEY)
     real = backend.tombstone_trace_digest
@@ -825,7 +824,7 @@ async def test_one_sweep_round_takes_at_most_a_bounded_number_of_ledger_rows(kin
     from bilinc.cloud import trace_log
 
     backend = await open_backend(kind, tmp_path)
-    recorder = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0)
+    recorder = TraceRecorder(seal_interval=3600)
     count = trace_log.PURGE_SWEEP_LIMIT + 5
     for index in range(count):
         await backend.mark_trace_purged(f"key-{index}")
@@ -927,7 +926,7 @@ async def test_opening_a_store_with_a_pending_purge_starts_the_sweep_without_any
     async def at_once(_seconds):
         await asyncio.sleep(0)
 
-    restarted = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0, sleep=at_once)
+    restarted = TraceRecorder(seal_interval=3600, sleep=at_once)
     await restarted.attach(backend)  # the store is opened; nothing is ever written to it
     for _ in range(200):
         if (await cleaned_at_of(kind, backend))[key_digest(salt, KEY)] is not None:
@@ -953,7 +952,7 @@ async def test_the_sweep_carries_on_until_more_than_one_rounds_worth_of_pending_
     async def at_once(_seconds):
         await asyncio.sleep(0)
 
-    restarted = TraceRecorder(seal_interval=3600, purge_sweep_grace=0.0, sleep=at_once)
+    restarted = TraceRecorder(seal_interval=3600, sleep=at_once)
     await restarted.attach(backend)
     for _ in range(300):
         if not await backend.trace_purge_rows(pending_only=True, limit=1):
@@ -1024,30 +1023,6 @@ async def test_the_manager_arms_the_sweep_when_it_opens_a_project_with_a_pending
 
 
 # --- review round: the forget flow (race with a commit, retry after the evidence is gone, failed removal, counts) ---
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
-async def test_a_commit_on_another_worker_during_the_removal_does_not_leave_the_purge_events_name(kind, tmp_path, monkeypatch):
-    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
-    other = await second_instance(kind, backend)
-    real = plane.forget
-
-    async def racing(name):
-        await other.mark_trace_rewritten(name)  # another worker committed the key right after the purge was marked
-        return await real(name)
-
-    monkeypatch.setattr(plane, "forget", racing)
-
-    result = await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
-
-    assert KEY not in await stored_text(kind, backend)  # including the purge's own event, built after that commit
-    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
-    assert rewritten_at is None  # the purge is the last word again
-    assert result["purged"]["trace_events"] == 3
-    assert (await cleaned_at_of(kind, backend))[key_digest(backend.trace_salt, KEY)] is not None
-    await close_backend(kind, other, drop=False)
-    await manager.close()
 
 
 @pytest.mark.asyncio
@@ -1224,98 +1199,6 @@ async def test_a_row_naming_the_key_in_both_slots_is_counted_once(kind, tmp_path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", KINDS)
-async def test_a_key_created_again_after_the_removal_keeps_its_name_and_only_old_rows_are_tombstoned(kind, tmp_path, monkeypatch):
-    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
-    other = manager_for(kind, tmp_path, monkeypatch)  # another worker on the same project store
-    real = manager._purge_key
-
-    async def reborn(plane_, key, reason, files):
-        out = await real(plane_, key, reason, files)
-        # the other worker creates the key between the removal and the purge's ledger re-assert
-        await other.commit(project_id, key=KEY, value="a brand new note")
-        await other.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
-        await other.trace_recorder.drain()
-        return out
-
-    monkeypatch.setattr(manager, "_purge_key", reborn)
-    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
-    await manager.trace_recorder.drain(backend)
-
-    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
-    assert rewritten_at is not None  # the re-assert did not clear the stamp: the new life is not purged
-    rows = await backend.list_trace_events()
-    named = [r for r in rows if names_key(r)]
-    assert [(r["kind"], r["payload"].get("op")) for r in named] == [("write", "revise")]  # only the new life's row
-    assert not any(r["payload"].get("purged") for r in named)
-    assert (await cleaned_at_of(kind, backend))[key_digest(backend.trace_salt, KEY)] is not None
-    await other.close()
-    await manager.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
-async def test_a_key_created_again_without_a_stamp_gets_one_from_the_purge(kind, tmp_path, monkeypatch):
-    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
-    other = manager_for(kind, tmp_path, monkeypatch)
-    real = manager._purge_key
-
-    async def reborn(plane_, key, reason, files):
-        out = await real(plane_, key, reason, files)
-
-        async def lost_stamp(name):
-            return 0  # the other worker's best-effort ledger stamp is lost
-
-        other_backend = (await other.get_plane(project_id)).backend
-        monkeypatch.setattr(other_backend, "mark_trace_rewritten", lost_stamp)
-        await other.commit(project_id, key=KEY, value="a brand new note")
-        return out
-
-    monkeypatch.setattr(manager, "_purge_key", reborn)
-    await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
-
-    [(_, _, rewritten_at)] = await purged_rows(kind, backend)
-    assert rewritten_at is not None  # stamped by the purge itself, so rows built from now on keep the name
-    await manager.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
-    await manager.trace_recorder.drain(backend)
-    assert [r["payload"].get("op") for r in await backend.list_trace_events() if names_key(r)] == ["revise"]
-    await other.close()
-    await manager.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
-async def test_a_failed_purge_whose_key_was_created_again_keeps_the_ledger_and_the_sweep_spares_the_new_life(kind, tmp_path, monkeypatch):
-    manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
-    manager.trace_recorder.purge_sweep_grace = 0.0
-    other = manager_for(kind, tmp_path, monkeypatch)
-    real = manager._purge_key
-
-    async def reborn_then_fail(plane_, key, reason, files):
-        await real(plane_, key, reason, files)  # the removal happened ...
-        await other.commit(project_id, key=KEY, value="a brand new note")  # ... the key came back (another worker) ...
-        await other.revise(project_id, key=KEY, value="a brand new note, revised", trace=TRACE)
-        await other.trace_recorder.drain()
-        raise RuntimeError("store hiccup")  # ... and the purge call failed afterwards
-
-    monkeypatch.setattr(manager, "_purge_key", reborn_then_fail)
-    with pytest.raises(RuntimeError, match="store hiccup"):
-        await manager.forget(project_id, key=KEY, reason="erasure request", purge=True, trace=TRACE)
-    assert await backend.load(KEY) is not None
-    [(_, _, rewritten_at, cleaned_at)] = [tuple(r) for r in await ledger_full(kind, backend)]
-    assert rewritten_at is not None and cleaned_at is None  # the purge stays in force, stamped, still to be finished
-
-    await manager.trace_recorder.drain(backend)
-    await manager.trace_recorder.seal(backend)  # the sweep finishes the pre-purge rows
-
-    named = [r for r in await backend.list_trace_events() if names_key(r)]
-    assert [(r["kind"], r["payload"].get("op")) for r in named] == [("write", "revise")]
-    assert (await cleaned_at_of(kind, backend))[key_digest(backend.trace_salt, KEY)] is not None
-    await other.close()
-    await manager.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
 async def test_settling_a_failed_purge_restores_only_when_nothing_was_removed(kind, tmp_path, monkeypatch):
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     mark = await manager.trace_recorder.mark_purge(backend, KEY)
@@ -1336,56 +1219,9 @@ async def test_settling_a_failed_purge_restores_only_when_nothing_was_removed(ki
     await manager.close()
 
 
-class FakeClock:
-    def __init__(self, now):
-        self.now = now
-
-    def __call__(self):
-        return self.now
-
-
 async def only_row(backend):
     [row] = await backend.list_trace_events()
     return row
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("kind", KINDS)
-async def test_the_sweep_leaves_a_ledger_row_alone_until_its_purge_cannot_be_in_flight_any_more(kind, tmp_path):
-    from bilinc.cloud.trace_log import TRACE_PURGE_SWEEP_GRACE
-
-    backend = await open_backend(kind, tmp_path)
-    clock = FakeClock(time.time())
-    recorder = TraceRecorder(seal_interval=3600, clock=clock)
-    row = recall_row(backend)
-    await backend.append_trace_events([row])
-    await recorder.seal(backend)  # sealed already: only the sweep can touch it from here
-    mark = await recorder.mark_purge(backend, KEY)  # a purge whose request is in flight
-
-    clock.now = mark.purged_at + 1
-    assert await recorder._sweep_purges(backend) is True  # still pending, and says so (the next round looks again)
-    assert names_key(await only_row(backend))  # a seal round in that window did not tombstone the live key's row
-
-    await recorder.restore_purge(backend, mark)  # the purge failed with the key alive: undone
-    clock.now = mark.purged_at + TRACE_PURGE_SWEEP_GRACE + 1
-    assert await recorder._sweep_purges(backend) is False
-    assert names_key(await only_row(backend))  # nothing left in the ledger: the key's history stays
-
-    mark = await recorder.mark_purge(backend, KEY)  # a purge that really happened
-    clock.now = mark.purged_at + TRACE_PURGE_SWEEP_GRACE + 1
-    await recorder._sweep_purges(backend)
-    assert not names_key(await only_row(backend))
-    assert (await cleaned_at_of(kind, backend))[mark.digest] is not None
-    await recorder.close()
-    await close_backend(kind, backend)
-
-
-def test_the_sweep_grace_is_longer_than_the_purge_request_deadline():
-    from bilinc.cloud import trace_log
-
-    assert trace_log.TRACE_PURGE_SWEEP_GRACE > 2 * trace_log.PURGE_REQUEST_DEADLINE
-    assert trace_log.PURGE_REQUEST_DEADLINE > trace_log.DRAIN_TIMEOUT
-    assert trace_log.TraceRecorder().purge_sweep_grace == trace_log.TRACE_PURGE_SWEEP_GRACE
 
 
 @pytest.mark.asyncio

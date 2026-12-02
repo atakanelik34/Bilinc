@@ -14,6 +14,7 @@ Schema:
 - vector embedding: embedding (vector(384))
 """
 from __future__ import annotations
+import asyncio
 import json
 import re
 import time
@@ -249,7 +250,7 @@ class PostgresBackend(StorageBackend):
             self.pool = await asyncpg.create_pool(
                 dsn=self.dsn,
                 min_size=0,
-                max_size=4,
+                max_size=5,
                 max_inactive_connection_lifetime=60.0,
                 server_settings={"search_path": search_path_setting(self.schema)},
             )
@@ -1657,6 +1658,76 @@ class PostgresBackend(StorageBackend):
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 yield bool(await conn.fetchval(postgres_chain_lock.trace_seal_try_lock_sql()))
+
+    #: Seconds a durable mutation waits for the cross-process project lock (and for a pool connection to hold it on).
+    PROJECT_MUTATION_LOCK_WAIT = 30.0
+
+    @asynccontextmanager
+    async def project_mutation_guard(self):
+        """Hold the project's cross-process mutation lock for the length of the block, waiting for it for up to 30 s.
+
+        The runtime wraps every durable mutation of the project (commit, revise, forget, snapshots, ...) in this, after
+        its own in-process lock, so two workers never mutate one project at once; that is what lets a purge's whole
+        sequence run without another writer re-creating the key. The lock is a session-level advisory lock (key:
+        `postgres_chain_lock.project_mutation_lock_sql`) taken on a dedicated pooled connection that stays checked out
+        for the whole block; every statement the mutation itself runs uses other connections, so it never asks for
+        this lock again. A wait longer than `PROJECT_MUTATION_LOCK_WAIT` (the server's `lock_timeout` on the lock
+        statement, or no free pool connection) raises the retryable `audit_store_unavailable`. The lock is always
+        released in `finally`; when that fails the connection is discarded (closing the session drops the lock too),
+        and returning a connection to the pool also runs asyncpg's `pg_advisory_unlock_all()`.
+        """
+        if not self._initialized:
+            await self.init()
+        try:
+            conn = await self.pool.acquire(timeout=self.PROJECT_MUTATION_LOCK_WAIT)
+        except asyncio.TimeoutError as error:
+            raise ValueError("audit_store_unavailable") from error
+        locked = False
+        try:
+            await conn.execute(
+                "SELECT set_config('lock_timeout', $1, false)", postgres_chain_lock.PROJECT_MUTATION_LOCK_TIMEOUT
+            )
+            try:
+                await conn.execute(postgres_chain_lock.project_mutation_lock_sql(wait=True))
+            except asyncpg.exceptions.LockNotAvailableError as error:
+                raise ValueError("audit_store_unavailable") from error
+            locked = True
+            await conn.execute("RESET lock_timeout")
+            yield
+        finally:
+            await self._release_project_lock(conn, locked)
+
+    @asynccontextmanager
+    async def project_mutation_try_guard(self):
+        """`project_mutation_guard` without waiting: yields True with the lock held, False when another worker holds it.
+
+        For the background purge sweep, which must never finish a ledger row while a mutation of the project is in
+        progress and so skips its round instead of waiting.
+        """
+        if not self._initialized:
+            await self.init()
+        conn = await self.pool.acquire()
+        locked = False
+        try:
+            locked = bool(await conn.fetchval(postgres_chain_lock.project_mutation_lock_sql(wait=False)))
+            yield locked
+        finally:
+            await self._release_project_lock(conn, locked)
+
+    async def _release_project_lock(self, conn, locked: bool) -> None:
+        """Unlock and give the connection back; a connection that cannot be unlocked is terminated, never reused."""
+        try:
+            if locked:
+                await conn.execute(postgres_chain_lock.project_mutation_unlock_sql())
+        except Exception as error:
+            # The exception type only. The session ends with its locks, and the pool opens a fresh connection when needed.
+            logger.warning("project mutation lock could not be released (%s); its connection is discarded", type(error).__name__)
+            conn.terminate()
+        except BaseException:
+            conn.terminate()
+            raise
+        finally:
+            await self.pool.release(conn)
 
     async def list_trace_seal_batches(self, older_than: float, limit: int = 200) -> List[dict]:
         """Sealed batches whose every row is older than `older_than` (oldest first): `[{seal_id, count}]`.

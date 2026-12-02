@@ -31,3 +31,26 @@ def trace_seal_try_lock_sql() -> str:
     Not a chain lock: a worker that does not get it skips its seal round instead of waiting.
     """
     return "SELECT pg_try_advisory_xact_lock(hashtextextended('bilinc_trace_seal:' || current_schema(), 0))"
+
+
+#: How long a durable mutation waits for the cross-process project lock before it gives up with a retryable error.
+PROJECT_MUTATION_LOCK_TIMEOUT = "30s"
+
+
+def project_mutation_lock_sql(*, wait: bool) -> str:
+    """Session-level advisory lock that serializes every durable mutation of one project across processes.
+
+    The key is `hashtextextended('bilinc_project_mutation:' || current_schema(), 0)`, a 64-bit hash of a string that
+    carries its own prefix and the tenant schema (`current_schema()`, which every tenant connection pins), so it is
+    per project and cannot collide with the other advisory keys of this module (`bilinc_chain:<chain>:<schema>` and
+    `bilinc_trace_seal:<schema>` use other prefixes, and the schema migration lock hashes `bilinc_schema_migration:`
+    through `hashtext`). Unlike those it is session-scoped, not transaction-scoped: the holder keeps one connection for the whole
+    mutation, which is many statements and transactions. `wait=False` is the try form (`pg_try_advisory_lock`, answers
+    a boolean at once); `wait=True` blocks, bounded by `lock_timeout` on that connection (PROJECT_MUTATION_LOCK_TIMEOUT).
+    """
+    key = "hashtextextended('bilinc_project_mutation:' || current_schema(), 0)"
+    return f"SELECT pg_try_advisory_lock({key})" if not wait else f"SELECT pg_advisory_lock({key})"
+
+
+def project_mutation_unlock_sql() -> str:
+    return "SELECT pg_advisory_unlock(hashtextextended('bilinc_project_mutation:' || current_schema(), 0))"
