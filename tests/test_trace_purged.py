@@ -1169,7 +1169,7 @@ async def test_a_row_naming_the_key_in_both_slots_is_counted_once(kind, tmp_path
     await close_backend(kind, backend)
 
 
-# --- review round 3: a key created again during the purge, failed-purge settling, the sweep's grace window ---
+# --- review round 3: failed-purge settling by the key's presence ---
 
 
 @pytest.mark.asyncio
