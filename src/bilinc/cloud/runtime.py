@@ -1519,13 +1519,19 @@ class ProjectRuntimeManager:
         existing = await plane.backend.load(key)
         if existing is None and not purge:
             raise ValueError("memory_not_found")
+        trace_retried = 0
         if existing is not None:
             self._assert_expected_version(existing.to_dict(), expected_version)
         elif not (
             (plane.enable_audit and plane.audit and plane.audit.has_purgeable_rows(key))
             or any(key in _snapshot_entries(payload) for _, payload in snapshot_files)
         ):
-            raise ValueError("memory_not_found")
+            # Nothing left to purge but the trace log may still name the key: an earlier purge can have
+            # removed the audit rows and then failed on the trace tombstone. Tombstoning is idempotent, so a
+            # retry finishes it; only when no trace row names the key either is the key really unknown.
+            trace_retried = await self._tombstone_trace(plane, key)
+            if not trace_retried:
+                raise ValueError("memory_not_found")
 
         removed = False
         if existing is not None:
@@ -1566,7 +1572,7 @@ class ProjectRuntimeManager:
         if purge:
             # After the purge's own write event is stored (never inside _purge_key: that would race it),
             # so the key name does not outlive the purge in the trace log either.
-            response["purged"]["trace_events"] = await self._tombstone_trace(plane, key)
+            response["purged"]["trace_events"] = trace_retried + await self._tombstone_trace(plane, key)
         if warnings:
             response["warnings"] = warnings
         response["state_version"] = state_version(plane)

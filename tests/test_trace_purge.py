@@ -118,3 +118,42 @@ async def test_purge_with_only_its_own_write_event_counts_one(tmp_path):
     # the purge's own write event is tombstoned too
     assert result["purged"]["trace_events"] == 1
     await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_purge_retry_after_a_failed_trace_tombstone_still_clears_the_key(kind, tmp_path, monkeypatch):
+    manager = manager_for(kind, tmp_path, monkeypatch)
+    project_id = str(uuid4())
+    key = "customer.ssn.note"
+    await manager.commit(project_id, key=key, value="private note about the customer")
+    await manager.revise(project_id, key=key, value="private note, revised", trace=TRACE)
+    await manager.recall(project_id, query="customer ssn note", profile="balanced", trace=TRACE)
+    await manager.trace_recorder.drain()
+    plane = await manager.get_plane(project_id)
+    backend = plane.backend
+    real = backend.tombstone_trace_key
+    calls = []
+
+    async def failing_once(name):
+        calls.append(name)
+        if len(calls) == 1:
+            raise RuntimeError("store hiccup")
+        return await real(name)
+
+    monkeypatch.setattr(backend, "tombstone_trace_key", failing_once)
+
+    with pytest.raises(RuntimeError, match="store hiccup"):
+        await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
+    assert mentions(await raw_rows(backend, kind), key)  # the failed purge left key names behind
+
+    retry = await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
+
+    assert retry["success"] is True and retry["removed"] is False
+    assert retry["purged"]["trace_events"] >= 3  # revise, the recall, and the first purge's write event
+    assert mentions(await raw_rows(backend, kind), key) == []
+
+    # Fully purged now: a third purge is memory_not_found as before.
+    with pytest.raises(ValueError, match="memory_not_found"):
+        await manager.forget(project_id, key=key, reason="erasure request", purge=True, trace=TRACE)
+    await manager.close()
