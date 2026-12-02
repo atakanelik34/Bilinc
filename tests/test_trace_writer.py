@@ -277,3 +277,117 @@ async def test_postgres_batch_insert_counts_stored_rows_and_skips_duplicates():
         async with backend.pool.acquire() as conn:
             await conn.execute(f'DROP SCHEMA "{backend.schema}" CASCADE')
         await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_close_is_bounded_and_counts_what_it_could_not_store(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "hang.db"))
+    await backend.init()
+    gate = asyncio.Event()  # never set: every insert hangs
+    instrument(backend, gate)
+    recorder = TraceRecorder(max_queue=1000, seal_interval=3600)
+    for index in range(250):  # 100 in the hung insert, 150 still queued
+        recorder.record(backend, row(backend, 1.0 + index, key=f"k-{index}"))
+    await asyncio.sleep(0.05)
+
+    await asyncio.wait_for(recorder.close(timeout=0.2), 3)
+
+    assert recorder.drop_total == 250, "every row that never reached the store is counted"
+    assert not recorder._seals, "nothing is left registered"
+    await asyncio.sleep(0)
+    assert await backend.list_trace_events() == []
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_close_with_nothing_pending_drops_nothing(tmp_path):
+    backend = SQLiteBackend(str(tmp_path / "ok.db"))
+    await backend.init()
+    recorder = TraceRecorder(seal_interval=3600)
+    for index in range(5):
+        recorder.record(backend, row(backend, 1.0 + index, key=f"k-{index}"))
+    await recorder.close()
+    assert recorder.drop_total == 0
+    assert len(await backend.list_trace_events()) == 5
+    await backend.close()
+
+
+@pytest.mark.asyncio
+async def test_close_plane_does_not_write_to_a_closed_store_when_the_drain_times_out(tmp_path):
+    manager = ProjectRuntimeManager(tmp_path)
+    manager._close_timeout = 0.2
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="seed", value="v")
+    plane = await manager.get_plane(project_id)
+    backend = plane.backend
+    gate = asyncio.Event()
+    stats = instrument(backend, gate)
+    for index in range(150):
+        manager.trace_recorder.record(backend, row(backend, 1.0 + index, key=f"k-{index}"))
+    await asyncio.sleep(0.05)
+
+    await manager._close_plane(plane)
+    calls_after_close = stats["statements"]
+    gate.set()  # the hung insert would now go through, onto a closed store, if the writer were still alive
+    await asyncio.sleep(0.1)
+
+    assert manager.trace_recorder.drop_total == 150
+    assert stats["statements"] == calls_after_close, "no trace write after the plane closed"
+    assert id(backend) not in manager.trace_recorder._seals
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_a_global_queue_cap_spans_every_store(tmp_path):
+    first, second = SQLiteBackend(str(tmp_path / "a.db")), SQLiteBackend(str(tmp_path / "b.db"))
+    await first.init()
+    await second.init()
+    recorder = TraceRecorder(max_queue=10, max_total=15, seal_interval=3600)
+    for index in range(10):
+        recorder.record(first, row(first, 1.0 + index, key=f"a-{index}"))
+    for index in range(10):
+        recorder.record(second, row(second, 1.0 + index, key=f"b-{index}"))
+    assert recorder.drop_total == 5, "the second store only got what the global cap had left"
+    await recorder.drain()
+    assert len(await first.list_trace_events()) == 10 and len(await second.list_trace_events()) == 5
+    # the room comes back once rows are stored
+    for index in range(10):
+        recorder.record(second, row(second, 50.0 + index, key=f"c-{index}"))
+    assert recorder.drop_total == 5
+    await recorder.close()
+    await first.close()
+    await second.close()
+
+
+@pytest.mark.asyncio
+async def test_trace_failure_logs_carry_the_exception_type_only(tmp_path, caplog, monkeypatch):
+    import logging
+
+    leak = "DETAIL customer.jane@acme.com.note"
+
+    def boom(**kwargs):
+        raise RuntimeError(leak)
+
+    manager = ProjectRuntimeManager(tmp_path)
+    project_id = str(uuid4())
+    await manager.commit(project_id, key="refund.limit", value="$25")
+    monkeypatch.setattr(runtime_module, "build_recall_event", boom)
+    monkeypatch.setattr(runtime_module, "build_write_event", boom)
+    plane = await manager.get_plane(project_id)
+
+    async def broken_seal(backend):
+        raise RuntimeError(leak)
+
+    with caplog.at_level(logging.DEBUG, logger="bilinc.cloud.runtime"):
+        await manager.recall(project_id, query="refund", profile="balanced", trace=TRACE)
+        await manager.revise(project_id, key="refund.limit", value="$30", trace=TRACE)
+        monkeypatch.setattr(manager.trace_recorder, "seal_and_release", broken_seal)
+        await manager._close_plane(plane)
+
+    records = [r for r in caplog.records if r.name == "bilinc.cloud.runtime"]
+    assert len(records) >= 3
+    for record in records:
+        assert record.exc_info is None, record.getMessage()
+        assert "customer.jane" not in record.getMessage() and "DETAIL" not in record.getMessage()
+    assert any("RuntimeError" in r.getMessage() for r in records)
+    await manager.close()

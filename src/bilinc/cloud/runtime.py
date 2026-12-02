@@ -811,15 +811,16 @@ class ProjectRuntimeManager:
         backend = getattr(plane, "backend", None)
         schema = getattr(backend, "schema", None)
         # Let this store's pending trace writes land before it closes (bounded; best effort).
-        try:
-            await asyncio.wait_for(self.trace_recorder.drain(backend), self._close_timeout)
-        except asyncio.TimeoutError:
-            logger.warning("Pending trace writes did not finish before the plane closed")
+        if not await self.trace_recorder.drain(backend, timeout=self._close_timeout):
+            # What is still queued must not be written onto the pool that is about to close: count it as dropped.
+            dropped = self.trace_recorder.abandon(backend)
+            logger.warning("Pending trace writes did not finish before the plane closed (%d dropped)", dropped)
         # Final seal for this store (never raises past its own handling; bounded like the drain).
         try:
             await asyncio.wait_for(self.trace_recorder.seal_and_release(backend), self._close_timeout)
-        except Exception:
-            logger.warning("Final trace seal did not finish before the plane closed", exc_info=True)
+        except Exception as error:
+            # The exception type only: driver messages can quote rows (key names) and logs outlive a purge.
+            logger.warning("Final trace seal did not finish before the plane closed (%s)", type(error).__name__)
         if self._indexer is not None and schema:
             self._indexer.forget_tenant(schema)
         close = getattr(backend, "close", None)
@@ -1051,8 +1052,8 @@ class ProjectRuntimeManager:
             )
             recall_id = row["id"]
             self.trace_recorder.record(getattr(plane, "backend", None), row)
-        except Exception:
-            logger.warning("recall trace event could not be built", exc_info=True)
+        except Exception as error:
+            logger.warning("recall trace event could not be built (%s)", type(error).__name__)
             self.trace_recorder.count_drop()
             recall_id = new_trace_id("recall")
         return {"recall_id": recall_id, **payload}
@@ -1510,8 +1511,8 @@ class ProjectRuntimeManager:
                 salt=_trace_salt(plane),
             )
             self.trace_recorder.record(getattr(plane, "backend", None), row)
-        except Exception:
-            logger.warning("write trace event could not be built", exc_info=True)
+        except Exception as error:
+            logger.warning("write trace event could not be built (%s)", type(error).__name__)
             self.trace_recorder.count_drop()
 
     async def _revise_loaded(

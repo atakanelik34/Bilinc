@@ -53,6 +53,10 @@ PRUNE_MAX_ROWS = 50_000
 PRUNE_MIN_DAYS = 30
 #: Rows waiting per store before new ones are dropped (and counted).
 MAX_QUEUE = 10_000
+#: Rows waiting across every store of this process (a row can be ~15 KB, and many planes can be live at once).
+MAX_QUEUE_TOTAL = 20_000
+#: How long `close` waits for the queues to land before it abandons them (counted as drops).
+CLOSE_TIMEOUT = 10.0
 #: Rows per insert statement.
 WRITE_BATCH = 100
 #: How long `drain` waits by default; callers on a request path must never wait longer.
@@ -360,11 +364,15 @@ class TraceRecorder:
         seal_interval: float = 60.0,
         seal_batch: int = 500,
         max_queue: int = MAX_QUEUE,
+        max_total: int = MAX_QUEUE_TOTAL,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         self.seal_interval = seal_interval
         self.seal_batch = seal_batch
         self.max_queue = max_queue
+        self.max_total = max_total
+        #: Rows waiting in every store's queue right now (the process-wide count `max_total` caps).
+        self._queued = 0
         self._sleep = sleep  # injected by tests so no real 60 s wait is needed
         #: Seal attempts that raised; their rows stay unsealed and join the next batch.
         self.seal_failure_total = 0
@@ -379,10 +387,11 @@ class TraceRecorder:
         if backend is None or not hasattr(backend, "append_trace_event"):
             return
         state = self._state(backend)
-        if len(state.queue) >= self.max_queue:
+        if len(state.queue) >= self.max_queue or self._queued >= self.max_total:
             self.count_drop()
             return
         state.queue.append(row)
+        self._queued += 1
         state.enqueued += 1
         if state.writer is None:
             state.writer = asyncio.get_running_loop().create_task(self._run_writer(state))
@@ -405,6 +414,7 @@ class TraceRecorder:
                 async with state.sem:
                     # Take the rows only once the lane is free: while a seal holds it they stay in the (bounded) queue.
                     batch = [state.queue.popleft() for _ in range(min(len(state.queue), WRITE_BATCH))]
+                    self._queued -= len(batch)
                     try:
                         batch = self._scrub(state, batch)
                         stored = await self._insert(state.backend, batch)
@@ -494,6 +504,28 @@ class TraceRecorder:
                     "trace event write failed (%s; trace_drop_total=%d)", type(error).__name__, self.drop_total
                 )
         return stored
+
+    def abandon(self, backend: Any) -> int:
+        """Give up on this store's rows that have not landed: clear its queue, stop its writer, count them as drops.
+
+        For a store that is closing and did not drain in time: left alone, the writer would keep inserting into a
+        closed pool (one warning and one drop per row). Returns how many rows were abandoned (the queued ones plus
+        the batch in flight, if any).
+        """
+        state = self._seals.get(id(backend))
+        if state is None:
+            return 0
+        pending = state.enqueued - state.done
+        queued = len(state.queue)
+        state.queue.clear()
+        self._queued -= queued
+        self._finish(state, queued)  # the cleared rows will never be written: waiters need not wait for them
+        writer = state.writer
+        if writer is not None and not writer.done():
+            writer.cancel()  # its in-flight batch counts itself done on the way out
+        if pending:
+            self.count_drop(pending)
+        return pending
 
     def _finish(self, state: _SealState, count: int) -> None:
         state.done += count
@@ -657,9 +689,28 @@ class TraceRecorder:
                 return False
         return True
 
-    async def close(self) -> None:
-        """Land pending writes, then seal every store once more and stop the timers."""
-        await self.drain(timeout=None)
+    async def close(self, timeout: float = CLOSE_TIMEOUT) -> None:
+        """Land pending writes, then seal every store once more and stop the timers; each phase bounded by `timeout` seconds.
+
+        Rows that are still not stored when the drain runs out (a hung insert) are abandoned and counted in
+        `drop_total`. A final seal that does not finish in the second `timeout` is given up (counted in
+        `seal_failure_total`); its rows stay unsealed and the next seal picks them up.
+        """
+        if not await self.drain(timeout=timeout):
+            for state in list(self._seals.values()):
+                self.abandon(state.backend)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
         for state in list(self._seals.values()):
-            await self.seal_and_release(state.backend)
-        await self.drain(timeout=None)
+            try:
+                await asyncio.wait_for(self.seal_and_release(state.backend), max(0.0, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                self.seal_failure_total += 1
+                logger.warning("final trace seal did not finish before close timed out")
+        for state in list(self._seals.values()):  # whatever a timeout left registered
+            state.released = True
+            timer, state.timer = state.timer, None
+            if timer is not None:
+                timer.cancel()
+            self._seals.pop(id(state.backend), None)
+        await self.drain(timeout=max(0.0, deadline - loop.time()))
