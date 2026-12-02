@@ -1064,8 +1064,10 @@ class ProjectRuntimeManager:
 
     async def _project_mutation_lock(self, project_id: str) -> _ProjectLock:
         normalized = self.normalize_project_id(project_id)
-        async with self._lock:
-            return self._mutation_locks.setdefault(normalized, _ProjectLock())
+        # Not under `self._lock`: `get_plane` holds that for a whole plane open (schema creation, migrations, the belief
+        # load), and a mutation of one project must not wait for another project's slow open. `dict.setdefault` is atomic
+        # under asyncio (no await inside), so two callers still get the same lock; `_sweep_exclusion` does the same.
+        return self._mutation_locks.setdefault(normalized, _ProjectLock())
 
     async def _cross_process_guard(self, project_id: str) -> Callable[[], Any] | None:
         """The backend's cross-process mutation guard, or None (SQLite: one process, the asyncio lock is enough).
