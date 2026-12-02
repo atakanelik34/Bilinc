@@ -77,7 +77,8 @@ The fix is to restore the original pepper and restart; nothing in the data is ch
 While a store is mismatched, writes still succeed but the rewrite stamp (the ledger's `rewritten_at`, which lets a purged
 key keep its name in rows built after it is written again) cannot be made, because the store has no usable salt. That
 is raised inside the stamp, so each such write is counted (`ledger_failure_total`, shown in the warning line `trace purge ledger stamp after a
-write failed (ValueError; trace_ledger_failure_total=N)`, which names the exception type only) and nothing else is changed. After the pepper is fixed, a key that was purged and then written during the
+write failed (ValueError; trace_ledger_failure_total=N)`, which names the exception type only) and nothing else is changed. A worker with no valid pepper at all behaves the same way (every write is counted and logged, next to
+`trace_drop_total`), which is a reason to fix the pepper rather than run without one. After the pepper is fixed, a key that was purged and then written during the
 mismatch keeps its hidden name in new rows until it is written again (a commit, revise or confirm stamps it; so does a
 key a rollback re-creates). To re-stamp without waiting, write the key once, for example `revise` it with its current value.
 
@@ -98,7 +99,8 @@ holds the exclusion every other wait is bounded as well (2 s for the trace lane,
 ledger or tombstone statement). It skips its round when the project is busy and re-arms itself. A whole-project purge
 (`DELETE /v1/projects/{project_id}`) waits for the same advisory lock for up to 30 s and bounds its `DROP SCHEMA` at 10 s;
 it answers `audit_store_unavailable` (503) when either runs out. Other workers' cached planes for the dropped project are
-stale until evicted or restarted (see docs/security.md). SQLite runs one process and needs only the in-process
+stale until evicted or restarted, and are not evicted across processes: recycle them, or do not reuse the project id
+(see docs/security.md). SQLite runs one process and needs only the in-process
 lock.
 
 A purge is two-phase in the `trace_purged` ledger: the row is pending until the removal and the history purge have

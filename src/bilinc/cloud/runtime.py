@@ -1940,7 +1940,8 @@ class ProjectRuntimeManager:
             # Decided read-only, before the ledger is touched: nothing left to purge, no trace row names the key and the
             # ledger never saw it, so it is really unknown and the permanent ledger does not grow.
             raise ValueError("memory_not_found")
-        # The ledger first: from here on every writer and seal scrubs the key's name, whatever happens next. The whole
+        # The ledger first: from here on every writer scrubs the key's name in the rows it stores, whatever happens next (no
+        # stored row is rewritten before the purge commits). The whole
         # sequence below runs under the project's mutation exclusion, so no other writer can create the key again until
         # this call has returned or raised, and the background sweep cannot finish the ledger row meanwhile.
         mark = None
@@ -2232,10 +2233,12 @@ class ProjectRuntimeManager:
         once the lock is held, so this process's in-flight work is finished first too. The lock is session-level and
         ends with the connection, which the caller closes right after.
 
-        Another worker that still caches a plane for the dropped project keeps a stale one: its statements fail on
-        the missing tables until the plane is evicted (idle timeout or cap) or the worker restarts; it never re-creates
-        the schema, because schema and tables are only created when a plane is opened (`PostgresBackend.init`), and a
-        project that is opened again after its purge is a new, empty one.
+        Not fixed here: another worker that still caches a plane for the dropped project keeps a stale one, and
+        nothing evicts it across processes. Its statements fail on the missing tables only while the schema is gone;
+        schema and tables are created only when a plane is opened (`PostgresBackend.init`, the audit trail's `init`),
+        so a project opened again after its purge, by any worker, is a new, empty one, and a stale plane elsewhere then
+        works against it with its old in-memory state. The operational rule (docs/security.md): recycle the other
+        workers, or do not reuse the project id, after a whole-project purge.
         """
         import asyncpg
 

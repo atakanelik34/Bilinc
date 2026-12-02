@@ -1916,7 +1916,7 @@ class PostgresBackend(StorageBackend):
     async def mark_trace_purged(self, key: str) -> float:
         """Record that `key` is being purged from the trace log (its digest only); returns the `purged_at` it wrote.
 
-        The row is written pending (`committed_at` NULL): writers and seals scrub the name, but no stored row is
+        The row is written pending (`committed_at` NULL): writers scrub the name from the rows they insert, but no stored row (a seal's included) is
         rewritten for it until `commit_trace_purge` says the purge happened. A repeated purge refreshes the time and
         clears `rewritten_at`, `committed_at` and `cleaned_at`: the purge is the last word again, pending again, and its
         tombstone is unfinished.

@@ -189,13 +189,17 @@ async def test_a_sweep_on_an_exhausted_pool_skips_within_the_bound_and_frees_the
     manager, project_id, plane, backend = await seeded(kind, tmp_path, monkeypatch)
     await pending_for(kind, backend, "customer:other@acme.com:note")
     monkeypatch.setattr(type(backend), "SWEEP_POOL_ACQUIRE_WAIT", 0.3, raising=False)
+    other = manager_for(kind, tmp_path, monkeypatch)  # another worker: its own pool, its own in-process lock
+    other_plane = await other.get_plane(project_id)
     held = [await backend.pool.acquire() for _ in range(4)]  # the try-guard gets the last one, the seal guard none
     try:
         started = time.monotonic()
-        assert await asyncio.wait_for(manager.trace_recorder._sweep_purges(backend), 5) is True
-        assert time.monotonic() - started < 2
-        other = manager_for(kind, tmp_path, monkeypatch)
-        other_plane = await other.get_plane(project_id)
+        sweep = asyncio.create_task(manager.trace_recorder._sweep_purges(backend))
+        await asyncio.sleep(0.15)  # the sweep holds the advisory lock and waits for a pool connection
+        commit = asyncio.create_task(other.commit(project_id, key="during", value="v"))  # queued behind that lock
+        assert await asyncio.wait_for(sweep, 5) is True
+        await asyncio.wait_for(commit, 5)  # not blocked beyond the bound (it would wait out the 30 s lock wait)
+        assert time.monotonic() - started < 3
         async with other_plane.backend.project_mutation_try_guard() as locked:
             assert locked is True  # the advisory lock is free again
         await other.close()
@@ -261,7 +265,7 @@ async def test_purge_project_answers_a_retryable_error_when_the_lock_or_the_drop
 
     monkeypatch.setenv("BILINC_PURGE_ENABLED", "1")
     monkeypatch.setattr(postgres_chain_lock, "PROJECT_MUTATION_LOCK_TIMEOUT", "300ms")
-    monkeypatch.setattr(postgres_chain_lock, "PROJECT_DROP_LOCK_TIMEOUT", "300ms")
+    monkeypatch.setattr(postgres_chain_lock, "PROJECT_DROP_LOCK_TIMEOUT", "300ms", raising=False)
     a = manager_for(kind, tmp_path, monkeypatch)
     b = manager_for(kind, tmp_path, monkeypatch)
     project_id = str(uuid4())
