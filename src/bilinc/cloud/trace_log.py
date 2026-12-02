@@ -994,28 +994,33 @@ class TraceRecorder:
         return result
 
     async def seal_and_release(self, backend: Any) -> None:
-        """Final seal for a store that is about to close; forgets its seal state. Never raises."""
-        state = self._seals.get(id(backend))
-        if state is None:
-            return
+        """Final seal for a store that is about to close; forgets its seal state and its registered exclusion. Never raises."""
         try:
-            await self._seal_state(state)
+            state = self._seals.get(id(backend))
+            if state is None:
+                return
+            try:
+                await self._seal_state(state)
+            finally:
+                state.released = True
+                state.closing = True
+                writer, state.writer = state.writer, None
+                if writer is not None and not writer.done():
+                    writer.cancel()  # a writer must not outlive the store it writes to
+                self._discard_queue(state)  # rows queued with no writer to land them
+                timer, state.timer = state.timer, None  # a failed final seal re-armed; the store is going away
+                if self._seals.get(id(backend)) is state:
+                    del self._seals[id(backend)]
+                if timer is not None:
+                    timer.cancel()
+                    await asyncio.gather(timer, return_exceptions=True)
         finally:
-            state.released = True
-            state.closing = True
-            writer, state.writer = state.writer, None
-            if writer is not None and not writer.done():
-                writer.cancel()  # a writer must not outlive the store it writes to
-            self._discard_queue(state)  # rows queued with no writer to land them
-            timer, state.timer = state.timer, None  # a failed final seal re-armed; the store is going away
-            if self._seals.get(id(backend)) is state:
-                del self._seals[id(backend)]
-            entry = self._exclusions.get(id(backend))
-            if entry is not None and entry[0] is backend:
-                del self._exclusions[id(backend)]
-            if timer is not None:
-                timer.cancel()
-                await asyncio.gather(timer, return_exceptions=True)
+            self._drop_exclusion(backend)  # also for a store that never had trace state (no pepper, nothing recorded)
+
+    def _drop_exclusion(self, backend: Any) -> None:
+        entry = self._exclusions.get(id(backend))
+        if entry is not None and entry[0] is backend:
+            del self._exclusions[id(backend)]
 
     def start_final_seal(self, backend: Any) -> asyncio.Task:
         """Run `seal_and_release` as a tracked task (the loop keeps only a weak reference to a running one) and return it."""
@@ -1097,4 +1102,5 @@ class TraceRecorder:
             if timer is not None:
                 timer.cancel()
             self._seals.pop(id(state.backend), None)
+        self._exclusions.clear()  # every store is going away (including those that never had trace state)
         await self.drain(timeout=max(0.0, deadline - loop.time()))

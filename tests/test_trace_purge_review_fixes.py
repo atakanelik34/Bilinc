@@ -23,7 +23,7 @@ import pytest
 
 from bilinc.cloud import runtime as runtime_module
 from bilinc.cloud.trace_log import TraceRecorder
-from bilinc.core.trace import key_digest
+from bilinc.core.trace import PEPPER_ENV, key_digest
 from bilinc.storage.sqlite import SQLiteBackend
 from tests.test_trace_purged import (
     DSN,
@@ -426,3 +426,35 @@ async def test_a_finish_purge_cancelled_midway_arms_a_seal_round(where, tmp_path
         state.sem.release()
     await recorder.close()
     await close_backend("sqlite", backend)
+
+
+# --- G: no exclusion entry outlives its store ---
+
+
+@pytest.mark.asyncio
+async def test_a_plane_opened_without_a_pepper_leaves_no_exclusion_entry_after_eviction_or_close(tmp_path, monkeypatch):
+    monkeypatch.setenv(PEPPER_ENV, "not-a-valid-pepper")  # no salt: the store has no trace state
+    manager = runtime_module.ProjectRuntimeManager(tmp_path)
+    first, second = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+    for project in (first, second):
+        plane = await manager.get_plane(project)
+        assert plane.backend.trace_salt is None
+    recorder = manager.trace_recorder
+    assert len(recorder._exclusions) == 2 and not recorder._seals  # registered, with no seal state behind them
+
+    await manager._evict_plane(first)
+    assert len(recorder._exclusions) == 1
+    await manager.close()
+    assert recorder._exclusions == {}
+
+
+@pytest.mark.asyncio
+async def test_a_plane_with_trace_state_still_drops_its_exclusion_when_it_closes(tmp_path):
+    manager = runtime_module.ProjectRuntimeManager(tmp_path)
+    project = "33333333-3333-4333-8333-333333333333"
+    await manager.commit(project, key="k", value="v")
+    await manager.trace_recorder.drain()
+    assert len(manager.trace_recorder._exclusions) == 1
+    await manager._evict_plane(project)
+    assert manager.trace_recorder._exclusions == {}
+    await manager.close()
