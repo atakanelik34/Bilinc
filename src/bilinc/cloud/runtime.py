@@ -170,6 +170,14 @@ def _scan_write(
     return scan
 
 
+def _trace_salt(plane: Any) -> bytes:
+    """The project's key-commitment salt, held by its backend. Raises when the store has none (the row is then dropped and counted)."""
+    salt = getattr(getattr(plane, "backend", None), "trace_salt", None)
+    if not isinstance(salt, bytes):
+        raise ValueError("trace_salt_unavailable")
+    return salt
+
+
 def _provenance(source: str | None, session_id: str | None) -> dict[str, str]:
     """Write provenance for audit metadata; empty values are left out rather than stored as null."""
     return {name: value for name, value in (("source", source), ("session_id", session_id)) if value}
@@ -1008,7 +1016,12 @@ class ProjectRuntimeManager:
         try:
             plane = await self.get_plane(project_id)
             row = build_recall_event(
-                query=query, profile=profile, results=payload.get("results"), at=time.time(), attribution=trace
+                query=query,
+                profile=profile,
+                results=payload.get("results"),
+                at=time.time(),
+                attribution=trace,
+                salt=_trace_salt(plane),
             )
             recall_id = row["id"]
             self.trace_recorder.record(getattr(plane, "backend", None), row)
@@ -1425,6 +1438,7 @@ class ProjectRuntimeManager:
                 attribution=who,
                 source=source,
                 session_id=session_id,
+                salt=_trace_salt(plane),
             )
             self.trace_recorder.record(getattr(plane, "backend", None), row)
         except Exception:

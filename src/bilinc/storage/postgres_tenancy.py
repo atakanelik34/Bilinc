@@ -23,6 +23,7 @@ TENANT_TABLES = (
     "memory_embeddings",
     "memory_events",
     "trace_events",
+    "trace_meta",
     "audit_log",
 )
 

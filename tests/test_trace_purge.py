@@ -67,7 +67,7 @@ async def test_purge_tombstones_recall_and_write_rows_and_seals_still_verify(kin
     assert result["purged"]["trace_events"] == len(named) + 1
     after = await raw_rows(backend, kind)
     assert mentions(after, key) == []
-    marker = tombstone_marker(key)
+    marker = tombstone_marker(backend.trace_salt, key)
     tombstoned = mentions(after, marker)
     assert len(tombstoned) == result["purged"]["trace_events"]
     # rows that never named the key are byte-identical

@@ -18,6 +18,7 @@ async def seed(manager, project_id, at, *, key="refund.limit", version="v1", att
         results=[{"key": key, "entry_version": version, "score": 0.5}],
         at=at,
         attribution=attribution,
+        salt=plane.backend.trace_salt,
     )
     await plane.backend.append_trace_event(row)
     return row["id"]

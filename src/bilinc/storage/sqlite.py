@@ -7,6 +7,7 @@ Supports all 5 brain-mimetic memory types with typed tables.
 from __future__ import annotations
 
 import json
+import secrets
 import logging
 try:
     import pysqlite3 as sqlite3  # macOS: has SQLITE_ENABLE_LOAD_EXTENSION
@@ -73,6 +74,8 @@ class SQLiteBackend(StorageBackend):
     def __init__(self, db_path: str = "bilinc.db"):
         self.db_path = Path(db_path).expanduser()
         self._conn = None
+        #: Per-database salt for trace key commitments; loaded by init(), never returned by any API.
+        self.trace_salt: Optional[bytes] = None
 
     @property
     def audit_db_path(self) -> str:
@@ -222,6 +225,15 @@ class SQLiteBackend(StorageBackend):
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem ON trace_events (session_id, tool_use_id, kind) "
             "WHERE tool_use_id IS NOT NULL"
+        )
+        # Trace metadata: the random salt behind key commitments (created once, then only read).
+        self._conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self._conn.execute(
+            "INSERT OR IGNORE INTO trace_meta (name, value) VALUES ('key_salt', ?)", (secrets.token_hex(32),)
+        )
+        self._conn.commit()
+        self.trace_salt = bytes.fromhex(
+            self._conn.execute("SELECT value FROM trace_meta WHERE name = 'key_salt'").fetchone()[0]
         )
 
         self._conn.execute("""
@@ -1146,6 +1158,7 @@ class SQLiteBackend(StorageBackend):
         from bilinc.core.trace import tombstone_marker, tombstone_payload
 
         c = self._get_conn()
+        salt = self.trace_salt
         # Payloads are stored with json.dumps (ASCII escapes), so search for the key as JSON text.
         # Escape the LIKE escape character first, then the wildcards. LIKE only narrows; the exact match
         # is made on the parsed payload (a key that merely contains this one must not be touched).
@@ -1155,10 +1168,10 @@ class SQLiteBackend(StorageBackend):
             "SELECT id, kind, payload FROM trace_events WHERE kind IN ('recall', 'write') AND payload LIKE ? ESCAPE '\\'",
             (pattern,),
         ).fetchall()
-        marker = tombstone_marker(key)
+        marker = tombstone_marker(salt, key)
         changed = 0
         for row in rows:
-            updated, hit = tombstone_payload(json.loads(row["payload"] or "{}"), key)
+            updated, hit = tombstone_payload(json.loads(row["payload"] or "{}"), key, salt)
             if not hit:
                 continue
             if row["kind"] == "write":

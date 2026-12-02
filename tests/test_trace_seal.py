@@ -11,14 +11,20 @@ from bilinc.core.trace import batch_hash, build_recall_event
 from bilinc.storage.sqlite import SQLiteBackend
 
 
+SALT = b"t" * 32  # pinned on every test backend, so rows built here hash the way the backend verifies them
+
+
 async def backend_at(tmp_path, name="seal.db"):
     backend = SQLiteBackend(str(tmp_path / name))
     await backend.init()
+    backend.trace_salt = SALT
     return backend
 
 
-def row(at, key="k"):
-    return build_recall_event(query="q", profile="balanced", results=[{"key": key}], at=at, attribution=None)
+def row(at, key="k", salt=SALT):
+    return build_recall_event(
+        query="q", profile="balanced", results=[{"key": key}], at=at, attribution=None, salt=salt
+    )
 
 
 def payload_of(event):
@@ -430,7 +436,7 @@ async def test_postgres_two_workers_sealing_at_once_write_one_seal():
     await second.init()
     try:
         for at in (1.0, 2.0, 3.0):
-            await first.append_trace_event(row(at))
+            await first.append_trace_event(row(at, salt=first.trace_salt))
 
         # Keep the first worker inside its seal (lock held) long enough for the second to try.
         real_append = first.append_memory_event
@@ -451,7 +457,7 @@ async def test_postgres_two_workers_sealing_at_once_write_one_seal():
         assert (await verify_trace_seal(first, seals[0].id))["ok"] is True
 
         # The lock is released with the transaction: the next seal goes through from either worker.
-        await second.append_trace_event(row(4.0))
+        await second.append_trace_event(row(4.0, salt=first.trace_salt))
         again = await seal_pending(second)
         assert again and again != seals[0].id
     finally:

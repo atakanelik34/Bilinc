@@ -7,6 +7,7 @@ import pytest
 from bilinc.cloud.runtime import ProjectRuntimeManager
 from bilinc.core.trace import build_write_event, canonical_event_hash
 
+SALT = b"w" * 32
 TRACE = {"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "mcp:Claude Code", "session_id": "s-trace"}
 
 
@@ -135,6 +136,7 @@ async def test_revise_confirm_and_forget_log_server_observed_write_events(tmp_pa
     await manager.forget(project_id, key="refund.limit", reason="private reason", trace=TRACE)
 
     rows = await write_events(manager, project_id)
+    backend = (await manager.get_plane(project_id)).backend
     assert [row["payload"]["op"] for row in rows] == ["revise", "confirm", "forget"]
     assert all(row["id"].startswith("wrt_") and row["trust"] == "server_observed" for row in rows)
     assert all(row["actor_id_hash"] == "a" * 64 and row["connection"] == "c" * 64 for row in rows)
@@ -152,7 +154,7 @@ async def test_revise_confirm_and_forget_log_server_observed_write_events(tmp_pa
     assert rows[2]["payload"]["entry_version"] == confirmed["entry_version"]
     blob = repr(rows)
     assert "$25" not in blob and "$40" not in blob and "private reason" not in blob
-    assert all(canonical_event_hash(row) == row["event_hash"] for row in rows)
+    assert all(canonical_event_hash(row, backend.trace_salt) == row["event_hash"] for row in rows)
     assert manager.trace_recorder.drop_total == 0
     await manager.close()
 
@@ -250,8 +252,10 @@ async def test_trace_is_not_part_of_the_mutation(tmp_path):
 
 def test_write_event_builder_rejects_unknown_ops_and_omits_empty_session():
     with pytest.raises(ValueError, match="invalid_trace_op"):
-        build_write_event(op="commit", key="k", entry_version="v1", at=1.0, attribution=None)
-    row = build_write_event(op="revise", key="k", entry_version=None, at=1.0, attribution={"source": "api"})
+        build_write_event(op="commit", key="k", entry_version="v1", at=1.0, attribution=None, salt=SALT)
+    row = build_write_event(
+        op="revise", key="k", entry_version=None, at=1.0, attribution={"source": "api"}, salt=SALT
+    )
     assert row["payload"] == {"op": "revise", "key": "k", "entry_version": None, "source": "api"}
     assert row["ref_id"] == "k" and row["session_id"] is None
 

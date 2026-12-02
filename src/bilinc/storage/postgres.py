@@ -15,6 +15,7 @@ Schema:
 """
 from __future__ import annotations
 import json
+import secrets
 import re
 import time
 import logging
@@ -151,6 +152,8 @@ class PostgresBackend(StorageBackend):
         self.schema = validate_schema_name(schema) if schema is not None else None
         self.pool = None
         self._initialized = False
+        #: Per-schema salt for trace key commitments; loaded by init(), never returned by any API.
+        self.trace_salt: Optional[bytes] = None
 
     async def init(self) -> None:
         if asyncpg is None:
@@ -372,6 +375,14 @@ class PostgresBackend(StorageBackend):
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem
                     ON trace_events(session_id, tool_use_id, kind) WHERE tool_use_id IS NOT NULL;
             """)
+            # Trace metadata: the random salt behind key commitments. Created once per tenant schema; two
+            # workers racing here both end up reading the same row.
+            await conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            await conn.execute(
+                "INSERT INTO trace_meta (name, value) VALUES ('key_salt', $1) ON CONFLICT (name) DO NOTHING",
+                secrets.token_hex(32),
+            )
+            self.trace_salt = bytes.fromhex(await conn.fetchval("SELECT value FROM trace_meta WHERE name = 'key_salt'"))
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -1492,7 +1503,8 @@ class PostgresBackend(StorageBackend):
 
         if not self._initialized:
             await self.init()
-        marker = tombstone_marker(key)
+        salt = self.trace_salt
+        marker = tombstone_marker(salt, key)
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 records = await conn.fetch(
@@ -1504,7 +1516,7 @@ class PostgresBackend(StorageBackend):
                 changed = 0
                 for record in records:
                     payload = record["payload"]
-                    updated, hit = tombstone_payload(json.loads(payload) if isinstance(payload, str) else payload, key)
+                    updated, hit = tombstone_payload(json.loads(payload) if isinstance(payload, str) else payload, key, salt)
                     if not hit:
                         continue
                     if record["kind"] == "write":

@@ -7,6 +7,7 @@ and never query text (that needs the workspace "trace detail" setting, which M1 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import time
@@ -62,8 +63,86 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
 
 
-def canonical_event_hash(row: dict[str, Any]) -> str:
+TOMBSTONE_PREFIX = "purged:"
+_ABSENT = object()
+
+
+def new_trace_salt() -> bytes:
+    """A fresh per-project salt for key commitments (32 random bytes). Kept only inside the project's own store."""
+    return os.urandom(32)
+
+
+def key_digest(salt: bytes, key: str) -> str:
+    """`HMAC-SHA256(salt, key)` as hex: what the event hash commits to instead of a key name.
+
+    Without the salt a stored digest cannot be tested against a guessed key.
+    """
+    return hmac.new(salt, str(key).encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def tombstone_marker(salt: bytes, key: str) -> str:
+    """What replaces a purged key's name in a trace row: `purged:` plus the key's commitment digest."""
+    return TOMBSTONE_PREFIX + key_digest(salt, key)
+
+
+def _key_commitment(salt: bytes, key: Any, flag: Any) -> str:
+    """The hashed form of one key slot, the same before and after a purge.
+
+    A raw key (no `purged` flag) is committed as its digest. A tombstoned slot (`purged: true` and
+    `purged:<digest>` as the key) carries the digest already. Any other combination is a forgery and
+    gets a form no honest row can produce, so the row's hash stops matching.
+    """
+    if flag is _ABSENT:
+        return "d:" + key_digest(salt, key) if isinstance(key, str) else "invalid:" + repr(key)
+    if flag is True and isinstance(key, str) and key.startswith(TOMBSTONE_PREFIX):
+        return "d:" + key[len(TOMBSTONE_PREFIX) :]
+    return "invalid:" + repr((key, flag))
+
+
+def _committed_payload(payload: Any, salt: bytes) -> Any:
+    """The payload as the event hash sees it: key names replaced by their commitments, `purged` flags dropped."""
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    if "key" in out or "purged" in out:
+        out["key"] = _key_commitment(salt, out.get("key"), out.pop("purged", _ABSENT))
+    results = out.get("results")
+    if isinstance(results, list):
+        rows = []
+        for item in results:
+            if isinstance(item, dict) and ("key" in item or "purged" in item):
+                item = dict(item)
+                item["key"] = _key_commitment(salt, item.get("key"), item.pop("purged", _ABSENT))
+            rows.append(item)
+        out["results"] = rows
+    return out
+
+
+def _committed_ref_id(row: dict[str, Any], salt: bytes) -> Any:
+    """A write event's `ref_id` is `key@version` (or the marker once purged): committed through the same digest."""
+    ref_id = row.get("ref_id")
+    payload = row.get("payload")
+    if row.get("kind") != "write" or not isinstance(payload, dict) or not isinstance(payload.get("key"), str):
+        return ref_id
+    version = payload.get("entry_version")
+    suffix = f"@{version}" if version else ""
+    key = payload["key"]
+    tombstoned = payload.get("purged") is True
+    expected = key if tombstoned else key + suffix
+    if ref_id == expected:
+        return "k:" + _key_commitment(salt, key, payload.get("purged", _ABSENT)) + suffix
+    return "raw:" + str(ref_id)
+
+
+def canonical_event_hash(row: dict[str, Any], salt: bytes) -> str:
+    """Hash of a trace row, committing to key names only through `HMAC(salt, key)`.
+
+    A tombstoned row (key replaced by its digest, `purged: true`) hashes to the same value it had before the
+    purge, so a verifier re-hashes every row and a purge never needs an exemption.
+    """
     body = {field: row.get(field) for field in HASHED_FIELDS}
+    body["payload"] = _committed_payload(row.get("payload"), salt)
+    body["ref_id"] = _committed_ref_id(row, salt)
     return hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()
 
 
@@ -97,6 +176,7 @@ def build_recall_event(
     results: Any,
     at: float,
     attribution: Optional[dict[str, Any]],
+    salt: bytes,
 ) -> dict[str, Any]:
     who = attribution or {}
     row: dict[str, Any] = {
@@ -115,7 +195,7 @@ def build_recall_event(
         "payload": {"query_hash": query_hash(query), "profile": profile, "results": _result_rows(results)},
         "sealed_by": None,
     }
-    row["event_hash"] = canonical_event_hash(row)
+    row["event_hash"] = canonical_event_hash(row, salt)
     return row
 
 
@@ -131,6 +211,7 @@ def build_write_event(
     attribution: Optional[dict[str, Any]],
     source: Optional[str] = None,
     session_id: Optional[str] = None,
+    salt: bytes,
 ) -> dict[str, Any]:
     """A `server_observed` write event (spec 5.1): which key changed, to which version, and who asked.
 
@@ -161,21 +242,19 @@ def build_write_event(
         "payload": payload,
         "sealed_by": None,
     }
-    row["event_hash"] = canonical_event_hash(row)
+    row["event_hash"] = canonical_event_hash(row, salt)
     return row
 
 
-def tombstone_marker(key: str) -> str:
-    return "purged:" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+def tombstone_payload(payload: dict[str, Any], key: str, salt: bytes) -> tuple[dict[str, Any], bool]:
+    """Replace a purged key's name in a trace payload with its commitment digest.
 
-
-def tombstone_payload(payload: dict[str, Any], key: str) -> tuple[dict[str, Any], bool]:
-    """Replace a purged key's name in a trace payload. The stored event hash is left as it was.
+    The stored event hash is left as it was, and still matches: it committed to the digest, not the name.
 
     Recall events hold the key in `results` items; write events hold it in `payload.key`
     (matched by exact equality, never by prefix) and get `payload.purged = true`.
     """
-    marker = tombstone_marker(key)
+    marker = tombstone_marker(salt, key)
     changed = False
     out = dict(payload)
     results = payload.get("results")

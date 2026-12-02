@@ -96,8 +96,9 @@ def _is_tombstoned(row: dict[str, Any]) -> bool:
 async def verify_trace_seal(backend: Any, seal_id: str) -> dict[str, Any]:
     """Re-check one seal from the stored rows.
 
-    Stored `event_hash` values must still add up to the seal's `batch_hash` and `count`; rows that were not
-    tombstoned by a purge must also still hash to their stored `event_hash`.
+    Stored `event_hash` values must still add up to the seal's `batch_hash` and `count`, and every row, purged
+    or not, must still hash to its stored `event_hash`: the hash commits to key digests, which a purge keeps.
+    `tombstoned` only counts the rows a purge rewrote.
     """
     events = await backend.list_memory_events(ids=[seal_id])
     if not events or events[0].operation != EventOperation.TRACE_SEAL.value:
@@ -106,7 +107,8 @@ async def verify_trace_seal(backend: Any, seal_id: str) -> dict[str, Any]:
     seal = json.loads(seal) if isinstance(seal, str) else (seal or {})
     rows = await backend.list_trace_events(sealed_by=seal_id)
     tombstoned = sum(1 for row in rows if _is_tombstoned(row))
-    rows_ok = all(_is_tombstoned(row) or canonical_event_hash(row) == row["event_hash"] for row in rows)
+    salt = getattr(backend, "trace_salt", None)
+    rows_ok = salt is not None and all(canonical_event_hash(row, salt) == row["event_hash"] for row in rows)
     batch_ok = len(rows) == seal.get("count") and batch_hash([row["event_hash"] for row in rows]) == seal.get(
         "batch_hash"
     )

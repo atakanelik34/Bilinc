@@ -10,21 +10,26 @@ from bilinc.storage.sqlite import SQLiteBackend
 DSN = os.getenv("BILINC_TEST_POSTGRES_DSN")
 
 
-def recall_row(at: float, key: str = "refund.limit"):
+def recall_row(backend, at: float, key: str = "refund.limit"):
     return build_recall_event(
-        query="refund", profile="balanced", results=[{"key": key, "entry_version": "v1"}], at=at, attribution=None
+        query="refund",
+        profile="balanced",
+        results=[{"key": key, "entry_version": "v1"}],
+        at=at,
+        attribution=None,
+        salt=backend.trace_salt,
     )
 
 
 async def exercise(backend):
-    first, second = recall_row(10.0), recall_row(20.0, key="other")
+    first, second = recall_row(backend, 10.0), recall_row(backend, 20.0, key="other")
     assert await backend.append_trace_event(first) is True
     assert await backend.append_trace_event(second) is True
 
     rows = await backend.list_trace_events(kind="recall")
     assert [row["id"] for row in rows] == [first["id"], second["id"]]
     assert isinstance(rows[0]["payload"], dict)
-    assert canonical_event_hash(rows[0]) == rows[0]["event_hash"], "the stored row re-hashes to its hash"
+    assert canonical_event_hash(rows[0], backend.trace_salt) == rows[0]["event_hash"], "the stored row re-hashes to its hash"
     assert rows[0]["payload"] == first["payload"]
     assert rows[0]["event_hash"] == first["event_hash"]
     assert rows[0]["at"] == 10.0 and isinstance(rows[0]["at"], float)
@@ -43,7 +48,7 @@ async def exercise(backend):
     assert [row["id"] for row in await backend.list_trace_events(sealed_by="evt_seal")] == [first["id"]]
 
     assert await backend.tombstone_trace_key("refund.limit") == 1
-    odd = recall_row(25.0, key='müşteri "notu"_%')
+    odd = recall_row(backend, 25.0, key='müşteri "notu"_%')
     await backend.append_trace_event(odd)
     assert await backend.tombstone_trace_key('müşteri "notu"_%') == 1
     assert "müşteri" not in repr(await backend.list_trace_events(before=26.0))
@@ -51,7 +56,7 @@ async def exercise(backend):
     assert stored["payload"]["results"][0]["purged"] is True
     assert stored["event_hash"] == first["event_hash"], "a tombstone keeps the stored hash"
 
-    bound = {**recall_row(30.0), "kind": "bind", "id": "bnd_X", "session_id": "s1", "tool_use_id": "t1", "prompt_id": "p1"}
+    bound = {**recall_row(backend, 30.0), "kind": "bind", "id": "bnd_X", "session_id": "s1", "tool_use_id": "t1", "prompt_id": "p1"}
     assert await backend.append_trace_event(bound) is True
     assert await backend.append_trace_event({**bound, "id": "bnd_Y"}) is False
     # a different kind on the same tool_use_id is a different event
@@ -59,7 +64,7 @@ async def exercise(backend):
 
     # every kind in the spec is accepted
     for index, kind in enumerate(("write", "bind", "tool_event")):
-        assert await backend.append_trace_event({**recall_row(40.0 + index), "id": f"{kind}_{index}", "kind": kind}) is True
+        assert await backend.append_trace_event({**recall_row(backend, 40.0 + index), "id": f"{kind}_{index}", "kind": kind}) is True
 
 
 @pytest.mark.asyncio
@@ -119,7 +124,7 @@ async def test_postgres_existing_tenant_gets_trace_events_on_next_init():
     second = PostgresBackend(dsn=DSN, schema=schema)
     try:
         await second.init()  # must not raise tenant_schema_incomplete
-        assert await second.append_trace_event(recall_row(1.0)) is True
+        assert await second.append_trace_event(recall_row(second, 1.0)) is True
     finally:
         async with second.pool.acquire() as conn:
             await conn.execute(f'DROP SCHEMA "{schema}" CASCADE')

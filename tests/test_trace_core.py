@@ -11,6 +11,7 @@ from bilinc.core.trace import (
     tombstone_payload,
 )
 
+SALT = b"k" * 32
 ULID = r"[0-9A-HJKMNP-TV-Z]{26}"
 
 
@@ -44,6 +45,7 @@ def test_recall_event_stores_hashes_and_keys_never_query_text_or_values():
         ],
         at=1_800_000_000.0,
         attribution={"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "mcp:Claude Code"},
+        salt=SALT,
     )
     assert row["kind"] == "recall"
     assert row["trust"] == TRUST_SERVER
@@ -60,15 +62,15 @@ def test_recall_event_stores_hashes_and_keys_never_query_text_or_values():
     assert "$25" not in repr(row)
     assert row["source"] == "mcp:Claude Code"
     assert row["session_id"] is None and row["prompt_id"] is None and row["sealed_by"] is None
-    assert row["event_hash"] == canonical_event_hash(row)
+    assert row["event_hash"] == canonical_event_hash(row, SALT)
 
 
 def test_event_hash_ignores_seal_and_hash_columns_but_covers_the_payload():
-    row = build_recall_event(query="q", profile="fast", results=[], at=1.0, attribution=None)
+    row = build_recall_event(query="q", profile="fast", results=[], at=1.0, attribution=None, salt=SALT)
     sealed = {**row, "sealed_by": "evt_x", "event_hash": "ignored"}
-    assert canonical_event_hash(sealed) == row["event_hash"]
+    assert canonical_event_hash(sealed, SALT) == row["event_hash"]
     changed = {**row, "payload": {**row["payload"], "profile": "deep"}}
-    assert canonical_event_hash(changed) != row["event_hash"]
+    assert canonical_event_hash(changed, SALT) != row["event_hash"]
 
 
 def test_batch_hash_is_sha256_of_the_concatenated_hashes():
@@ -79,12 +81,12 @@ def test_batch_hash_is_sha256_of_the_concatenated_hashes():
 
 def test_tombstone_replaces_only_the_purged_key():
     payload = {"results": [{"key": "a", "rank": 1}, {"key": "b", "rank": 2}]}
-    updated, changed = tombstone_payload(payload, "b")
+    updated, changed = tombstone_payload(payload, "b", SALT)
     assert changed is True
     assert updated["results"][0] == {"key": "a", "rank": 1}
     assert updated["results"][1]["key"].startswith("purged:")
     assert updated["results"][1]["purged"] is True
-    assert tombstone_payload(updated, "zzz") == (updated, False)
+    assert tombstone_payload(updated, "zzz", SALT) == (updated, False)
 
 
 def test_trace_seal_is_a_ledger_operation():
