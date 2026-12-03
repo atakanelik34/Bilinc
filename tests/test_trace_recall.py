@@ -16,11 +16,19 @@ async def test_recall_returns_before_the_trace_write_finishes(tmp_path):
     gate = asyncio.Event()
     original = plane.backend.append_trace_event
 
+    original_bulk = plane.backend.append_trace_events
+
     async def blocked(row):
         await gate.wait()
         return await original(row)
 
+    async def blocked_bulk(rows):
+        await gate.wait()
+        return await original_bulk(rows)
+
+    # The recorder writes a batch through append_trace_events and falls back to append_trace_event: block both.
     plane.backend.append_trace_event = blocked
+    plane.backend.append_trace_events = blocked_bulk
     try:
         result = await asyncio.wait_for(
             manager.recall(

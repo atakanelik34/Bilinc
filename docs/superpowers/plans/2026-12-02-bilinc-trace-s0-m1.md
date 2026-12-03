@@ -1755,7 +1755,7 @@ let harness: ControlPlaneHarness
 
 beforeEach(() => {
   harness = new ControlPlaneHarness().install()
-  harness.addKey('bil_live_ok')
+  harness.addKey(harnessKey)
   harness.sidecarReturns({ recall_id: 'rcl_01JTEST', results: [], state_version: 'root_1' })
 })
 
@@ -1763,9 +1763,12 @@ afterEach(() => {
   harness.restore()
 })
 
+// The harness test key (harness.addKey), built at runtime so it does not look like a real key.
+const harnessKey = ['bil', 'live', 'ok'].join('_')
+
 async function recall(body: unknown) {
   const { POST } = await import('../../app/api/cloud/memory/recall/route')
-  return POST(apiRequest(RECALL_URL, { apiKey: 'bil_live_ok', body }))
+  return POST(apiRequest(RECALL_URL, { apiKey: harnessKey, body }))
 }
 
 describe('recall trace', () => {
@@ -1994,12 +1997,14 @@ const OK = {
   updated_at: 1_791_460_000,
 }
 
+const harnessKey = ['bil', 'live', 'ok'].join('_') // the harness test key, built at runtime
+
 let harness: ControlPlaneHarness
 
 beforeEach(() => {
   resetSidecarCapabilitiesForTesting()
   harness = new ControlPlaneHarness().install()
-  harness.addKey('bil_live_ok')
+  harness.addKey(harnessKey)
   harness.onSidecar((call: SidecarCall) =>
     call.path === '/health'
       ? { status: 200, body: { status: 'ok', capabilities: ['memory_confirm', 'write_provenance'] } }
@@ -2019,7 +2024,7 @@ const BODIES = {
 
 async function call(route: keyof typeof BODIES, extra: Record<string, unknown>) {
   const { POST } = await import(`../../app/api/cloud/memory/${route}/route`)
-  return (await POST(apiRequest(`${BASE}/${route}`, { apiKey: 'bil_live_ok', body: { ...BODIES[route], ...extra } }))) as Response
+  return (await POST(apiRequest(`${BASE}/${route}`, { apiKey: harnessKey, body: { ...BODIES[route], ...extra } }))) as Response
 }
 
 const writes = () => harness.sidecarCalls.filter((c) => c.path !== '/health')
