@@ -14,10 +14,13 @@ Schema:
 - vector embedding: embedding (vector(384))
 """
 from __future__ import annotations
+import asyncio
 import json
 import re
 import time
 import logging
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 try:
     import asyncpg
@@ -33,8 +36,19 @@ from bilinc.core import postgres_chain_lock
 from bilinc.core.event_ledger import MemoryEvent, create_memory_event, event_from_dict
 from bilinc.observability.health import _redact_dsn
 from bilinc.storage.backend import StorageBackend
+from bilinc.core.trace import (
+    PEPPER_CHECK_NAME,
+    PEPPER_ENV,
+    derive_trace_salt,
+    pepper_fingerprint,
+    pepper_verdict,
+    trace_pepper,
+)
 from bilinc.storage.postgres_tenancy import TENANT_TABLES, quoted, search_path_setting, validate_schema_name
 logger = logging.getLogger(__name__)
+
+#: The pool-acquire bound in force for this task (None: wait as long as the pool takes); see `PostgresBackend.bounded_pool_waits`.
+_POOL_WAIT: ContextVar[Optional[float]] = ContextVar("bilinc_pg_pool_wait", default=None)
 
 # Full-text search document. It is built in Python from the decoded value,
 # because ``value`` is stored as JSON text with ``\uXXXX`` escapes for every
@@ -150,10 +164,102 @@ class PostgresBackend(StorageBackend):
         self.schema = validate_schema_name(schema) if schema is not None else None
         self.pool = None
         self._initialized = False
+        #: Per-schema salt for trace key commitments, derived from the server pepper at init(); never stored,
+        #: never returned by any API. None when no pepper is configured (trace digests then fail closed).
+        self.trace_salt: Optional[bytes] = None
+        #: True when the stored digests were made with another pepper than the current one (see `_check_trace_pepper`):
+        #: the salt is then withheld (`trace_salt` stays None) so no trace row is written and no purge is attempted.
+        self.trace_pepper_mismatch: bool = False
+        #: `pepper_fingerprint` of the store's derived salt, so of pepper and schema (see `_check_trace_pepper`); None without a pepper.
+        self._trace_fingerprint: Optional[str] = None
+
+    async def _check_trace_pepper(self, conn) -> None:
+        """Decide whether the current pepper and schema are the ones this store's trace data was made with; on a mismatch withhold the salt.
+
+        A rotated or wrong `BILINC_TRACE_PEPPER` (or a store copied into another schema) gives another salt, so every
+        stored digest would silently miss: a purge would find nothing and report success. The schema keeps a
+        fingerprint of its derived salt (`pepper_fingerprint`, one `trace_meta` row, never the pepper or the salt) and
+        compares it when a store opens; while digest rows exist one of them is recomputed as well. A schema with trace
+        rows but no fingerprint cannot be verified and fails closed; a fresh one gets the fingerprint, and of several
+        workers opening a fresh schema together the first one to insert decides (see `pepper_verdict`). On a mismatch
+        the store is trace-unready: `trace_salt` is None (no rows are written, tombstones refuse) and
+        `trace_pepper_mismatch` is True (a purge answers `trace_pepper_mismatch`).
+        """
+        self.trace_pepper_mismatch = False
+        if self.trace_salt is None or self._trace_fingerprint is None:
+            return
+        stored = await conn.fetchval("SELECT value FROM trace_meta WHERE name = $1", PEPPER_CHECK_NAME)
+        row_matches = await self._stored_digest_matches_salt(conn) if stored is not None else None
+        has_rows = False
+        if stored is None:
+            has_rows = bool(
+                await conn.fetchval("SELECT EXISTS (SELECT 1 FROM trace_events) OR EXISTS (SELECT 1 FROM trace_purged)")
+            )
+        ok, write = pepper_verdict(
+            stored=stored, current=self._trace_fingerprint, row_matches=row_matches, has_rows=has_rows
+        )
+        if write:
+            await conn.execute(
+                "INSERT INTO trace_meta (name, value) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING",
+                PEPPER_CHECK_NAME,
+                self._trace_fingerprint,
+            )
+            # Another worker may have written its own first: the stored value decides, whoever got there first.
+            ok = await conn.fetchval("SELECT value FROM trace_meta WHERE name = $1", PEPPER_CHECK_NAME) == self._trace_fingerprint
+        if not ok:
+            self.trace_pepper_mismatch = True
+            self.trace_salt = None
+            logger.warning(
+                "%s does not match this trace log (a rotated or wrong pepper, a store moved to another schema, or a "
+                "store whose pepper cannot be verified): trace is disabled for this store until the original pepper "
+                "is restored (scope %s)",
+                PEPPER_ENV,
+                self.schema or "public",
+            )
+
+    async def _stored_digest_matches_salt(self, conn) -> Optional[bool]:
+        """Whether one stored key digest recomputes from its name under the current salt; None when no row can tell."""
+        from bilinc.core.trace import stored_digest_matches_salt
+
+        columns = "payload::text AS payload, key_digest, result_key_digests"
+        record = await conn.fetchrow(f"SELECT {columns} FROM trace_events WHERE key_digest IS NOT NULL LIMIT 1")
+        if record is None:
+            record = await conn.fetchrow(f"SELECT {columns} FROM trace_events WHERE result_key_digests IS NOT NULL LIMIT 1")
+        if record is None:
+            return None
+        results = list(record["result_key_digests"]) if record["result_key_digests"] is not None else None
+        return stored_digest_matches_salt(json.loads(record["payload"] or "{}"), record["key_digest"], results, self.trace_salt)
+
+    def _derive_trace_salt(self) -> None:
+        pepper = trace_pepper()
+        self.trace_salt = derive_trace_salt(pepper, self.schema or "public") if pepper else None
+        self._trace_fingerprint = pepper_fingerprint(self.trace_salt) if self.trace_salt else None
+        if pepper is None:
+            logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
 
     async def init(self) -> None:
+        """Open the pool, create or migrate the schema and check the pepper.
+
+        A failed or cancelled open (a held migration lock timing out included) leaves nothing behind: the pool it
+        created is terminated and the backend stays uninitialised, so a caller that caches planes never caches one
+        that is half open.
+        """
+        try:
+            await self._init()
+        except BaseException:
+            pool, self.pool = self.pool, None
+            self._initialized = False
+            if pool is not None:
+                try:
+                    pool.terminate()
+                except Exception as error:
+                    logger.warning("Terminating the pool of a failed open raised %s", type(error).__name__)
+            raise
+
+    async def _init(self) -> None:
         if asyncpg is None:
             raise ImportError("asyncpg is required for PostgreSQL backend: pip install asyncpg")
+        self._derive_trace_salt()
         if self.schema:
             # The schema must exist before any pooled connection pins its
             # search_path to it; otherwise tables would silently land in public.
@@ -167,7 +273,7 @@ class PostgresBackend(StorageBackend):
             self.pool = await asyncpg.create_pool(
                 dsn=self.dsn,
                 min_size=0,
-                max_size=4,
+                max_size=5,
                 max_inactive_connection_lifetime=60.0,
                 server_settings={"search_path": search_path_setting(self.schema)},
             )
@@ -345,6 +451,65 @@ class PostgresBackend(StorageBackend):
                 CREATE INDEX IF NOT EXISTS idx_memory_events_memory_key ON memory_events(memory_key);
                 CREATE INDEX IF NOT EXISTS idx_memory_events_time ON memory_events(time);
             """)
+            # Append-only trace log (spec 5.1): inserts, reads and the sealed_by stamp; nothing else.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS trace_events (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    trust TEXT NOT NULL,
+                    at DOUBLE PRECISION NOT NULL,
+                    received_at DOUBLE PRECISION NOT NULL,
+                    actor_id_hash TEXT,
+                    connection TEXT,
+                    source TEXT,
+                    session_id TEXT,
+                    prompt_id TEXT,
+                    tool_use_id TEXT,
+                    ref_id TEXT,
+                    payload JSONB NOT NULL DEFAULT '{}',
+                    sealed_by TEXT,
+                    event_hash TEXT NOT NULL,
+                    key_digest TEXT,
+                    result_key_digests TEXT[]
+                );
+                CREATE INDEX IF NOT EXISTS idx_trace_events_prompt ON trace_events(session_id, prompt_id, at);
+                CREATE INDEX IF NOT EXISTS idx_trace_events_ref ON trace_events(ref_id);
+                CREATE INDEX IF NOT EXISTS idx_trace_events_kind_at ON trace_events(kind, at);
+                CREATE INDEX IF NOT EXISTS idx_trace_events_unsealed ON trace_events(at, id) WHERE sealed_by IS NULL;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem
+                    ON trace_events(session_id, tool_use_id, kind) WHERE tool_use_id IS NOT NULL;
+                -- Purge tombstoning finds the rows naming a key by its keyed digest, without scanning the table
+                -- and without the name: write rows by key_digest, recall rows by containment in
+                -- result_key_digests (aligned with payload->'results'). Neither column is part of event_hash.
+                CREATE INDEX IF NOT EXISTS idx_trace_events_sealed_by
+                    ON trace_events(sealed_by) WHERE sealed_by IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_trace_events_key_digest
+                    ON trace_events(key_digest) WHERE key_digest IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_trace_events_result_key_digests
+                    ON trace_events USING GIN (result_key_digests);
+            """)
+            # Keys purged from the trace log, by keyed digest only (spec 12): every worker's writer and every seal
+            # checks it, so no key name has to be remembered in memory. A row stays once a purge has happened (it is
+            # only removed to undo a mark whose purge failed with the key alive); `rewritten_at` is stamped when the
+            # key is written again (NULL while the purge is the last word); `committed_at` is stamped once the purge's
+            # removal and history purge have succeeded (NULL = pending: the row only hides names, no stored row is
+            # rewritten for it); `cleaned_at` is stamped once the tombstone of the rows written before the purge has
+            # finished (NULL until then).
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS trace_purged (
+                    digest TEXT PRIMARY KEY,
+                    purged_at DOUBLE PRECISION NOT NULL,
+                    rewritten_at DOUBLE PRECISION,
+                    cleaned_at DOUBLE PRECISION,
+                    committed_at DOUBLE PRECISION
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_trace_purged_pending ON trace_purged(purged_at) "
+                "WHERE cleaned_at IS NULL AND committed_at IS NOT NULL"
+            )
+            # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
+            await conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -386,7 +551,14 @@ class PostgresBackend(StorageBackend):
             # find the version already recorded. A session lock, so backfill
             # batches still commit one by one and saves are not blocked.
             lock = "SELECT {}(hashtext('bilinc_schema_migration:' || current_schema()))"
-            await conn.execute(lock.format("pg_advisory_lock"))
+            # Bounded like the project mutation lock: a migration another process holds for longer than the bound fails
+            # this open (the retryable `audit_store_unavailable`; `init` leaves nothing behind) instead of waiting for ever.
+            await conn.execute("SELECT set_config('lock_timeout', $1, false)", postgres_chain_lock.SCHEMA_MIGRATION_LOCK_TIMEOUT)
+            try:
+                await conn.execute(lock.format("pg_advisory_lock"))
+            except asyncpg.exceptions.LockNotAvailableError as error:
+                raise ValueError("audit_store_unavailable") from error
+            await conn.execute("RESET lock_timeout")  # the backfill below runs under the lock, not under its bound
             try:
                 current = await conn.fetchrow("SELECT version FROM schema_version ORDER BY version DESC LIMIT 1")
                 if current is not None and current["version"] < 3:
@@ -405,6 +577,7 @@ class PostgresBackend(StorageBackend):
                     await conn.execute(lock.format("pg_advisory_unlock"))
                 except Exception:
                     pass  # the pool's reset query releases it; keep the first error
+            await self._check_trace_pepper(conn)
             if self.schema:
                 # Fail closed: every table must resolve inside the tenant schema,
                 # so no query can fall through to a shared table in public.
@@ -502,6 +675,7 @@ class PostgresBackend(StorageBackend):
         memory_key: Optional[str] = None,
         ids: Optional[List[str]] = None,
         limit: Optional[int] = None,
+        newest_first: bool = False,
     ) -> List[MemoryEvent]:
         if not self._initialized:
             await self.init()
@@ -522,7 +696,7 @@ class PostgresBackend(StorageBackend):
         sql = "SELECT * FROM memory_events"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY time ASC, id ASC"
+        sql += " ORDER BY time DESC, id DESC" if newest_first else " ORDER BY time ASC, id ASC"
         if limit is not None:
             params.append(int(limit))
             sql += f" LIMIT ${len(params)}"
@@ -1366,6 +1540,591 @@ class PostgresBackend(StorageBackend):
                 json.dumps({"purged": True}),
             )
         return int(result.split()[-1])
+
+    _TRACE_COLUMNS = (
+        "id", "kind", "trust", "at", "received_at", "actor_id_hash", "connection", "source",
+        "session_id", "prompt_id", "tool_use_id", "ref_id", "payload", "sealed_by", "event_hash",
+    )
+
+    @staticmethod
+    def _trace_row(record) -> dict:
+        row = dict(record)
+        payload = row.get("payload")
+        row["payload"] = json.loads(payload) if isinstance(payload, str) else (payload or {})
+        return row
+
+    #: Columns written on insert: the row's own plus the two derived digest columns (never read back into a row).
+    _TRACE_INSERT_COLUMNS = _TRACE_COLUMNS + ("key_digest", "result_key_digests")
+
+    def _trace_insert_values(self, row: dict) -> list:
+        """The row's values for `_TRACE_INSERT_COLUMNS`: the payload as JSON text plus the digests derived from its key names."""
+        from bilinc.core.trace import row_key_digests
+
+        values = [row.get(column) for column in self._TRACE_COLUMNS]
+        payload = row.get("payload") or {}
+        values[self._TRACE_COLUMNS.index("payload")] = json.dumps(payload, sort_keys=True)
+        own, results = row_key_digests(payload, self.trace_salt) if self.trace_salt is not None else (None, None)
+        values.append(own)
+        values.append(results if results is not None and any(d is not None for d in results) else None)
+        return values
+
+    @staticmethod
+    def _trace_placeholder(column: str, position: int) -> str:
+        if column == "payload":
+            return f"${position}::jsonb"
+        if column == "result_key_digests":
+            return f"${position}::text[]"
+        return f"${position}"
+
+    async def append_trace_event(self, row: dict) -> bool:
+        """Insert one trace event; False when its id or (session_id, tool_use_id, kind) is already stored."""
+        if not self._initialized:
+            await self.init()
+        placeholders = ", ".join(self._trace_placeholder(column, i) for i, column in enumerate(self._TRACE_INSERT_COLUMNS, start=1))
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                f"INSERT INTO trace_events ({', '.join(self._TRACE_INSERT_COLUMNS)}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+                *self._trace_insert_values(row),
+            )
+        return result.split()[-1] == "1"
+
+    async def append_trace_events(self, rows: List[dict]) -> int:
+        """Insert trace events in one statement; returns how many were stored (rows already present are skipped).
+
+        All or nothing: one bad row fails the statement, and the caller retries row by row.
+        """
+        if not rows:
+            return 0
+        if not self._initialized:
+            await self.init()
+        width = len(self._TRACE_INSERT_COLUMNS)
+        groups: list[str] = []
+        values: list = []
+        for index, row in enumerate(rows):
+            offset = index * width
+            groups.append(
+                "("
+                + ", ".join(
+                    self._trace_placeholder(column, offset + i) for i, column in enumerate(self._TRACE_INSERT_COLUMNS, start=1)
+                )
+                + ")"
+            )
+            values.extend(self._trace_insert_values(row))
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                f"INSERT INTO trace_events ({', '.join(self._TRACE_INSERT_COLUMNS)}) VALUES {', '.join(groups)} "
+                "ON CONFLICT DO NOTHING",
+                *values,
+            )
+        return int(result.split()[-1])
+
+    async def list_trace_events(
+        self,
+        *,
+        kind: Optional[str] = None,
+        unsealed_only: bool = False,
+        sealed_by: Optional[str] = None,
+        before: Optional[float] = None,
+        since_at: Optional[float] = None,
+        until_at: Optional[float] = None,
+        limit: Optional[int] = None,
+        newest_first: bool = False,
+        ids: Optional[List[str]] = None,
+    ) -> List[dict]:
+        if ids is not None and not ids:
+            return []
+        if not self._initialized:
+            await self.init()
+        clauses: list[str] = []
+        params: list[object] = []
+        if ids is not None:
+            params.append(list(ids))
+            clauses.append(f"id = ANY(${len(params)}::text[])")
+        if kind is not None:
+            params.append(kind)
+            clauses.append(f"kind = ${len(params)}")
+        if unsealed_only:
+            clauses.append("sealed_by IS NULL")
+        if sealed_by is not None:
+            params.append(sealed_by)
+            clauses.append(f"sealed_by = ${len(params)}")
+        if before is not None:
+            params.append(before)
+            clauses.append(f"at < ${len(params)}")
+        if since_at is not None:
+            params.append(since_at)
+            clauses.append(f"at >= ${len(params)}")
+        if until_at is not None:
+            params.append(until_at)
+            clauses.append(f"at <= ${len(params)}")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if newest_first else "ASC"
+        sql = f"SELECT {', '.join(self._TRACE_COLUMNS)} FROM trace_events{where} ORDER BY at {order}, id {order}"
+        if limit is not None:
+            params.append(int(limit))
+            sql += f" LIMIT ${len(params)}"
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch(sql, *params)
+        return [self._trace_row(record) for record in records]
+
+    async def mark_trace_sealed(self, ids: List[str], seal_id: str) -> int:
+        """Stamp unsealed rows with the seal that covers them; already sealed rows are left alone."""
+        if not ids:
+            return 0
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE trace_events SET sealed_by = $1 WHERE sealed_by IS NULL AND id = ANY($2::text[])", seal_id, ids
+            )
+        return int(result.split()[-1])
+
+    #: Seconds a pool acquire waits inside `bounded_pool_waits(...)` when the caller names no bound (the purge sweep's).
+    SWEEP_POOL_ACQUIRE_WAIT = 2.0
+
+    @contextmanager
+    def bounded_pool_waits(self, timeout: Optional[float] = None):
+        """For the calls made inside the block (by this task and the tasks it starts): every pool acquire of the trace
+        guard and ledger methods (`trace_seal_guard`, `trace_purge_rows`, `tombstone_trace_digest`, `mark_trace_cleaned`)
+        waits at most `timeout` seconds (default `SWEEP_POOL_ACQUIRE_WAIT`), so a caller that holds the project's
+        mutation exclusion never waits on an exhausted pool for longer than that. `trace_seal_guard` then yields False
+        (the round is skipped); the other methods raise `asyncio.TimeoutError`.
+        """
+        token = _POOL_WAIT.set(self.SWEEP_POOL_ACQUIRE_WAIT if timeout is None else float(timeout))
+        try:
+            yield
+        finally:
+            _POOL_WAIT.reset(token)
+
+    @asynccontextmanager
+    async def _trace_conn(self, *, none_on_timeout: bool = False):
+        """A pooled connection, waiting for one at most as long as `bounded_pool_waits` says (unbounded outside it).
+
+        When the bound runs out this raises `asyncio.TimeoutError`, or yields None with `none_on_timeout`.
+        """
+        timeout = _POOL_WAIT.get()
+        if timeout is None:
+            async with self.pool.acquire() as conn:
+                yield conn
+            return
+        conn = None
+        try:
+            conn = await self.pool.acquire(timeout=timeout)
+        except asyncio.TimeoutError:
+            if not none_on_timeout:
+                raise
+        if conn is None:
+            yield None
+            return
+        try:
+            yield conn
+        finally:
+            await self.pool.release(conn)
+
+    @asynccontextmanager
+    async def trace_seal_guard(self):
+        """Hold the per-schema trace seal lock for the length of the block; yields False when another worker holds it.
+
+        The lock is transaction-scoped on a connection kept for the whole block, so it is released on exit,
+        on error and when the connection drops. The seal's own ledger append and row stamps use other pooled
+        connections. Inside `bounded_pool_waits` a pool with no free connection yields False after the bound.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self._trace_conn(none_on_timeout=True) as conn:
+            if conn is None:
+                yield False
+                return
+            async with conn.transaction():
+                yield bool(await conn.fetchval(postgres_chain_lock.trace_seal_try_lock_sql()))
+
+    #: Seconds a durable mutation waits for the cross-process project lock (and for a pool connection to hold it on).
+    PROJECT_MUTATION_LOCK_WAIT = 30.0
+    #: Seconds the sweep's try-guard waits for a pool connection before it gives the round up.
+    PROJECT_TRY_GUARD_ACQUIRE_WAIT = 2.0
+
+    def _project_lock_schema(self) -> str:
+        """The schema name the project's advisory lock is keyed on (`postgres_chain_lock.PROJECT_MUTATION_LOCK_KEY_SQL`):
+        the tenant schema, or `public` for a backend without one. `purge_project` derives the same key from the same name."""
+        return self.schema or "public"
+
+    @asynccontextmanager
+    async def project_mutation_guard(self):
+        """Hold the project's cross-process mutation lock for the length of the block, waiting for it for up to 30 s.
+
+        The runtime wraps every durable mutation of the project (commit, revise, forget, snapshots, ...) in this, after
+        its own in-process lock, so two workers never mutate one project at once; that is what lets a purge's whole
+        sequence run without another writer re-creating the key. The lock is a session-level advisory lock (key:
+        `postgres_chain_lock.project_mutation_lock_sql`) taken on a dedicated pooled connection that stays checked out
+        for the whole block; every statement the mutation itself runs uses other connections, so it never asks for
+        this lock again. A wait longer than `PROJECT_MUTATION_LOCK_WAIT` (the server's `lock_timeout` on the lock
+        statement, or no free pool connection) raises the retryable `audit_store_unavailable`. The lock is always
+        released in `finally`; when that fails the connection is discarded (closing the session drops the lock too),
+        and returning a connection to the pool also runs asyncpg's `pg_advisory_unlock_all()`.
+        """
+        if not self._initialized:
+            await self.init()
+        try:
+            conn = await self.pool.acquire(timeout=self.PROJECT_MUTATION_LOCK_WAIT)
+        except asyncio.TimeoutError as error:
+            raise ValueError("audit_store_unavailable") from error
+        locked = False
+        try:
+            await conn.execute(
+                "SELECT set_config('lock_timeout', $1, false)", postgres_chain_lock.PROJECT_MUTATION_LOCK_TIMEOUT
+            )
+            try:
+                await conn.execute(postgres_chain_lock.project_mutation_lock_sql(wait=True), self._project_lock_schema())
+            except asyncpg.exceptions.LockNotAvailableError as error:
+                raise ValueError("audit_store_unavailable") from error
+            locked = True
+            await conn.execute("RESET lock_timeout")
+            yield
+        finally:
+            await self._release_project_lock(conn, locked)
+
+    @asynccontextmanager
+    async def project_mutation_try_guard(self):
+        """`project_mutation_guard` without waiting: yields True with the lock held, False when another worker holds it.
+
+        For the background purge sweep, which must never finish a ledger row while a mutation of the project is in
+        progress and so skips its round instead of waiting. That includes the wait for a pool connection to hold the
+        lock on: the caller holds the project's in-process lock meanwhile, so it is bounded by
+        `PROJECT_TRY_GUARD_ACQUIRE_WAIT` and a pool with no free connection yields False (the round is skipped).
+        """
+        if not self._initialized:
+            await self.init()
+        try:
+            conn = await self.pool.acquire(timeout=self.PROJECT_TRY_GUARD_ACQUIRE_WAIT)
+        except asyncio.TimeoutError:
+            yield False
+            return
+        locked = False
+        try:
+            locked = bool(
+                await conn.fetchval(postgres_chain_lock.project_mutation_lock_sql(wait=False), self._project_lock_schema())
+            )
+            yield locked
+        finally:
+            await self._release_project_lock(conn, locked)
+
+    async def _release_project_lock(self, conn, locked: bool) -> None:
+        """Unlock and give the connection back; a connection that cannot be unlocked is terminated, never reused."""
+        try:
+            if locked:
+                await conn.execute(postgres_chain_lock.project_mutation_unlock_sql(), self._project_lock_schema())
+        except Exception as error:
+            # The exception type only. The session ends with its locks, and the pool opens a fresh connection when needed.
+            logger.warning("project mutation lock could not be released (%s); its connection is discarded", type(error).__name__)
+            conn.terminate()
+        except BaseException:
+            conn.terminate()
+            raise
+        finally:
+            await self.pool.release(conn)
+
+    async def list_trace_seal_batches(self, older_than: float, limit: int = 200) -> List[dict]:
+        """Sealed batches whose every row is older than `older_than` (oldest first): `[{seal_id, count}]`.
+
+        A batch with even one newer row is not listed, and unsealed rows are never part of one.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch(
+                "SELECT sealed_by AS seal_id, count(*) AS count FROM trace_events WHERE sealed_by IS NOT NULL "
+                "GROUP BY sealed_by HAVING max(at) < $1 ORDER BY min(at), sealed_by LIMIT $2",
+                float(older_than),
+                int(limit),
+            )
+        return [{"seal_id": r["seal_id"], "count": int(r["count"])} for r in records]
+
+    async def delete_trace_batches(self, seal_ids: List[str], older_than: float) -> int:
+        """Delete whole sealed batches; a batch that still holds a row at or after `older_than` is left alone."""
+        if not seal_ids:
+            return 0
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "DELETE FROM trace_events t WHERE t.sealed_by = ANY($1::text[]) AND NOT EXISTS ("
+                "SELECT 1 FROM trace_events n WHERE n.sealed_by = t.sealed_by AND n.at >= $2)",
+                seal_ids,
+                float(older_than),
+            )
+        return int(result.split()[-1])
+
+    #: The ledger gate every stored-row tombstone shares: `$3` true skips it (the direct, ungated `tombstone_trace_key`);
+    #: otherwise a row is rewritten only when the key's ledger row is COMMITTED and the row is older than its
+    #: `rewritten_at` (any age while NULL). The cutoff is read here, inside the UPDATE, from the ledger row as it is now,
+    #: never from a value a caller read earlier: a worker that stamps the key between a caller's read and this statement
+    #: still keeps the name in the rows it writes afterwards.
+    _TOMBSTONE_GATE_SQL = (
+        "($3::boolean OR EXISTS (SELECT 1 FROM trace_purged p WHERE p.digest = $1::text AND p.committed_at IS NOT NULL "
+        "AND (p.rewritten_at IS NULL OR t.at < p.rewritten_at)))"
+    )
+    #: Write rows found by `key_digest` (index): the key name becomes the marker (and `ref_id` too), `purged` is set.
+    _TOMBSTONE_WRITES_SQL = (
+        "UPDATE trace_events AS t SET "
+        "payload = jsonb_set(jsonb_set(t.payload, '{key}', to_jsonb($2::text)), '{purged}', 'true'::jsonb), "
+        "ref_id = CASE WHEN t.kind = 'write' THEN $2::text ELSE t.ref_id END, "
+        "key_digest = NULL "
+        "WHERE t.key_digest = $1::text AND " + _TOMBSTONE_GATE_SQL + " RETURNING t.id"
+    )
+    #: Recall rows found by containment in `result_key_digests` (GIN index), which is aligned with `payload->'results'`:
+    #: the items at the matching positions get the marker and `purged`, the others are carried over in order, and the
+    #: digest is cleared from its position.
+    _TOMBSTONE_RECALLS_SQL = (
+        "UPDATE trace_events AS t SET payload = jsonb_set(t.payload, '{results}', ("
+        "SELECT jsonb_agg(CASE WHEN t.result_key_digests[position] = $1::text "
+        "THEN item || jsonb_build_object('key', $2::text, 'purged', true) ELSE item END ORDER BY position) "
+        "FROM jsonb_array_elements(t.payload->'results') WITH ORDINALITY AS results(item, position))), "
+        "result_key_digests = array_replace(t.result_key_digests, $1::text, NULL) "
+        "WHERE t.result_key_digests @> ARRAY[$1::text] AND " + _TOMBSTONE_GATE_SQL + " RETURNING t.id"
+    )
+    #: Whether any row still names the key (the same two index paths as the tombstone, read-only).
+    _NAMES_KEY_SQL = (
+        "SELECT EXISTS (SELECT 1 FROM trace_events WHERE key_digest = $1::text) "
+        "OR EXISTS (SELECT 1 FROM trace_events WHERE result_key_digests @> ARRAY[$1::text])"
+    )
+
+    async def tombstone_trace_key(self, key: str) -> int:
+        """Rewrite every stored row naming `key`, whatever the ledger says (direct use and tests); see `_tombstone`."""
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        return await self._tombstone(key_digest(self.trace_salt, key), ledger=False)
+
+    async def tombstone_trace_digest(self, digest: str) -> int:
+        """Replace a purged key's name in the stored rows the purge ledger says are due; stored event hashes stay.
+
+        The one path every stored-row tombstone takes (the seal's, `finish_purge`, the sweep). The ledger row is read
+        inside the UPDATEs, not by the caller: only a COMMITTED row counts, and only trace rows older than its
+        `rewritten_at` are rewritten (any age while it is NULL), so a key written again since the caller looked keeps
+        its name in the rows built after the stamp. A digest with no committed row rewrites nothing.
+        """
+        return await self._tombstone(digest, ledger=True)
+
+    async def _tombstone(self, digest: str, *, ledger: bool) -> int:
+        """Replace a key's name in recall results and write events, found by the key's digest; returns the rows rewritten.
+
+        Write rows also get their `ref_id` (`key@version`) replaced, and a rewritten row loses the digest from both
+        derived columns. Two set-based UPDATEs in one transaction, both found through an index: the cost does not grow
+        with the number of rows that do not name the key, there is no per-row round trip, and the name is not needed.
+        `ledger` applies the ledger gate (`_TOMBSTONE_GATE_SQL`).
+        """
+        from bilinc.core.trace import digest_marker
+
+        if not self._initialized:
+            await self.init()
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        marker = digest_marker(digest)
+        async with self._trace_conn() as conn:
+            async with conn.transaction():
+                writes = await conn.fetch(self._TOMBSTONE_WRITES_SQL, digest, marker, not ledger)
+                recalls = await conn.fetch(self._TOMBSTONE_RECALLS_SQL, digest, marker, not ledger)
+        # A row can name the key in both slots and be touched by both statements: count distinct rows.
+        return len({record["id"] for record in (*writes, *recalls)})
+
+    async def has_trace_key(self, key: str) -> bool:
+        """Whether any stored trace row still names `key` (read-only; tombstoned rows do not count)."""
+        from bilinc.core.trace import key_digest
+
+        if not self._initialized:
+            await self.init()
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        async with self.pool.acquire() as conn:
+            return bool(await conn.fetchval(self._NAMES_KEY_SQL, key_digest(self.trace_salt, key)))
+
+    #: The database's clock as epoch seconds (double precision). The ledger's `purged_at` and `rewritten_at` come from it
+    #: (not from a worker's), so they agree whichever worker writes them.
+    _DB_EPOCH_SQL = "date_part('epoch', clock_timestamp())"
+
+    async def trace_clock(self) -> float:
+        """The clock the ledger's times come from (epoch seconds): the database's, shared by every worker."""
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            return float(await conn.fetchval(f"SELECT {self._DB_EPOCH_SQL}"))
+
+    async def mark_trace_purged(self, key: str, purged_at: Optional[float] = None) -> float:
+        """Record that `key` is being purged from the trace log (its digest only); returns the `purged_at` it wrote.
+
+        The row is written pending (`committed_at` NULL): writers scrub the name from the rows they insert, but no stored row (a seal's included) is
+        rewritten for it until `commit_trace_purge` says the purge happened. A repeated purge refreshes the time and
+        clears `rewritten_at`, `committed_at` and `cleaned_at`: the purge is the last word again, pending again, and its
+        tombstone is unfinished.
+
+        `purged_at` is written exactly as given (the runtime chooses it, so a settle after an unknown outcome can tell its
+        own row from another purge's); without it the database's clock is used.
+        """
+        from bilinc.core.trace import key_digest
+
+        if not self._initialized:
+            await self.init()
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        async with self.pool.acquire() as conn:
+            written = await conn.fetchval(
+                "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at, committed_at) "
+                f"VALUES ($1, COALESCE($2::double precision, {self._DB_EPOCH_SQL}), NULL, NULL, NULL) "
+                "ON CONFLICT (digest) DO UPDATE SET purged_at = EXCLUDED.purged_at, rewritten_at = NULL, "
+                "cleaned_at = NULL, committed_at = NULL RETURNING purged_at",
+                key_digest(self.trace_salt, key),
+                None if purged_at is None else float(purged_at),
+            )
+        return float(written)
+
+    async def commit_trace_purge(self, digest: str, purged_at: float) -> bool:
+        """The purge this mark recorded has happened: `committed_at = now`. One UPDATE; returns whether the row was stamped.
+
+        Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never committed
+        by this one. Only a committed row lets a stored trace row be rewritten (a seal, `finish_purge`, the sweep).
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                "UPDATE trace_purged SET committed_at = $3 WHERE digest = $1 AND purged_at = $2",
+                digest,
+                float(purged_at),
+                time.time(),
+            )
+        return int(result.split()[-1]) > 0
+
+    async def restore_trace_purged(self, digest: str, previous: Optional[dict], purged_at: float) -> bool:
+        """Undo a `mark_trace_purged` whose purge did not happen: put the ledger row back the way it was.
+
+        `previous` is the row as `trace_purge_rows` returned it before the mark (None when there was none: the row is
+        deleted). Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never
+        undone. Returns whether the row was restored.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            if previous is None:
+                result = await conn.execute(
+                    "DELETE FROM trace_purged WHERE digest = $1 AND purged_at = $2", digest, float(purged_at)
+                )
+            else:
+                result = await conn.execute(
+                    "UPDATE trace_purged SET purged_at = $3, rewritten_at = $4, cleaned_at = $5, committed_at = $6 "
+                    "WHERE digest = $1 AND purged_at = $2",
+                    digest,
+                    float(purged_at),
+                    previous["purged_at"],
+                    previous["rewritten_at"],
+                    previous["cleaned_at"],
+                    previous.get("committed_at"),
+                )
+        return int(result.split()[-1]) > 0
+
+    async def mark_trace_rewritten(self, key: str) -> int:
+        """The key was written again: rows written from now on keep its name. Returns the ledger rows stamped.
+
+        One UPDATE. Only the first write after a purge stamps (a later one must not move the stamp forward, or it
+        would scrub this life's earlier rows); a key that was never purged has no row and nothing happens; a row is
+        never deleted. The stamp is the database's clock (`date_part('epoch', clock_timestamp())`, one clock for every worker), but never earlier than 1 ms after the row's `purged_at`: a
+        purge's own event carries `purged_at` as its time, so it is always older than the stamp and is scrubbed whatever
+        the clocks say.
+
+        Raises `trace_pepper_unavailable` when the store has no usable salt; the runtime stamps BEFORE the durable write
+        (`ProjectRuntimeManager._stamp_trace_before_write`), refuses the write when a store that has a salt fails here,
+        and counts the stamp it could not make when there is no salt.
+        """
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            # No usable salt (no pepper, or one that does not match the store): the stamp cannot be made. Raised, not
+            # returned as 0, so the caller counts and logs a stamp that was lost instead of dropping it silently.
+            raise ValueError("trace_pepper_unavailable")
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                f"UPDATE trace_purged SET rewritten_at = GREATEST({self._DB_EPOCH_SQL}, purged_at + 0.001) "
+                "WHERE digest = $1 AND rewritten_at IS NULL",
+                key_digest(self.trace_salt, key),
+            )
+        return int(result.split()[-1])
+
+    async def trace_purge_rows(
+        self,
+        *,
+        digests: Optional[List[str]] = None,
+        unfinished_only: bool = False,
+        committed_only: bool = False,
+        limit: Optional[int] = None,
+    ) -> List[dict]:
+        """Ledger rows as `[{digest, purged_at, rewritten_at, cleaned_at, committed_at}]`, oldest purge first.
+
+        `digests` narrows to those keys; `committed_only` keeps the rows whose purge is committed; `unfinished_only`
+        keeps the committed rows whose tombstone is unfinished (`cleaned_at` NULL); `limit` caps the count. A pending
+        row (`committed_at` NULL) is returned only when neither flag is set.
+        """
+        if digests is not None and not digests:
+            return []
+        if not self._initialized:
+            await self.init()
+        clauses: list[str] = []
+        params: list = []
+        if digests is not None:
+            params.append(list(digests))
+            clauses.append(f"digest = ANY(${len(params)}::text[])")
+        if committed_only or unfinished_only:
+            clauses.append("committed_at IS NOT NULL")
+        if unfinished_only:
+            clauses.append("cleaned_at IS NULL")
+        sql = "SELECT digest, purged_at, rewritten_at, cleaned_at, committed_at FROM trace_purged"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY purged_at, digest"
+        if limit is not None:
+            params.append(int(limit))
+            sql += f" LIMIT ${len(params)}"
+        async with self._trace_conn() as conn:
+            records = await conn.fetch(sql, *params)
+        return [dict(record) for record in records]
+
+    async def mark_trace_cleaned(self, digest: str, purged_at: float, rewritten_at: Optional[float]) -> bool:
+        """Say the tombstone of the rows written before the purge has finished: `cleaned_at = now`.
+
+        Compare-and-set on the ledger state the tombstone ran against (`purged_at` and `rewritten_at` as read, and the
+        row committed): a new purge or a rewrite since then leaves the row pending for another pass. Returns whether the
+        row was stamped.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self._trace_conn() as conn:
+            result = await conn.execute(
+                "UPDATE trace_purged SET cleaned_at = $4 WHERE digest = $1 AND purged_at = $2 "
+                "AND rewritten_at IS NOT DISTINCT FROM $3::double precision AND committed_at IS NOT NULL",
+                digest,
+                float(purged_at),
+                rewritten_at,
+                time.time(),
+            )
+        return int(result.split()[-1]) > 0
+
+    async def trace_purged_digests(self, digests: List[str], *, committed_only: bool = False) -> Dict[str, Optional[float]]:
+        """The ledger rows for these key digests as `{digest: rewritten_at or None}`: one query for the whole list.
+
+        Pending and committed rows both count (the scrub that hides names applies to both); `committed_only` keeps the
+        committed ones (what a stored row may be rewritten for).
+        """
+        if not digests:
+            return {}
+        if not self._initialized:
+            await self.init()
+        extra = " AND committed_at IS NOT NULL" if committed_only else ""
+        async with self.pool.acquire() as conn:
+            records = await conn.fetch(
+                f"SELECT digest, rewritten_at FROM trace_purged WHERE digest = ANY($1::text[]){extra}", list(digests)
+            )
+        return {record["digest"]: record["rewritten_at"] for record in records}
 
     async def delete_claims_for_memory_key(self, memory_key: str) -> int:
         if not self._initialized:

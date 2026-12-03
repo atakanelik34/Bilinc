@@ -14,6 +14,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from bilinc.cloud.runtime import ProjectRuntimeManager
+from bilinc.cloud.trace_log import PRUNE_MIN_DAYS
+from bilinc.core.trace import trace_pepper
 from bilinc.observability import stage_timing
 from bilinc.core.postgres_audit_sync import describe_error, is_connection_failure
 
@@ -50,7 +52,29 @@ SIDECAR_CAPABILITIES = [
     # snapshots; DELETE /v1/projects/{id} removes a whole project.
     "memory_purge",
     "project_purge",
+    # Recall returns `recall_id` and logs a `recall` trace event; `trace` carries who asked.
+    "recall_trace",
+    # Revise, forget and confirm accept `source`, `session_id` and `trace`: provenance lands in the audit
+    # trail and a `server_observed` write trace event is logged.
+    "write_provenance",
+    # POST /v1/projects/{id}/trace/recalls lists logged recalls (newest first, `before` cursor) for the dashboard.
+    "trace_recall_log",
+    # POST /v1/projects/{id}/trace/seals/{seal_id}/verify re-checks one trace seal: {seal_id, checked, ok, tombstoned}.
+    "trace_seal_verify",
+    # POST /v1/projects/{id}/trace/prune {older_than_days} deletes whole sealed trace batches older than that
+    # (retention, spec 17.1) and logs a `trace_prune` ledger event: {seals_pruned, rows_pruned, older_than}.
+    "trace_prune",
 ]
+
+# Capabilities that need BILINC_TRACE_PEPPER (digests, seals, purge tombstones). Without a valid pepper they are
+# not advertised, so the control plane shows "not available yet" instead of an empty log.
+# `write_provenance` is not here: source/session land in the audit trail without the pepper.
+TRACE_CAPABILITIES = frozenset({"recall_trace", "trace_recall_log", "trace_seal_verify", "trace_prune"})
+
+
+def trace_ready() -> bool:
+    """True when a valid trace pepper is configured. Reports presence only, never the value."""
+    return trace_pepper() is not None
 
 
 class CommitRequest(BaseModel):
@@ -67,6 +91,15 @@ class CommitRequest(BaseModel):
     if_absent: bool = False
 
 
+class TraceAttribution(BaseModel):
+    """Who asked, as the control plane saw it. Ids arrive already hashed; raw user ids never reach the sidecar."""
+
+    actor_id_hash: str | None = Field(default=None, max_length=128)
+    connection: str | None = Field(default=None, max_length=128)
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+
+
 class RecallRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4096)
     profile: str = "balanced"
@@ -74,6 +107,7 @@ class RecallRequest(BaseModel):
     memory_types: list[str] | None = None
     explain: bool = False
     query_timestamp: str | None = Field(default=None, max_length=64)
+    trace: TraceAttribution | None = None
 
 
 class ReviseRequest(BaseModel):
@@ -83,6 +117,10 @@ class ReviseRequest(BaseModel):
     strategy: str = "entrenchment"
     reason: str | None = Field(default=None, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+    #: Not part of the mutation: it only labels the write trace event. Keep it out of any request hash.
+    trace: TraceAttribution | None = None
 
 
 class ForgetRequest(BaseModel):
@@ -90,18 +128,33 @@ class ForgetRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
     purge: bool = False
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+    trace: TraceAttribution | None = None
 
 
 class ConfirmRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
     reason: str | None = Field(default=None, max_length=512)
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+    trace: TraceAttribution | None = None
 
 
 class HistoryRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
     limit: int = Field(default=20, ge=1, le=MAX_HISTORY_LIMIT)
     values: Literal["full", "preview", "none"] = "full"
+
+
+class RecallLogRequest(BaseModel):
+    limit: int = Field(default=50, ge=1, le=100)
+    before: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class TracePruneRequest(BaseModel):
+    older_than_days: int = Field(ge=PRUNE_MIN_DAYS, le=3650, strict=True)
 
 
 class ListRequest(BaseModel):
@@ -153,6 +206,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "invalid_request",
         "invalid_cursor",
         "memory_not_found",
+        "seal_not_found",
         "memory_exists",
         "snapshot_not_found",
         "snapshot_unreadable",
@@ -164,11 +218,15 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "purge_unsupported",
         "purge_blocked",
         "audit_store_unavailable",
+        "trace_pepper_unavailable",
+        "trace_pepper_mismatch",
+        "trace_cleanup_incomplete",
     }
 )
 
 _ERROR_STATUS = {
     "memory_not_found": 404,
+    "seal_not_found": 404,
     "memory_exists": 409,
     "snapshot_not_found": 404,
     "snapshot_unreadable": 404,
@@ -179,6 +237,12 @@ _ERROR_STATUS = {
     "purge_unsupported": 501,
     "purge_blocked": 409,
     "audit_store_unavailable": 503,
+    "trace_pepper_unavailable": 503,
+    # The stored key digests were made with another pepper than the current one (a rotated or wrong
+    # BILINC_TRACE_PEPPER): trace is off for that store and a purge is refused until the original pepper is restored.
+    "trace_pepper_mismatch": 503,
+    # forget(purge): the data is removed, the trace tombstone did not finish in time. Retryable: a repeat finishes it.
+    "trace_cleanup_incomplete": 503,
 }
 
 
@@ -229,6 +293,12 @@ def create_app(
         yield
         await manager.close()
 
+    if not trace_ready():
+        logger.warning(
+            "BILINC_TRACE_PEPPER is missing or invalid: recall trace is disabled and purge will return "
+            "trace_pepper_unavailable"
+        )
+
     app = FastAPI(title="Bilinc Cloud Runtime", version="0.1.0", lifespan=lifespan)
     app.state.runtime_manager = manager
 
@@ -241,10 +311,28 @@ def create_app(
         # The control plane reads `capabilities` and fails closed when a feature
         # is missing: an older sidecar would silently ignore `if_absent` and
         # overwrite, so create-only writes must never reach one.
+        # Trace is off for the whole worker while the pepper is missing or any project this process opened did not
+        # match it. There is one pepper for the fleet, so a mismatch is an ops incident, not a tenant problem: the
+        # worker drops the trace capabilities (the mismatched project still answers 503 `trace_pepper_mismatch` on its
+        # own purge, seal check and recall log) until those projects are purged or reopened matching, or the worker is
+        # restarted with the right pepper.
+        ready = trace_ready() and not manager.trace_pepper_mismatch
         return {
             "status": "ok",
             "runtimeIsolation": "project_filesystem",
-            "capabilities": SIDECAR_CAPABILITIES,
+            "capabilities": [c for c in SIDECAR_CAPABILITIES if ready or c not in TRACE_CAPABILITIES],
+            "trace_ready": ready,
+            # Projects opened by this process whose store did not match the pepper (any one turns trace off above).
+            "trace_pepper_mismatch_projects": len(manager.trace_pepper_mismatch_projects),
+            # Recall trace rows that never reached the store since this process started.
+            "trace_drop_total": manager.trace_recorder.drop_total,
+            # Seal attempts that failed (rows stay unsealed and are retried).
+            "trace_seal_failure_total": manager.trace_recorder.seal_failure_total,
+            # Purges whose tombstone is still unfinished after a sweep attempt failed (retried every seal round).
+            "trace_purge_sweep_failure_total": manager.trace_recorder.purge_sweep_failure_total,
+            # Rewrite stamps (made before a write) that could not be made: a refused write, or, with no usable salt, a write that
+            # went ahead unstamped. Alert on > 0.
+            "trace_ledger_failure_total": manager.trace_recorder.ledger_failure_total,
         }
 
     @app.post("/v1/projects/{project_id}/commit")
@@ -319,6 +407,33 @@ def create_app(
     ):
         with _runtime_errors():
             return await manager.history(project_id, **payload.model_dump())
+
+    @app.post("/v1/projects/{project_id}/trace/recalls")
+    async def recall_log(
+        project_id: str,
+        payload: RecallLogRequest,
+        _: None = Depends(require_sidecar_token),
+    ):
+        with _runtime_errors():
+            return await manager.recall_log(project_id, **payload.model_dump())
+
+    @app.post("/v1/projects/{project_id}/trace/seals/{seal_id}/verify")
+    async def verify_seal(
+        project_id: str,
+        seal_id: str,
+        _: None = Depends(require_sidecar_token),
+    ):
+        with _runtime_errors():
+            return await manager.verify_seal(project_id, seal_id)
+
+    @app.post("/v1/projects/{project_id}/trace/prune")
+    async def prune_trace(
+        project_id: str,
+        payload: TracePruneRequest,
+        _: None = Depends(require_sidecar_token),
+    ):
+        with _runtime_errors():
+            return await manager.prune_trace(project_id, **payload.model_dump())
 
     @app.post("/v1/projects/{project_id}/memories")
     async def list_memories(

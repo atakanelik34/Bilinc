@@ -1,0 +1,135 @@
+{
+  "contract": "bilinc-trace-site-sidecar",
+  "version": 1,
+  "notes": [
+    "Canonical example bodies for the site <-> sidecar trace contract (Trace spec M1).",
+    "The same file lives in the site repo (tests/contract/trace-contract.json) and the sidecar repo; both sides validate it, the site against the bodies it sends and parses, the sidecar against its Pydantic models.",
+    "Only keys and JSON types are contract. Values are examples. A key listed here is always present in what the site sends, so an optional key (actor_id_hash on a key without a holder) is shown filled in.",
+    "Write events: the server-side source comes only from trace.source. Only the top-level source is stored as a claim (claimed_source). The top-level session_id is stored as the write event's session id (trace.session_id wins if set; a differing client value becomes claimed_session_id).",
+    "Sidecar-only routes (seal_verify, prune) are not called by the site yet: the site test expects no caller for them, and sidecar_only_capabilities need not be advertised by the site."
+  ],
+  "capabilities": ["recall_trace", "write_provenance", "trace_recall_log", "trace_seal_verify"],
+  "sidecar_only_capabilities": ["trace_seal_verify", "trace_prune"],
+  "recall": {
+    "request": {
+      "query": "refund limit",
+      "limit": 5,
+      "profile": "balanced",
+      "explain": false,
+      "trace": {
+        "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+        "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+        "source": "api"
+      }
+    },
+    "response": {
+      "recall_id": "rcl_01JTEST0000000000000000000",
+      "results": [],
+      "state_version": "root_1"
+    }
+  },
+  "write": {
+    "revise": {
+      "request": {
+        "key": "plan",
+        "value": "ship friday",
+        "importance": 1,
+        "strategy": "entrenchment",
+        "source": "ci-bot",
+        "session_id": "sess-1",
+        "trace": {
+          "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+          "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+          "source": "api"
+        }
+      }
+    },
+    "forget": {
+      "request": {
+        "key": "plan",
+        "reason": "done",
+        "source": "ci-bot",
+        "session_id": "sess-1",
+        "trace": {
+          "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+          "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+          "source": "api"
+        }
+      }
+    },
+    "confirm": {
+      "request": {
+        "key": "plan",
+        "source": "ci-bot",
+        "session_id": "sess-1",
+        "trace": {
+          "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+          "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+          "source": "api"
+        }
+      }
+    }
+  },
+  "forget_purge": {
+    "request": {
+      "key": "plan",
+      "reason": "erasure request",
+      "purge": true,
+      "source": "ci-bot",
+      "session_id": "sess-1",
+      "trace": {
+        "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+        "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+        "source": "api"
+      }
+    },
+    "response": {
+      "success": true,
+      "key": "plan",
+      "removed": true,
+      "reason_recorded": true,
+      "state_version": "root_9",
+      "purged": { "audit_rows": 3, "snapshots": 1, "events": 2, "trace_events": 3 }
+    },
+    "site_response_purged": { "auditRows": 3, "snapshots": 1, "events": 2, "traceEvents": 3 }
+  },
+  "recall_log": {
+    "request": { "limit": 50, "before": 1791460099.123456 },
+    "response": {
+      "recalls": [
+        {
+          "id": "rcl_01JTEST0000000000000000000",
+          "at": 1791460100.5,
+          "trust": "server_observed",
+          "source": "mcp:Claude Code",
+          "session_id": "sess_1",
+          "profile": "balanced",
+          "results": [
+            { "key": "refund.limit", "entry_version": "v1_a", "rank": 1, "score": 0.9, "claim_status": "active", "purged": false },
+            { "key": null, "entry_version": null, "rank": 2, "score": 0.4, "claim_status": null, "purged": true }
+          ],
+          "sealed": true
+        }
+      ],
+      "next_before": 1791460000.25
+    }
+  },
+  "seal_verify": {
+    "status": "sidecar-only, not called by the site yet",
+    "route": "POST /v1/projects/{id}/trace/seals/{seal_id}/verify",
+    "request": null,
+    "response": { "seal_id": "evt_x", "checked": 2, "ok": true, "tombstoned": 0 },
+    "optional_response_keys": { "pruned": true },
+    "pruned_note": "pruned is present only when the seal's batch was pruned; then checked is 0 and ok is true.",
+    "error_404": { "detail": "seal_not_found" }
+  },
+  "prune": {
+    "status": "sidecar-only, not called by the site yet",
+    "route": "POST /v1/projects/{id}/trace/prune",
+    "request": { "older_than_days": 90 },
+    "request_constraints": { "older_than_days": "int 30..3650" },
+    "response": { "seals_pruned": 1, "rows_pruned": 3, "older_than": 1791460000.5 },
+    "optional_response_keys": { "skipped": true, "more": true },
+    "more_note": "more is present only when the call stopped at its row cap; call again to continue."
+  }
+}

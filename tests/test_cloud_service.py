@@ -401,3 +401,36 @@ def test_cloud_sidecar_recall_reports_stage_timings(client):
     assert {"runtime", "candidates", "lexical", "provenance"} <= set(stages)
     assert all(float(value) >= 0 for value in stages.values())
     assert "helix" not in response.headers["Server-Timing"]  # durations only, never content
+
+
+TRACE_CAPS = {"recall_trace", "trace_recall_log", "trace_seal_verify", "trace_prune"}
+
+
+def test_health_reports_trace_ready_and_advertises_trace_capabilities(client):
+    health = client.get("/health", headers={"X-Bilinc-Sidecar-Token": "secret"}).json()
+
+    assert health["trace_ready"] is True
+    assert TRACE_CAPS | {"write_provenance"} <= set(health["capabilities"])
+    assert "ab" * 32 not in str(health)
+
+
+@pytest.mark.parametrize("pepper", [None, "", "zz" * 32, "ab" * 8])
+def test_health_hides_trace_capabilities_without_a_valid_pepper(tmp_path, monkeypatch, caplog, pepper):
+    if pepper is None:
+        monkeypatch.delenv("BILINC_TRACE_PEPPER", raising=False)
+    else:
+        monkeypatch.setenv("BILINC_TRACE_PEPPER", pepper)
+
+    with caplog.at_level("WARNING", logger="bilinc.cloud.service"):
+        app = create_app(runtime_dir=tmp_path, sidecar_token="secret")
+    with TestClient(app) as entered:
+        health = entered.get("/health", headers={"X-Bilinc-Sidecar-Token": "secret"}).json()
+
+    assert health["trace_ready"] is False
+    assert not TRACE_CAPS & set(health["capabilities"])
+    assert "write_provenance" in health["capabilities"]
+    assert "commit_if_absent" in health["capabilities"]
+    warnings = [r.getMessage() for r in caplog.records if "BILINC_TRACE_PEPPER" in r.getMessage()]
+    assert len(warnings) == 1
+    if pepper:
+        assert pepper not in warnings[0]

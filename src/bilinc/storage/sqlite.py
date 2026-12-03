@@ -19,6 +19,14 @@ from typing import Any, Dict, List, Optional
 
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.event_ledger import MemoryEvent, create_memory_event, event_from_dict, stable_json
+from bilinc.core.trace import (
+    PEPPER_CHECK_NAME,
+    PEPPER_ENV,
+    derive_trace_salt,
+    pepper_fingerprint,
+    pepper_verdict,
+    trace_pepper,
+)
 from bilinc.storage.backend import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -70,9 +78,20 @@ class SQLiteBackend(StorageBackend):
     # another process may be about to link a mention to one.
     ORPHAN_SWEEP_MIN_AGE_SECONDS = 3600.0
 
-    def __init__(self, db_path: str = "bilinc.db"):
+    def __init__(self, db_path: str = "bilinc.db", trace_scope: Optional[str] = None):
         self.db_path = Path(db_path).expanduser()
         self._conn = None
+        #: What the trace salt is derived for: the project's tenant schema name in the hosted runtime,
+        #: else the database file's resolved path. Never stored in the database.
+        self.trace_scope = trace_scope
+        #: Per-database salt for trace key commitments, derived from the server pepper at init(); never stored,
+        #: never returned by any API. None when no pepper is configured (trace digests then fail closed).
+        self.trace_salt: Optional[bytes] = None
+        #: True when the stored digests were made with another pepper than the current one (see `_check_trace_pepper`):
+        #: the salt is then withheld (`trace_salt` stays None) so no trace row is written and no purge is attempted.
+        self.trace_pepper_mismatch: bool = False
+        #: `pepper_fingerprint` of the store's derived salt, so of pepper and scope (see `_check_trace_pepper`); None without a pepper.
+        self._trace_fingerprint: Optional[str] = None
 
     @property
     def audit_db_path(self) -> str:
@@ -84,7 +103,76 @@ class SQLiteBackend(StorageBackend):
             raise RuntimeError("Backend not initialized. Call .init() first.")
         return self._conn
     
+    def _derive_trace_salt(self) -> None:
+        pepper = trace_pepper()
+        scope = self.trace_scope or str(self.db_path.resolve())
+        self.trace_salt = derive_trace_salt(pepper, scope) if pepper else None
+        self._trace_fingerprint = pepper_fingerprint(self.trace_salt) if self.trace_salt else None
+        if pepper is None and self.trace_scope is not None:
+            # Only a hosted store (the runtime sets a scope) is meant to trace; local MCP/CLI use is not a misconfiguration.
+            logger.warning("%s is not set or invalid: trace rows will not be written and purges are refused", PEPPER_ENV)
+
+    def _check_trace_pepper(self) -> None:
+        """Decide whether the current pepper and scope are the ones this store's trace data was made with; on a mismatch withhold the salt.
+
+        A rotated or wrong `BILINC_TRACE_PEPPER` (or a store moved to another scope) gives another salt, so every
+        stored digest would silently miss: a purge would find nothing and report success. The store keeps a fingerprint
+        of its derived salt (`pepper_fingerprint`, one `trace_meta` row, never the pepper or the salt) and compares it
+        when it opens; while digest rows exist one of them is recomputed as well. A store with trace rows but no
+        fingerprint cannot be verified and fails closed; a fresh one gets the fingerprint (see `pepper_verdict`). On a
+        mismatch the store is trace-unready: `trace_salt` is None (no rows are written, tombstones refuse) and
+        `trace_pepper_mismatch` is True (a purge answers `trace_pepper_mismatch`).
+        """
+        self.trace_pepper_mismatch = False
+        if self.trace_salt is None or self._trace_fingerprint is None:
+            return
+        c = self._get_conn()
+        found = c.execute("SELECT value FROM trace_meta WHERE name = ?", (PEPPER_CHECK_NAME,)).fetchone()
+        stored = found[0] if found else None
+        row_matches = self._stored_digest_matches_salt() if stored is not None else None
+        has_rows = False
+        if stored is None:
+            has_rows = (
+                c.execute("SELECT EXISTS (SELECT 1 FROM trace_events) OR EXISTS (SELECT 1 FROM trace_purged)").fetchone()[0]
+                == 1
+            )
+        ok, write = pepper_verdict(
+            stored=stored, current=self._trace_fingerprint, row_matches=row_matches, has_rows=has_rows
+        )
+        if write:
+            c.execute("INSERT OR IGNORE INTO trace_meta (name, value) VALUES (?, ?)", (PEPPER_CHECK_NAME, self._trace_fingerprint))
+            c.commit()
+            # Another process may have written its own first: the stored value decides, whoever got there first.
+            winner = c.execute("SELECT value FROM trace_meta WHERE name = ?", (PEPPER_CHECK_NAME,)).fetchone()
+            ok = winner is not None and winner[0] == self._trace_fingerprint
+        if not ok:
+            self.trace_pepper_mismatch = True
+            self.trace_salt = None
+            logger.warning(
+                "%s does not match this trace log (a rotated or wrong pepper, a store moved to another scope, or a "
+                "store whose pepper cannot be verified): trace is disabled for this store until the original pepper "
+                "is restored (scope %s)",
+                PEPPER_ENV,
+                self.trace_scope or "local",
+            )
+
+    def _stored_digest_matches_salt(self) -> Optional[bool]:
+        """Whether one stored key digest recomputes from its name under the current salt; None when no row can tell."""
+        from bilinc.core.trace import stored_digest_matches_salt
+
+        c = self._get_conn()
+        row = c.execute("SELECT payload, key_digest, result_key_digests FROM trace_events WHERE key_digest IS NOT NULL LIMIT 1").fetchone()
+        if row is None:
+            row = c.execute(
+                "SELECT payload, key_digest, result_key_digests FROM trace_events WHERE result_key_digests IS NOT NULL LIMIT 1"
+            ).fetchone()
+        if row is None:
+            return None
+        results = json.loads(row["result_key_digests"]) if row["result_key_digests"] else None
+        return stored_digest_matches_salt(json.loads(row["payload"] or "{}"), row["key_digest"], results, self.trace_salt)
+
     async def init(self) -> None:
+        self._derive_trace_salt()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         # FastAPI/TestClient can serve consecutive requests from a worker thread
         # different from the initializer thread. The backend is shared per
@@ -192,6 +280,64 @@ class SQLiteBackend(StorageBackend):
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_events_time ON memory_events (time, id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_events_operation ON memory_events (operation)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_events_memory_key ON memory_events (memory_key)")
+
+        # Append-only trace log (spec 5.1): inserts, reads and the sealed_by stamp; nothing else.
+        self._conn.execute("""
+            CREATE TABLE IF NOT EXISTS trace_events (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                trust TEXT NOT NULL,
+                at REAL NOT NULL,
+                received_at REAL NOT NULL,
+                actor_id_hash TEXT,
+                connection TEXT,
+                source TEXT,
+                session_id TEXT,
+                prompt_id TEXT,
+                tool_use_id TEXT,
+                ref_id TEXT,
+                payload TEXT NOT NULL DEFAULT '{}',
+                sealed_by TEXT,
+                event_hash TEXT NOT NULL,
+                key_digest TEXT,
+                result_key_digests TEXT
+            )
+        """)
+        # Derived lookup columns (keyed digests only, never names, and not part of `event_hash`): a purge finds the
+        # rows naming a key by its digest. `result_key_digests` is a JSON array aligned with `payload.results`. They
+        # are written with every row, so there is nothing to backfill.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_events_key_digest ON trace_events (key_digest) WHERE key_digest IS NOT NULL"
+        )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_prompt ON trace_events (session_id, prompt_id, at)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_ref ON trace_events (ref_id)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_trace_events_kind_at ON trace_events (kind, at)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_events_unsealed ON trace_events (at, id) WHERE sealed_by IS NULL"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_trace_events_sealed_by ON trace_events (sealed_by) WHERE sealed_by IS NOT NULL"
+        )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_trace_events_idem ON trace_events (session_id, tool_use_id, kind) "
+            "WHERE tool_use_id IS NOT NULL"
+        )
+        self._conn.commit()
+
+        # Keys purged from the trace log, by keyed digest only (spec 12): every writer and every seal checks it. A row
+        # stays once a purge has happened (only removed to undo a mark whose purge failed with the key alive);
+        # `rewritten_at` is stamped when the key is written again (NULL while the purge is the last word),
+        # `committed_at` once the purge's removal and history purge have succeeded (NULL = pending: the row only hides
+        # names, no stored row is rewritten for it), `cleaned_at` once the tombstone of the rows written before the
+        # purge has finished (NULL until then).
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS trace_purged ("
+            "digest TEXT PRIMARY KEY, purged_at REAL NOT NULL, rewritten_at REAL, cleaned_at REAL, committed_at REAL)"
+        )
+        # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
+        self._conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self._conn.commit()
+        self._check_trace_pepper()
 
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS claims (
@@ -441,16 +587,34 @@ class SQLiteBackend(StorageBackend):
 
     async def delete(self, key: str) -> bool:
         conn = self._get_conn()
-        conn.execute("DELETE FROM claims WHERE memory_key = ?", (key,))
-        touched = self._entity_ids_for_memory_key(conn, key)
-        conn.execute("DELETE FROM entity_mentions WHERE memory_key = ?", (key,))
-        self._prune_orphan_entities(conn, touched)
-        # Vectors are derived from the value; they go with it, not on the daemon's next pass.
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_embeddings'").fetchone():
-            conn.execute("DELETE FROM memory_embeddings WHERE memory_key = ?", (key,))
-        r = conn.execute("DELETE FROM memories WHERE key = ?", (key,))
-        conn.commit()
+        # Several statements, one transaction: a failure part way (the connection is shared) must not leave the
+        # earlier DELETEs open for the next commit on this connection to make permanent.
+        try:
+            conn.execute("DELETE FROM claims WHERE memory_key = ?", (key,))
+            touched = self._entity_ids_for_memory_key(conn, key)
+            conn.execute("DELETE FROM entity_mentions WHERE memory_key = ?", (key,))
+            self._prune_orphan_entities(conn, touched)
+            # Vectors are derived from the value; they go with it, not on the daemon's next pass.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_embeddings'").fetchone():
+                conn.execute("DELETE FROM memory_embeddings WHERE memory_key = ?", (key,))
+            r = conn.execute("DELETE FROM memories WHERE key = ?", (key,))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         return r.rowcount > 0
+
+    def discard_open_transaction(self) -> bool:
+        """Roll back a transaction that a failed call left open on the shared connection; returns whether there was one.
+
+        A defensive call for failure handling, so that the next commit on this connection cannot make half of a
+        failed change permanent.
+        """
+        conn = self._get_conn()
+        if not conn.in_transaction:
+            return False
+        conn.rollback()
+        return True
 
     async def delete_entity_mentions_for_memory_key(self, memory_key: str, prune: bool = True) -> int:
         """Delete a memory's mentions; ``prune=False`` leaves orphaned entities for the caller.
@@ -1045,6 +1209,428 @@ class SQLiteBackend(StorageBackend):
         c.commit()
         return int(cursor.rowcount or 0)
 
+    _TRACE_COLUMNS = (
+        "id", "kind", "trust", "at", "received_at", "actor_id_hash", "connection", "source",
+        "session_id", "prompt_id", "tool_use_id", "ref_id", "payload", "sealed_by", "event_hash",
+    )
+
+    #: Columns written on insert: the row's own plus the two derived digest columns (never read back into a row).
+    _TRACE_INSERT_COLUMNS = _TRACE_COLUMNS + ("key_digest", "result_key_digests")
+
+    def _trace_insert_values(self, row: dict) -> list:
+        """The row's values for `_TRACE_INSERT_COLUMNS`: the payload as JSON text plus the digests derived from its key names."""
+        from bilinc.core.trace import row_key_digests
+
+        values = [row.get(column) for column in self._TRACE_COLUMNS]
+        payload = row.get("payload") or {}
+        values[self._TRACE_COLUMNS.index("payload")] = json.dumps(payload, sort_keys=True)
+        own, results = row_key_digests(payload, self.trace_salt) if self.trace_salt is not None else (None, None)
+        values.append(own)
+        values.append(json.dumps(results) if results is not None and any(d is not None for d in results) else None)
+        return values
+
+    async def append_trace_event(self, row: dict) -> bool:
+        """Insert one trace event; False when its id or (session_id, tool_use_id, kind) is already stored."""
+        c = self._get_conn()
+        cursor = c.execute(
+            f"INSERT OR IGNORE INTO trace_events ({', '.join(self._TRACE_INSERT_COLUMNS)}) "
+            f"VALUES ({', '.join('?' for _ in self._TRACE_INSERT_COLUMNS)})",
+            self._trace_insert_values(row),
+        )
+        c.commit()
+        return bool(cursor.rowcount)
+
+    async def append_trace_events(self, rows: List[dict]) -> int:
+        """Insert trace events in one transaction; returns how many were stored (rows already present are skipped)."""
+        if not rows:
+            return 0
+        c = self._get_conn()
+        batch = [self._trace_insert_values(row) for row in rows]
+        before = c.total_changes
+        try:
+            c.executemany(
+                f"INSERT OR IGNORE INTO trace_events ({', '.join(self._TRACE_INSERT_COLUMNS)}) "
+                f"VALUES ({', '.join('?' for _ in self._TRACE_INSERT_COLUMNS)})",
+                batch,
+            )
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return c.total_changes - before
+
+    async def list_trace_events(
+        self,
+        *,
+        kind: Optional[str] = None,
+        unsealed_only: bool = False,
+        sealed_by: Optional[str] = None,
+        before: Optional[float] = None,
+        since_at: Optional[float] = None,
+        until_at: Optional[float] = None,
+        limit: Optional[int] = None,
+        newest_first: bool = False,
+        ids: Optional[List[str]] = None,
+    ) -> List[dict]:
+        if ids is not None and not ids:
+            return []
+        clauses: list[str] = []
+        params: list[object] = []
+        if ids is not None:
+            clauses.append(f"id IN ({', '.join('?' for _ in ids)})")
+            params.extend(ids)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if unsealed_only:
+            clauses.append("sealed_by IS NULL")
+        if sealed_by is not None:
+            clauses.append("sealed_by = ?")
+            params.append(sealed_by)
+        if before is not None:
+            clauses.append("at < ?")
+            params.append(before)
+        if since_at is not None:
+            clauses.append("at >= ?")
+            params.append(since_at)
+        if until_at is not None:
+            clauses.append("at <= ?")
+            params.append(until_at)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if newest_first else "ASC"
+        sql = f"SELECT {', '.join(self._TRACE_COLUMNS)} FROM trace_events{where} ORDER BY at {order}, id {order}"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        rows = self._get_conn().execute(sql, params).fetchall()
+        return [{**dict(row), "payload": json.loads(row["payload"] or "{}")} for row in rows]
+
+    #: Ids per `IN (...)` list: well under SQLite's 999-variable limit on older builds.
+    _TRACE_STAMP_CHUNK = 500
+
+    async def mark_trace_sealed(self, ids: List[str], seal_id: str) -> int:
+        """Stamp unsealed rows with the seal that covers them; already sealed rows are left alone.
+
+        The ids go in chunks of at most 500 bound variables, all in one transaction: all stamped or none.
+        """
+        if not ids:
+            return 0
+        c = self._get_conn()
+        marked = 0
+        try:
+            for start in range(0, len(ids), self._TRACE_STAMP_CHUNK):
+                chunk = ids[start : start + self._TRACE_STAMP_CHUNK]
+                cursor = c.execute(
+                    "UPDATE trace_events SET sealed_by = ? WHERE sealed_by IS NULL "
+                    f"AND id IN ({', '.join('?' for _ in chunk)})",
+                    [seal_id, *chunk],
+                )
+                marked += int(cursor.rowcount or 0)
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return marked
+
+    async def list_trace_seal_batches(self, older_than: float, limit: int = 200) -> List[dict]:
+        """Sealed batches whose every row is older than `older_than` (oldest first): `[{seal_id, count}]`.
+
+        A batch with even one newer row is not listed, and unsealed rows are never part of one.
+        """
+        rows = self._get_conn().execute(
+            "SELECT sealed_by AS seal_id, count(*) AS count FROM trace_events WHERE sealed_by IS NOT NULL "
+            "GROUP BY sealed_by HAVING max(at) < ? ORDER BY min(at), sealed_by LIMIT ?",
+            (float(older_than), int(limit)),
+        ).fetchall()
+        return [{"seal_id": row["seal_id"], "count": int(row["count"])} for row in rows]
+
+    async def delete_trace_batches(self, seal_ids: List[str], older_than: float) -> int:
+        """Delete whole sealed batches in one transaction; a batch that still holds a row at or after `older_than` is left alone."""
+        if not seal_ids:
+            return 0
+        c = self._get_conn()
+        deleted = 0
+        try:
+            for start in range(0, len(seal_ids), self._TRACE_STAMP_CHUNK):
+                chunk = seal_ids[start : start + self._TRACE_STAMP_CHUNK]
+                marks = ", ".join("?" for _ in chunk)
+                cursor = c.execute(
+                    f"DELETE FROM trace_events WHERE sealed_by IN ({marks}) AND NOT EXISTS ("
+                    "SELECT 1 FROM trace_events n WHERE n.sealed_by = trace_events.sealed_by AND n.at >= ?)",
+                    [*chunk, float(older_than)],
+                )
+                deleted += int(cursor.rowcount or 0)
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return deleted
+
+    async def tombstone_trace_key(self, key: str) -> int:
+        """Rewrite every stored row naming `key`, whatever the ledger says (direct use and tests); see `_tombstone`."""
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        return await self._tombstone(key_digest(self.trace_salt, key), ledger=False)
+
+    async def tombstone_trace_digest(self, digest: str) -> int:
+        """Replace a purged key's name in the stored rows the purge ledger says are due; stored event hashes stay.
+
+        The one path every stored-row tombstone takes (the seal's, `finish_purge`, the sweep). The ledger row is read
+        by the same statement that selects the rows, not by the caller: only a COMMITTED row counts, and only trace
+        rows older than its `rewritten_at` are rewritten (any age while it is NULL), so a key written again since the
+        caller looked keeps its name in the rows built after the stamp. A digest with no committed row rewrites nothing.
+        """
+        return await self._tombstone(digest, ledger=True)
+
+    async def _tombstone(self, digest: str, *, ledger: bool) -> int:
+        """Replace a key's name in recall results and write events, found by the key's digest; stored event hashes stay.
+
+        The name is never needed: rows are found through the derived `key_digest` / `result_key_digests` columns and the
+        name is read from each row (and checked against the digest). Returns the number of rows rewritten. Write rows
+        also get their `ref_id` (`key@version`) replaced, and a rewritten row loses the digest from both columns, so a
+        repeated tombstone finds nothing left to do. `ledger` applies the ledger gate of `tombstone_trace_digest`.
+        """
+        from bilinc.core.trace import digest_marker, tombstone_payload_by_digest
+
+        salt = self.trace_salt
+        if salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        c = self._get_conn()
+        marker = digest_marker(digest)
+        updates: list[tuple] = []
+        for row in self._rows_naming_trace_digest(digest, ledger=ledger):
+            payload = json.loads(row["payload"] or "{}")
+            updated, hit = tombstone_payload_by_digest(payload, digest, salt)
+            if not hit:
+                continue
+            ref_id = marker if row["kind"] == "write" and updated.get("key") == marker else None
+            own = None if row["key_digest"] == digest else row["key_digest"]
+            results = json.loads(row["result_key_digests"]) if row["result_key_digests"] else None
+            if results is not None:
+                results = [None if item == digest else item for item in results]
+                results = results if any(item is not None for item in results) else None
+            updates.append(
+                (json.dumps(updated, sort_keys=True), ref_id, own, json.dumps(results) if results is not None else None, row["id"])
+            )
+        # One transaction, one statement (a prepared statement run over the matched rows).
+        try:
+            if updates:
+                c.executemany(
+                    "UPDATE trace_events SET payload = ?, ref_id = COALESCE(?, ref_id), key_digest = ?, "
+                    "result_key_digests = ? WHERE id = ?",
+                    updates,
+                )
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        return len(updates)
+
+    def _rows_naming_trace_digest(self, digest: str, *, ledger: bool = False) -> list:
+        """Rows whose derived digest columns hold `digest`; with `ledger`, only those the purge ledger says are due.
+
+        The ledger gate is part of the SELECT (a COMMITTED row for the digest, and the trace row older than its
+        `rewritten_at`, any age while NULL), so the cutoff is the ledger's as of this read. The write rows come through
+        the `key_digest` index; recall rows through a LIKE on the JSON array (a digest is hex, so it has nothing to
+        escape). The exact match is made on the parsed payload afterwards.
+        """
+        sql = (
+            "SELECT id, kind, payload, key_digest, result_key_digests FROM trace_events "
+            "WHERE (key_digest = ? OR result_key_digests LIKE ?)"
+        )
+        params: list = [digest, f'%"{digest}"%']
+        if ledger:
+            sql += (
+                " AND EXISTS (SELECT 1 FROM trace_purged p WHERE p.digest = ? AND p.committed_at IS NOT NULL "
+                "AND (p.rewritten_at IS NULL OR trace_events.at < p.rewritten_at))"
+            )
+            params.append(digest)
+        return self._get_conn().execute(sql, params).fetchall()
+
+    async def has_trace_key(self, key: str) -> bool:
+        """Whether any stored trace row still names `key` (read-only; tombstoned rows do not count)."""
+        from bilinc.core.trace import key_digest, tombstone_payload_by_digest
+
+        salt = self.trace_salt
+        if salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        digest = key_digest(salt, key)
+        return any(
+            tombstone_payload_by_digest(json.loads(row["payload"] or "{}"), digest, salt)[1]
+            for row in self._rows_naming_trace_digest(digest)
+        )
+
+    async def trace_clock(self) -> float:
+        """The clock the ledger's times come from (epoch seconds). SQLite is one host, so it is this process's clock."""
+        return time.time()
+
+    async def mark_trace_purged(self, key: str, purged_at: Optional[float] = None) -> float:
+        """Record that `key` is being purged from the trace log (its digest only); returns the `purged_at` it wrote.
+
+        The row is written pending (`committed_at` NULL): writers scrub the name from the rows they insert, but no stored row (a seal's included) is
+        rewritten for it until `commit_trace_purge` says the purge happened. A repeated purge refreshes the time and
+        clears `rewritten_at`, `committed_at` and `cleaned_at`: the purge is the last word again, pending again, and its
+        tombstone is unfinished.
+
+        `purged_at` is written exactly as given (the runtime chooses it, so a settle after an unknown outcome can tell its
+        own row from another purge's); without it the store's clock is used.
+        """
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        c = self._get_conn()
+        purged_at = time.time() if purged_at is None else float(purged_at)
+        c.execute(
+            "INSERT INTO trace_purged (digest, purged_at, rewritten_at, cleaned_at, committed_at) "
+            "VALUES (?, ?, NULL, NULL, NULL) "
+            "ON CONFLICT(digest) DO UPDATE SET purged_at = excluded.purged_at, rewritten_at = NULL, cleaned_at = NULL, "
+            "committed_at = NULL",
+            (key_digest(self.trace_salt, key), purged_at),
+        )
+        c.commit()
+        return purged_at
+
+    async def commit_trace_purge(self, digest: str, purged_at: float) -> bool:
+        """The purge this mark recorded has happened: `committed_at = now`. One UPDATE; returns whether the row was stamped.
+
+        Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never committed
+        by this one. Only a committed row lets a stored trace row be rewritten (a seal, `finish_purge`, the sweep).
+        """
+        c = self._get_conn()
+        count = c.execute(
+            "UPDATE trace_purged SET committed_at = ? WHERE digest = ? AND purged_at = ?",
+            (time.time(), digest, float(purged_at)),
+        ).rowcount
+        c.commit()
+        return bool(count)
+
+    async def restore_trace_purged(self, digest: str, previous: Optional[dict], purged_at: float) -> bool:
+        """Undo a `mark_trace_purged` whose purge did not happen: put the ledger row back the way it was.
+
+        `previous` is the row as `trace_purge_rows` returned it before the mark (None when there was none: the row is
+        deleted). Compare-and-set on the `purged_at` the mark wrote, so a purge another worker recorded since is never
+        undone. Returns whether the row was restored.
+        """
+        c = self._get_conn()
+        if previous is None:
+            count = c.execute("DELETE FROM trace_purged WHERE digest = ? AND purged_at = ?", (digest, float(purged_at))).rowcount
+        else:
+            count = c.execute(
+                "UPDATE trace_purged SET purged_at = ?, rewritten_at = ?, cleaned_at = ?, committed_at = ? "
+                "WHERE digest = ? AND purged_at = ?",
+                (
+                    previous["purged_at"],
+                    previous["rewritten_at"],
+                    previous["cleaned_at"],
+                    previous.get("committed_at"),
+                    digest,
+                    float(purged_at),
+                ),
+            ).rowcount
+        c.commit()
+        return bool(count)
+
+    async def mark_trace_rewritten(self, key: str) -> int:
+        """The key was written again: rows written from now on keep its name. Returns the ledger rows stamped.
+
+        One UPDATE. Only the first write after a purge stamps (a later one must not move the stamp forward, or it
+        would scrub this life's earlier rows); a key that was never purged has no row and nothing happens; a row is
+        never deleted. The stamp is this host's clock, but never earlier than 1 ms after the row's `purged_at`: a
+        purge's own event carries `purged_at` as its time, so it is always older than the stamp and is scrubbed whatever
+        the clocks say.
+
+        Raises `trace_pepper_unavailable` when the store has no usable salt; the runtime stamps BEFORE the durable write
+        (`ProjectRuntimeManager._stamp_trace_before_write`), refuses the write when a store that has a salt fails here,
+        and counts the stamp it could not make when there is no salt.
+        """
+        from bilinc.core.trace import key_digest
+
+        if self.trace_salt is None:
+            # No usable salt (no pepper, or one that does not match the store): the stamp cannot be made. Raised, not
+            # returned as 0, so the caller counts and logs a stamp that was lost instead of dropping it silently.
+            raise ValueError("trace_pepper_unavailable")
+        c = self._get_conn()
+        count = c.execute(
+            "UPDATE trace_purged SET rewritten_at = max(?, purged_at + 0.001) WHERE digest = ? AND rewritten_at IS NULL",
+            (time.time(), key_digest(self.trace_salt, key)),
+        ).rowcount
+        c.commit()
+        return int(count or 0)
+
+    async def trace_purge_rows(
+        self,
+        *,
+        digests: Optional[List[str]] = None,
+        unfinished_only: bool = False,
+        committed_only: bool = False,
+        limit: Optional[int] = None,
+    ) -> List[dict]:
+        """Ledger rows as `[{digest, purged_at, rewritten_at, cleaned_at, committed_at}]`, oldest purge first.
+
+        `digests` narrows to those keys; `committed_only` keeps the rows whose purge is committed; `unfinished_only`
+        keeps the committed rows whose tombstone is unfinished (`cleaned_at` NULL); `limit` caps the count. A pending
+        row (`committed_at` NULL) is returned only when neither flag is set.
+        """
+        clauses: list[str] = []
+        params: list = []
+        if digests is not None:
+            if not digests:
+                return []
+            clauses.append(f"digest IN ({', '.join('?' for _ in digests)})")
+            params.extend(digests)
+        if committed_only or unfinished_only:
+            clauses.append("committed_at IS NOT NULL")
+        if unfinished_only:
+            clauses.append("cleaned_at IS NULL")
+        sql = "SELECT digest, purged_at, rewritten_at, cleaned_at, committed_at FROM trace_purged"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY purged_at, digest"
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(int(limit))
+        return [dict(row) for row in self._get_conn().execute(sql, params).fetchall()]
+
+    async def mark_trace_cleaned(self, digest: str, purged_at: float, rewritten_at: Optional[float]) -> bool:
+        """Say the tombstone of the rows written before the purge has finished: `cleaned_at = now`.
+
+        Compare-and-set on the ledger state the tombstone ran against (`purged_at` and `rewritten_at` as read, and the
+        row committed): a new purge or a rewrite since then leaves the row pending for another pass. Returns whether the
+        row was stamped.
+        """
+        c = self._get_conn()
+        count = c.execute(
+            "UPDATE trace_purged SET cleaned_at = ? WHERE digest = ? AND purged_at = ? AND rewritten_at IS ? "
+            "AND committed_at IS NOT NULL",
+            (time.time(), digest, float(purged_at), rewritten_at),
+        ).rowcount
+        c.commit()
+        return bool(count)
+
+    async def trace_purged_digests(self, digests: List[str], *, committed_only: bool = False) -> Dict[str, Optional[float]]:
+        """The ledger rows for these key digests as `{digest: rewritten_at or None}` (chunked under SQLite's variable limit).
+
+        Pending and committed rows both count (the scrub that hides names applies to both); `committed_only` keeps the
+        committed ones (what a stored row may be rewritten for).
+        """
+        found: Dict[str, Optional[float]] = {}
+        wanted = list(digests)
+        c = self._get_conn()
+        extra = " AND committed_at IS NOT NULL" if committed_only else ""
+        for start in range(0, len(wanted), self._TRACE_STAMP_CHUNK):
+            chunk = wanted[start : start + self._TRACE_STAMP_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            found.update(
+                (row[0], row[1])
+                for row in c.execute(
+                    f"SELECT digest, rewritten_at FROM trace_purged WHERE digest IN ({marks}){extra}", chunk
+                )
+            )
+        return found
+
     async def list_memory_events(
         self,
         *,
@@ -1052,8 +1638,9 @@ class SQLiteBackend(StorageBackend):
         memory_key: Optional[str] = None,
         ids: Optional[List[str]] = None,
         limit: Optional[int] = None,
+        newest_first: bool = False,
     ) -> List[MemoryEvent]:
-        """Return semantic memory events ordered oldest-first."""
+        """Return semantic memory events ordered oldest-first (newest-first with `newest_first`)."""
         params: list[object] = []
         clauses: list[str] = []
         if operation is not None:
@@ -1071,7 +1658,7 @@ class SQLiteBackend(StorageBackend):
         sql = "SELECT * FROM memory_events"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY rowid ASC"
+        sql += " ORDER BY rowid DESC" if newest_first else " ORDER BY rowid ASC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(int(limit))

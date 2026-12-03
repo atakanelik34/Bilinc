@@ -148,9 +148,11 @@ def test_purge_works_on_a_memory_forgotten_earlier(tmp_path):
 
         with pytest.raises(ValueError, match="memory_not_found"):
             await manager.forget(project, key="never-existed", reason="x", purge=True)
-        # Nothing left to purge: a repeated purge is memory_not_found, not an empty receipt.
-        with pytest.raises(ValueError, match="memory_not_found"):
-            await manager.forget(project, key="plan", reason="again", purge=True)
+        # Nothing left to purge, but the purge ledger remembers it: a repeated purge is an idempotent success (a retry
+        # after a 503 must not turn into memory_not_found once a background sweep finished the job), with nothing removed.
+        again = await manager.forget(project, key="plan", reason="again", purge=True)
+        assert again["success"] is True and again["removed"] is False
+        assert again["purged"]["audit_rows"] == 0 and again["purged"]["snapshots"] == 0
         with pytest.raises(ValueError, match="memory_not_found"):
             await manager.forget(project, key="plan", reason="again")
         await manager.close()

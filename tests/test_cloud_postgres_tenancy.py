@@ -137,7 +137,7 @@ def test_pool_stays_small_per_project(postgres_runtime):
     async def scenario():
         await manager.commit(project, key="k", value="v")
         plane = await manager.get_plane(project)
-        assert plane.backend.pool.get_max_size() == 4
+        assert plane.backend.pool.get_max_size() == 5
         assert plane.backend.schema == project_schema(project)
         await manager.close()
 
