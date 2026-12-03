@@ -52,6 +52,9 @@ async def seeded(backend, count):
 @pytest.mark.asyncio
 async def test_sqlite_seals_more_rows_than_one_statement_may_bind(tmp_path):
     backend = await open_backend("sqlite", tmp_path)
+    if not hasattr(backend._get_conn(), "setlimit"):  # Connection.setlimit is Python 3.11+
+        await close_backend("sqlite", backend)
+        pytest.skip("sqlite3.Connection.setlimit needs Python 3.11+")
     backend._get_conn().setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)  # the limit on old SQLite builds
     await seeded(backend, 1500)
 
