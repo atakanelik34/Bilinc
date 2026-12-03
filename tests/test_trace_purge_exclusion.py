@@ -407,7 +407,7 @@ def test_the_lock_timeout_code_is_public_and_a_503():
 @pytest.mark.asyncio
 @needs_postgres
 async def test_the_project_lock_is_released_when_the_mutation_fails_and_a_connection_that_cannot_unlock_is_discarded(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, caplog
 ):
     manager, project_id, plane, backend = await seeded("postgres", tmp_path, monkeypatch)
     other = manager_for("postgres", tmp_path, monkeypatch)
@@ -418,11 +418,22 @@ async def test_the_project_lock_is_released_when_the_mutation_fails_and_a_connec
     async with other_backend.project_mutation_try_guard() as held:
         assert held is True  # released
 
-    monkeypatch.setattr(postgres_chain_lock, "project_mutation_unlock_sql", lambda: "SELECT not_a_function()")
-    await manager.commit(project_id, key=OTHER_KEY, value="v")  # unlock fails: that connection is discarded
-    monkeypatch.undo()
-    async with other_backend.project_mutation_try_guard() as held:
-        assert held is True  # and the session that held the lock is gone with it
+    with monkeypatch.context() as patch:  # only this patch is undone; the Postgres env from `seeded` stays
+        patch.setattr(postgres_chain_lock, "project_mutation_unlock_sql", lambda: "SELECT not_a_function()")
+        with caplog.at_level("WARNING", logger="bilinc.storage.postgres"):
+            await manager.commit(project_id, key=OTHER_KEY, value="v")  # unlock fails: that connection is discarded
+    assert "project mutation lock could not be released" in caplog.text  # the discard path really ran
+    # terminate() closes the socket and returns; the server drops the session's advisory lock when its backend
+    # notices and exits, a few ms later on a busy runner. So wait for it, bounded: a leaked lock still fails here.
+    deadline, tries = time.monotonic() + 5, 0
+    while True:
+        tries += 1
+        async with other_backend.project_mutation_try_guard() as held:
+            pass
+        if held or time.monotonic() > deadline:
+            break
+        await asyncio.sleep(0.05)
+    assert held is True, f"project lock still held after {tries} tries (leaked lock, or no free pool connection)"
     await other.close()
     await manager.close()
 
