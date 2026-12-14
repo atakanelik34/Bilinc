@@ -220,4 +220,4 @@ Questions, bugs and ideas: [GitHub Issues](https://github.com/ReARCLabs/bilinc/i
 
 ## License
 
-Apache License 2.0, from version 2.7.5. Copyright ReARC Labs Inc. See [LICENSE](https://github.com/ReARCLabs/bilinc/blob/main/LICENSE) and [NOTICE](https://github.com/ReARCLabs/bilinc/blob/main/NOTICE). Versions up to 2.7.4 were released under the Business Source License 1.1. The hosted Bilinc Cloud service is not part of this package. The memory engine behind that service is a separate codebase and stays under the Business Source License 1.1; where its source sits next to this package, the root `LICENSE` file covers it and `sdk/LICENSE` covers the `bilinc` package.
+Apache License 2.0, from version 2.7.5. Copyright ReARC Labs Inc. See [LICENSE](https://github.com/ReARCLabs/bilinc/blob/main/LICENSE) and [NOTICE](https://github.com/ReARCLabs/bilinc/blob/main/NOTICE). Versions up to 2.7.4 were released under the Business Source License 1.1. The hosted Bilinc Cloud service is not part of this package. The memory engine behind that service is a separate codebase under the Business Source License 1.1 and is not distributed in this package.
