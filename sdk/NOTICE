@@ -1,0 +1,14 @@
+Bilinc SDK
+Copyright 2026 ReARC Labs Inc.
+
+This product is the `bilinc` Python package: the cloud SDK, the `bilinc`
+command-line tool and the local MCP adapter. From version 2.7.5 it is
+licensed under the Apache License, Version 2.0 (see LICENSE). Versions up
+to and including 2.7.4 were released under the Business Source License 1.1
+and stay under it.
+
+The hosted Bilinc Cloud service and its memory engine are not part of this
+package and are not covered by this license.
+
+The Apache License does not grant permission to use the name "Bilinc" or
+the ReARC Labs names and logos, except as section 6 of the license allows.

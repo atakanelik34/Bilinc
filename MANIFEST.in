@@ -13,3 +13,5 @@ prune src/bilinc/storage
 prune tests
 include tests/test_cloud_only_package.py
 exclude src/bilinc/scheduler.py
+# The package ships under sdk/LICENSE (Apache-2.0); the repository's BSL text stays out of it.
+exclude LICENSE

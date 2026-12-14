@@ -16,8 +16,8 @@ WIKI_MODULES = sorted(
 def test_public_api_is_cloud_only():
     import bilinc
 
-    assert bilinc.__version__ == "2.7.4"
-    assert bilinc.version == "2.7.4"
+    assert bilinc.__version__ == "2.7.5"
+    assert bilinc.version == "2.7.5"
     assert "utm_campaign=activation_2_3_4" in bilinc.ACTIVATION_SIGNUP_URL
     assert hasattr(bilinc, "Bilinc")
     assert hasattr(bilinc, "CloudClient")
@@ -114,9 +114,9 @@ def test_cloud_client_commit_posts_to_hosted_api():
             "headers": {
                 "Authorization": "Bearer bil_live_example",
                 "Content-Type": "application/json",
-                "User-Agent": "bilinc-python/2.7.4",
+                "User-Agent": "bilinc-python/2.7.5",
                 "X-Bilinc-Client": "python-sdk",
-                "X-Bilinc-Client-Version": "2.7.4",
+                "X-Bilinc-Client-Version": "2.7.5",
             },
             "body": json.dumps(
                 {
@@ -192,7 +192,7 @@ def test_cloud_client_status_reads_the_authenticated_status_endpoint():
             "url": "https://bilinc.space/api/cloud/status",
             "headers": {
                 "Authorization": "Bearer bil_live_example",
-                "User-Agent": "bilinc-python/2.7.4",
+                "User-Agent": "bilinc-python/2.7.5",
             },
             "body": None,
             "timeout": 30.0,
@@ -447,3 +447,45 @@ def test_built_sdist_does_not_ship_local_runtime_sources():
     # operator scripts and internal docs stay in the repository checkout
     top = sdist_path.name.removesuffix(".tar.gz")
     assert not any(name.startswith((f"{top}/scripts/", f"{top}/docs/")) for name in names)
+
+
+def test_built_wheel_is_apache_licensed():
+    wheel_env = os.environ.get("BILINC_TEST_WHEEL", "")
+    if not wheel_env or not Path(wheel_env).is_file():
+        pytest.skip("wheel license check runs after build")
+
+    with zipfile.ZipFile(wheel_env) as wheel:
+        names = set(wheel.namelist())
+        metadata_name = next(name for name in names if name.endswith(".dist-info/METADATA"))
+        metadata = wheel.read(metadata_name).decode("utf-8")
+        dist_info = metadata_name.rsplit("/", 1)[0]
+        license_text = wheel.read(f"{dist_info}/licenses/sdk/LICENSE").decode("utf-8")
+
+    headers = metadata.split("\n\n", 1)[0].splitlines()
+    assert "License-Expression: Apache-2.0" in headers
+    assert "License-File: sdk/LICENSE" in headers
+    assert "License-File: sdk/NOTICE" in headers
+    assert not any(line.startswith("License: ") for line in headers)
+    assert "Apache License" in license_text and "Version 2.0, January 2004" in license_text
+    assert f"{dist_info}/licenses/sdk/NOTICE" in names
+    assert not any(name.endswith("/LICENSE") and "/licenses/sdk/" not in name for name in names)
+    assert "Business Source License" not in license_text
+
+
+def test_built_sdist_carries_only_the_apache_license():
+    sdist_env = os.environ.get("BILINC_TEST_SDIST", "")
+    if not sdist_env or not Path(sdist_env).is_file():
+        pytest.skip("sdist license check runs after build")
+
+    top = Path(sdist_env).name.removesuffix(".tar.gz")
+    with tarfile.open(sdist_env) as sdist:
+        names = set(sdist.getnames())
+        license_text = sdist.extractfile(f"{top}/sdk/LICENSE").read().decode("utf-8")
+        pkg_info = sdist.extractfile(f"{top}/PKG-INFO").read().decode("utf-8")
+
+    assert f"{top}/sdk/NOTICE" in names
+    # The repository's BSL text covers the engine, not this package.
+    assert f"{top}/LICENSE" not in names
+    assert "Apache License" in license_text
+    assert "License-Expression: Apache-2.0" in pkg_info.split("\n\n", 1)[0].splitlines()
+
