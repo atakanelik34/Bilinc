@@ -2,6 +2,12 @@
 
 All notable changes to Bilinc.
 
+## [2.7.5] — Unreleased (planned 2027-01-04)
+
+### Changed
+
+- The `bilinc` package (SDK, CLI and local MCP adapter) is licensed under the Apache License 2.0 (`sdk/LICENSE`, `sdk/NOTICE`); the package metadata says `Apache-2.0`. Versions up to 2.7.4 stay under the Business Source License 1.1, and the rest of this repository (the memory engine and hosted runtime) stays under it too. No code changes.
+
 ## [2.7.4] — 2026-11-27
 
 ### Added

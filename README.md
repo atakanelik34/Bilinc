@@ -8,7 +8,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/bilinc.svg)](https://pypi.org/project/bilinc/)
 [![Python](https://img.shields.io/pypi/pyversions/bilinc.svg)](https://pypi.org/project/bilinc/)
-[![License](https://img.shields.io/badge/license-BUSL--1.1-blue.svg)](https://github.com/ReARCLabs/bilinc/blob/main/LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/ReARCLabs/bilinc/blob/main/LICENSE)
 [![MCP](https://img.shields.io/badge/MCP-server-purple.svg)](https://bilinc.space/for/mcp)
 [![atakanelik34/Bilinc MCP server](https://glama.ai/mcp/servers/atakanelik34/Bilinc/badges/score.svg)](https://glama.ai/mcp/servers/atakanelik34/Bilinc)
 <a href="https://pepy.tech/project/bilinc"><img src="https://static.pepy.tech/badge/bilinc" alt="Downloads"></a>
@@ -60,7 +60,7 @@ Use Bilinc when:
 - a bad run wrote wrong state and you need a way back, not a manual cleanup;
 - several agents or teammates share one memory and you want per-key access and visible usage.
 
-Reach for something else when you only need semantic search over documents (a vector database is the simpler tool), when you need an Apache-2.0, fully self-hosted runtime (this package is cloud-only and BUSL-1.1), or when you want the memory layer to also be your agent framework.
+Reach for something else when you only need semantic search over documents (a vector database is the simpler tool), when you need a fully self-hosted memory runtime (this package is an Apache-2.0 client for Bilinc Cloud; the memory engine is hosted, not shipped), or when you want the memory layer to also be your agent framework.
 
 ## Python SDK
 
@@ -178,6 +178,10 @@ Send an `Idempotency-Key` header on any write you might retry: the same key with
 
 Bilinc is a cloud SDK: `commit`, `recall`, `revise`, `export` and the other calls send the memory keys and values you pass, with your API key, to Bilinc Cloud over HTTPS. The package keeps no memory store on your computer. `bilinc login` saves the API key and the host it belongs to in `~/.config/bilinc/config.json` (or `$BILINC_CONFIG_DIR`), readable only by you (0600); `bilinc wiki` and the `export_wiki` tool write files only to the folder you name. Remove a memory with `forget`, and its stored content as well with `--purge`. What Bilinc Cloud keeps, and for how long, is in the [privacy policy](https://bilinc.space/privacy).
 
+## What's new in 2.7.5
+
+- **Apache-2.0 license**: the `bilinc` package (SDK, CLI and MCP adapter) is now licensed under Apache-2.0, so you can build it into commercial products. Earlier versions stay under the Business Source License 1.1. No code changes.
+
 ## What's new in 2.7.4
 
 - **Agent app labels**: the local MCP adapter tells Bilinc Cloud which agent app is calling (the name and version it gave in MCP `initialize`, such as Claude Code or Cursor), so usage can be shown per app. Labels only, never used for identity.
@@ -216,4 +220,4 @@ Questions, bugs and ideas: [GitHub Issues](https://github.com/ReARCLabs/bilinc/i
 
 ## License
 
-Business Source License 1.1, licensed by ReARC Labs Inc. See [LICENSE](https://github.com/ReARCLabs/bilinc/blob/main/LICENSE).
+Apache License 2.0, from version 2.7.5. Copyright ReARC Labs Inc. See [LICENSE](https://github.com/ReARCLabs/bilinc/blob/main/LICENSE) and [NOTICE](https://github.com/ReARCLabs/bilinc/blob/main/NOTICE). Versions up to 2.7.4 were released under the Business Source License 1.1. The hosted Bilinc Cloud service is not part of this package.
