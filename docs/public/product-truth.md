@@ -6,7 +6,7 @@
 - License: `Apache-2.0`
 - Install: `pip install bilinc`
 - Canonical repository: https://github.com/ReARCLabs/bilinc
-- Verified: `2026-11-27`
+- Verified: `2026-12-14`
 
 ## Public surface
 

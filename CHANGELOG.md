@@ -2,7 +2,7 @@
 
 All notable changes to Bilinc.
 
-## [2.7.5] — Unreleased (planned 2027-01-04)
+## [2.7.5] — 2026-12-14
 
 ### Changed
 
