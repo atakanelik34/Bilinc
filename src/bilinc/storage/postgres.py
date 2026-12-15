@@ -1700,6 +1700,15 @@ class PostgresBackend(StorageBackend):
             )
         return [Statement(**dict(row)) for row in rows], [Decision(**dict(row)) for row in decisions]
 
+    async def live_statement_ids(self) -> Dict[str, set[str]]:
+        """The ids of the live rows of every memory that has any row (an empty set: only rows that are not live)."""
+        if not self._initialized:
+            await self.init()
+        found: Dict[str, set[str]] = {}
+        for row in await self.pool.fetch("SELECT memory_key, id, live FROM statements"):
+            found.setdefault(row["memory_key"], set()).update([row["id"]] if row["live"] else [])
+        return found
+
     async def has_statements(self) -> bool:
         if not self._initialized:
             await self.init()

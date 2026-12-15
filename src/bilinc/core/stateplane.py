@@ -704,23 +704,39 @@ class StatePlane:
             logger.warning("statement rows could not be written (%s)", type(error).__name__)  # no key, no text
             return
         self.statement_retry.pop(entry.key, None)
-        if rows:
+        if rows and self.has_statements is False:
             self.has_statements = True
         if retry:
             for key in list(self.statement_retry):
                 left = await self.backend.load(key)
                 if left is None:
-                    self.statement_retry.pop(key, None)  # the store deletes the rows of a forgotten memory itself
+                    await self.backend.delete(key)  # rows left by a release that did not know them, if any
+                    self.statement_retry.pop(key, None)
                 else:
                     await self._project_statements_for_entry(left, retry=False)
 
     async def statements_settled(self) -> bool:
-        """Whether every doubted key turned out to match its entry. Only reads, so a recall may ask it."""
+        """Whether every doubted key turned out to match its entry. Only reads, so a recall may ask it.
+
+        The first call compares every stored row with its entry once: the process before this one may have stopped
+        between an entry and its rows, or have been an older release that changes entries and leaves these rows alone.
+        """
+        if self.has_statements is None:
+            found = await self.backend.live_statement_ids()
+            entries = await self.backend.load_many(list(found)) if found else {}
+            for key, stored in found.items():
+                entry = entries.get(key)
+                if entry is None or stored != {row.id for row in statements_of(entry)}:
+                    self.doubt_statements(key)
+            if self.has_statements is None:  # a write that landed meanwhile has set it
+                self.has_statements = bool(found)
         for key, doubt in list(self.statement_retry.items()):
             entry = await self.backend.load(key)
             rows, _ = await self.backend.load_statement_slots([key])
-            stored = {row.id for row in rows if row.memory_key == key and row.live}
-            if stored != {row.id for row in (statements_of(entry) if entry is not None else [])}:
+            own = [row for row in rows if row.memory_key == key]
+            if (own and entry is None) or {row.id for row in own if row.live} != {
+                row.id for row in (statements_of(entry) if entry is not None else [])
+            }:
                 return False
             if self.statement_retry.get(key) == doubt:  # not doubted again while this looked
                 del self.statement_retry[key]
@@ -732,10 +748,6 @@ class StatePlane:
             return None
         if not await self.statements_settled():
             return None
-        if self.has_statements is None:
-            found = await self.backend.has_statements()
-            if self.has_statements is None:  # a write that landed meanwhile has set it
-                self.has_statements = found
         return await self.backend.load_statement_slots(keys) if self.has_statements else ([], [])
 
     async def _project_claims_for_entry(self, entry: MemoryEntry) -> None:

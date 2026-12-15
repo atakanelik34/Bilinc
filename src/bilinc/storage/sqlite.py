@@ -1335,6 +1335,13 @@ class SQLiteBackend(StorageBackend):
         ).fetchall() if rows else []
         return [Statement(**{**dict(row), "live": bool(row["live"])}) for row in rows], [Decision(**dict(row)) for row in decisions]
 
+    async def live_statement_ids(self) -> dict[str, set[str]]:
+        """The ids of the live rows of every memory that has any row (an empty set: only rows that are not live)."""
+        found: dict[str, set[str]] = {}
+        for key, row_id, live in self._get_conn().execute("SELECT memory_key, id, live FROM statements"):
+            found.setdefault(key, set()).update([row_id] if live else [])
+        return found
+
     async def has_statements(self) -> bool:
         return self._get_conn().execute("SELECT 1 FROM statements LIMIT 1").fetchone() is not None
 

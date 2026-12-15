@@ -143,7 +143,7 @@ def test_a_project_without_statements_is_asked_once(tmp_path, monkeypatch):
         await manager.commit(project, key="rule", value="refund limit is $40")
         backend = (await manager.get_plane(project)).backend
         calls = []
-        for name in ("has_statements", "load_statement_slots"):
+        for name in ("live_statement_ids", "load_statement_slots"):
             real = getattr(backend, name)
 
             def spy(*args, _real=real, _name=name):
@@ -152,7 +152,7 @@ def test_a_project_without_statements_is_asked_once(tmp_path, monkeypatch):
 
             monkeypatch.setattr(backend, name, spy)
         assert await told(manager, project) is None and await told(manager, project) is None
-        assert calls == ["has_statements"]
+        assert calls == ["live_statement_ids"]
 
     on_runtime("sqlite", tmp_path, monkeypatch, body)
 
