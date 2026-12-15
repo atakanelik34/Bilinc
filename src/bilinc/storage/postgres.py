@@ -1847,6 +1847,15 @@ class PostgresBackend(StorageBackend):
             )
         return int(result.split()[-1])
 
+    async def trace_event_connection(self, session_id: str, tool_use_id: str, kind: str) -> Optional[str]:
+        """The stored connection (keyed) of the event with this (session_id, tool_use_id, kind), or None."""
+        if not self._initialized:
+            await self.init()
+        return await self.pool.fetchval(
+            "SELECT connection FROM trace_events WHERE session_id = $1 AND tool_use_id = $2 AND kind = $3 LIMIT 1",
+            session_id, tool_use_id, kind,
+        )
+
     async def list_trace_events(
         self,
         *,

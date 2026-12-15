@@ -2045,15 +2045,23 @@ class ProjectRuntimeManager:
     CLIENT_EVENTS_PER_SESSION_DAY = 5000
     MAX_CLIENT_EVENTS_PER_REQUEST = 100
 
-    def _client_event_allowance(self, connection: str, session_id: str, now: float) -> bool:
-        """Count one event against both caps; False when either is reached (the event is not stored)."""
+    def _client_event_allowance(self, project_id: str, connection: str, session_id: str, now: float) -> bool:
+        """Count one event against both caps; False when either is reached (the event is not stored).
+
+        The session window is the connection's own (a session id is a client value: another tenant sending the same
+        string must not use up this one's cap). Windows that went quiet are dropped, so the map stays bounded.
+        """
         windows = self.__dict__.setdefault("_client_event_windows", {})
-        minute = [t for t in windows.get(("c", connection), []) if t > now - 60.0]
-        day = [t for t in windows.get(("s", session_id), []) if t > now - 86_400.0]
+        if len(windows) > 10_000:
+            for name in [name for name, times in windows.items() if not times or times[-1] <= now - 86_400.0]:
+                del windows[name]
+        minute_key, day_key = ("c", connection), ("s", project_id, connection, session_id)
+        minute = [t for t in windows.get(minute_key, []) if t > now - 60.0]
+        day = [t for t in windows.get(day_key, []) if t > now - 86_400.0]
         if len(minute) >= self.CLIENT_EVENTS_PER_MINUTE or len(day) >= self.CLIENT_EVENTS_PER_SESSION_DAY:
-            windows[("c", connection)], windows[("s", session_id)] = minute, day
+            windows[minute_key], windows[day_key] = minute, day
             return False
-        windows[("c", connection)], windows[("s", session_id)] = minute + [now], day + [now]
+        windows[minute_key], windows[day_key] = minute + [now], day + [now]
         return True
 
     @_leased_plane
@@ -2081,11 +2089,26 @@ class ProjectRuntimeManager:
             except ValueError as error:
                 results.append({"status": "rejected", "reason": str(error)})
                 continue
-            if not self._client_event_allowance(who["connection"], row["session_id"], now):
+            if not self._client_event_allowance(project_id, who["connection"], row["session_id"], now):
                 results.append({"status": "rejected", "reason": "cap_reached"})
                 continue
-            stored = await plane.backend.append_trace_event(row)
-            results.append({"status": "stored", "id": row["id"]} if stored else {"status": "duplicate"})
+            try:
+                # The purge ledger check every writer runs: a bind that names a key purged meanwhile is stored tombstoned.
+                [row] = await scrub_rows(plane.backend, [row])
+                stored = await plane.backend.append_trace_event(row)
+            except Exception as error:
+                logger.warning("client trace event not stored (%s)", type(error).__name__)
+                results.append({"status": "rejected", "reason": "unavailable"})
+                continue
+            if stored:
+                # Like any recorder write: count the row towards the next seal and make sure a seal is scheduled.
+                self.trace_recorder._after_write(self.trace_recorder._state(plane.backend), 1)
+                results.append({"status": "stored", "id": row["id"]})
+            elif await plane.backend.trace_event_connection(row["session_id"], row["tool_use_id"], row["kind"]) == row["connection"]:
+                results.append({"status": "duplicate"})
+            else:
+                # Another connection of the project sent this id first: say so, never pretend it was this event.
+                results.append({"status": "rejected", "reason": "taken_by_another_connection"})
         return {"results": results}
 
     @property

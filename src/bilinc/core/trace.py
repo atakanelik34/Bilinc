@@ -397,9 +397,11 @@ def build_client_event(event: Any, *, attribution: Optional[dict[str, Any]], rec
         elif isinstance(ref, dict) and ref.get("kind") == "write" and _short(ref.get("key"), 512) and (
             ref.get("entry_version") is None or (isinstance(ref.get("entry_version"), str) and _ID.match(ref["entry_version"]))
         ):
-            # The key sits in `payload.key`, like a write row's, so a purge of it finds and tombstones this row too.
+            # The key sits in `payload.key`, like a write row's, so a purge of it finds and tombstones this row too. The
+            # indexed `ref_id` holds only the key's digest: no column outside the payload ever names the key.
             payload = {"ref": {"kind": "write", "entry_version": ref.get("entry_version")}, "key": ref["key"]}
-            ref_id = f"{ref['key']}@{ref['entry_version']}" if ref.get("entry_version") else ref["key"]
+            digest = key_digest(salt, ref["key"])
+            ref_id = f"{digest}@{ref['entry_version']}" if ref.get("entry_version") else digest
         else:
             raise ValueError("ref")
     else:
@@ -420,6 +422,9 @@ def build_client_event(event: Any, *, attribution: Optional[dict[str, Any]], rec
             payload["duration_ms"] = float(duration)
         ref_id = None
     who = attribution or {}
+    # A session the control plane attested wins: a client may not file events under another session.
+    if who.get("session_id") and who["session_id"] != ids["session_id"]:
+        raise ValueError("session_id")
     row: dict[str, Any] = {
         "id": new_trace_id(kind, float(at)),
         "kind": kind,

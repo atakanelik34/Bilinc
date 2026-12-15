@@ -65,7 +65,7 @@ def test_a_purge_tombstones_a_bind_to_its_write(kind, tmp_path, monkeypatch):
         assert (await manager.ingest_trace_events(project, events=[bind], trace=TRACE))["results"][0]["status"] == "stored"
         await manager.forget(project, key="secret-plan", reason="r", purge=True)
         rows = await (await manager.get_plane(project)).backend.list_trace_events(kind="bind")
-        assert "secret-plan" not in str(rows[0]["payload"])
+        assert "secret-plan" not in str(rows[0])
 
     run(kind, tmp_path, monkeypatch, body)
 
@@ -111,3 +111,65 @@ def test_the_route(tmp_path, monkeypatch):
         no_connection = client.post(f"{base}/trace/events", json={"events": [tool()], "trace": {"source": "api"}}, headers=headers)
         assert no_connection.status_code == 400
         assert client.post(f"{base}/trace/events", json={"events": [tool()], "trace": TRACE}).status_code in (401, 403)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_bind_that_arrives_after_its_key_was_purged_is_stored_without_the_name(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        done = await manager.commit(project, key="secret-plan", value="v")
+        await manager.forget(project, key="secret-plan", reason="r", purge=True)
+        late = {"kind": "bind", "session_id": "s", "prompt_id": "p", "tool_use_id": "t", "at": time.time(),
+                "ref": {"kind": "write", "key": "secret-plan", "entry_version": done["entry_version"]}}
+        assert (await manager.ingest_trace_events(project, events=[late], trace=TRACE))["results"][0]["status"] == "stored"
+        rows = await (await manager.get_plane(project)).backend.list_trace_events(kind="bind")
+        assert "secret-plan" not in str(rows)
+
+    run(kind, tmp_path, monkeypatch, body)
+
+
+def test_another_connection_cannot_take_an_event_id_quietly(tmp_path, monkeypatch):
+    async def body(manager, project):
+        first = await manager.ingest_trace_events(project, events=[tool(7)], trace={**TRACE, "connection": "x" * 64})
+        assert first["results"][0]["status"] == "stored"
+        mine = await manager.ingest_trace_events(project, events=[tool(7)], trace=TRACE)
+        assert mine["results"][0] == {"status": "rejected", "reason": "taken_by_another_connection"}
+
+    run("sqlite", tmp_path, monkeypatch, body)
+
+
+def test_the_session_cap_is_the_connections_own_and_the_map_stays_bounded(tmp_path, monkeypatch):
+    async def body(manager, project):
+        manager.CLIENT_EVENTS_PER_SESSION_DAY = 2
+        other = {**TRACE, "connection": "d" * 64}
+        await manager.ingest_trace_events(project, events=[tool(n) for n in range(2)], trace=other)
+        assert (await manager.ingest_trace_events(project, events=[tool(9)], trace=TRACE))["results"][0]["status"] == "stored"
+        windows = manager._client_event_windows
+        for n in range(10_001):
+            windows[("s", "p", "c", f"old-{n}")] = [1.0]
+        await manager.ingest_trace_events(project, events=[tool(10)], trace=TRACE)
+        assert len(windows) < 100
+
+    run("sqlite", tmp_path, monkeypatch, body)
+
+
+def test_a_client_cannot_file_events_under_another_attested_session(tmp_path, monkeypatch):
+    async def body(manager, project):
+        answer = await manager.ingest_trace_events(project, events=[tool()], trace={**TRACE, "session_id": "attested"})
+        assert answer["results"][0] == {"status": "rejected", "reason": "session_id"}
+
+    run("sqlite", tmp_path, monkeypatch, body)
+
+
+def test_ingested_rows_get_sealed(tmp_path, monkeypatch):
+    async def body(manager, project):
+        manager.trace_recorder.seal_batch = 2
+        await manager.ingest_trace_events(project, events=[tool(1), tool(2)], trace=TRACE)
+        await manager.trace_recorder.drain()
+        for _ in range(50):
+            rows = await (await manager.get_plane(project)).backend.list_trace_events(kind="tool_event")
+            if all(row.get("sealed_by") for row in rows):
+                break
+            await asyncio.sleep(0.05)
+        assert rows and all(row.get("sealed_by") for row in rows)
+
+    run("sqlite", tmp_path, monkeypatch, body)

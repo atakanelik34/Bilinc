@@ -1465,6 +1465,14 @@ class SQLiteBackend(StorageBackend):
             raise
         return c.total_changes - before
 
+    async def trace_event_connection(self, session_id: str, tool_use_id: str, kind: str) -> Optional[str]:
+        """The stored connection (keyed) of the event with this (session_id, tool_use_id, kind), or None."""
+        row = self._get_conn().execute(
+            "SELECT connection FROM trace_events WHERE session_id = ? AND tool_use_id = ? AND kind = ? LIMIT 1",
+            (session_id, tool_use_id, kind),
+        ).fetchone()
+        return row[0] if row else None
+
     async def list_trace_events(
         self,
         *,
