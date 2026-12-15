@@ -142,6 +142,7 @@ class AuditTrail:
         self.conn.row_factory = sqlite3.Row
         # Purged audit values must not stay behind in freed page space.
         self.conn.execute("PRAGMA secure_delete=ON")
+        self.conn.execute("PRAGMA journal_size_limit=67108864")
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS audit_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,

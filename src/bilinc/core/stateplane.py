@@ -1952,6 +1952,9 @@ class StatePlane:
         scanned = 0
         updated = 0
         pruned = 0
+        # Backends that can write strength alone get one batch; the rest keep the per-row rewrite.
+        batch_writer = getattr(self.backend, "apply_strength_updates", None)
+        batch: List[Dict[str, Any]] = []
 
         for entry in entries:
             scanned += 1
@@ -1998,12 +2001,23 @@ class StatePlane:
                     pruned += 1
                 continue
 
+            if batch_writer is not None:
+                batch.append({
+                    "key": entry.key,
+                    "updated_at": entry.updated_at,
+                    "access_count": entry.access_count,
+                    "current_strength": new_strength,
+                    "decay": entry.metadata["decay"],
+                })
+                continue
             if hasattr(self.backend, "restore"):
                 await self.backend.restore(entry)
             else:
                 await self.backend.save(entry)
             updated += 1
 
+        if batch:
+            updated += await batch_writer(batch)
         return {"scanned": scanned, "updated": updated, "pruned": pruned}
 
     async def run_kg_maintenance(self) -> Dict[str, int]:
@@ -2130,7 +2144,8 @@ class StatePlane:
                 "highlights": highlights,
             }
             summary_entry = MemoryEntry(
-                key=f"session_summary:{session_id}:{int(now)}",
+                # One key per session, so processes racing on the same session write one row, not two.
+                key=f"session_summary:{session_id}",
                 value=summary_payload,
                 memory_type=MemoryType.SEMANTIC,
                 source="auto_summarizer",
@@ -2145,6 +2160,8 @@ class StatePlane:
                     "generated_at": now,
                 },
             )
+            if await self.backend.load(summary_entry.key) is not None:
+                continue
             self._apply_entry_verification(summary_entry)
             saved = await self.backend.save(summary_entry)
             if not saved:

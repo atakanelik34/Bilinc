@@ -6,6 +6,7 @@ Supports all 5 brain-mimetic memory types with typed tables.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 try:
@@ -29,6 +30,25 @@ from bilinc.core.trace import (
     trace_pepper,
 )
 from bilinc.storage.backend import StorageBackend
+
+# Cap for the -wal file after a checkpoint resets it (SQLite keeps the high-water size otherwise).
+JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+# The WAL-reset race (sqlite.org/wal.html, "WAL-reset bug") is fixed in SQLite 3.51.3.
+WAL_RESET_FIX_VERSION = (3, 51, 3)
+_wal_reset_warned = False
+
+
+def warn_if_sqlite_lacks_wal_reset_fix() -> None:
+    """Log once when the linked SQLite predates the WAL-reset fix; several processes share one file."""
+    global _wal_reset_warned
+    if _wal_reset_warned or sqlite3.sqlite_version_info >= WAL_RESET_FIX_VERSION:
+        return
+    _wal_reset_warned = True
+    logger.warning(
+        "SQLite %s predates the WAL-reset fix (3.51.3); run Bilinc on an interpreter with a newer SQLite "
+        "when several processes share one database.",
+        sqlite3.sqlite_version,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +203,9 @@ class SQLiteBackend(StorageBackend):
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # Without a limit the -wal file keeps its high-water size forever after one burst.
+        self._conn.execute(f"PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}")
+        warn_if_sqlite_lacks_wal_reset_fix()
         # Overwrite deleted content instead of leaving it in free space, so a
         # forgotten or purged value does not survive in the file's pages.
         self._conn.execute("PRAGMA secure_delete=ON")
@@ -580,6 +603,63 @@ class SQLiteBackend(StorageBackend):
         c.commit()
         return True
     
+    async def claim_maintenance(self, name: str, interval_seconds: float, now: Optional[float] = None) -> bool:
+        """Claim a periodic job across every process sharing this file; True for exactly one claimant per interval."""
+        now = time.time() if now is None else float(now)
+        c = self._get_conn()
+        cur = c.execute(
+            """
+            INSERT INTO maintenance (name, done_at) VALUES (?, ?)
+            ON CONFLICT(name) DO UPDATE SET done_at = excluded.done_at
+            WHERE maintenance.done_at <= ?
+            """,
+            (name, now, now - float(interval_seconds)),
+        )
+        c.commit()
+        return cur.rowcount == 1
+
+    async def apply_strength_updates(self, updates: List[Dict[str, Any]], chunk_size: int = 500) -> int:
+        """Write decayed strength and decay metadata only, in a few transactions.
+
+        Each update names the row's key with the updated_at and access_count it was read with.
+        A row changed since that read is left alone, so a concurrent revise is never overwritten.
+        """
+        c = self._get_conn()
+        written = 0
+        for start in range(0, len(updates), max(1, int(chunk_size))):
+            chunk = updates[start:start + max(1, int(chunk_size))]
+            if not c.in_transaction:
+                c.execute("BEGIN IMMEDIATE")
+            try:
+                for update in chunk:
+                    row = c.execute(
+                        "SELECT updated_at, access_count FROM memories WHERE key = ?", (update["key"],)
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    if (self._epoch(row["updated_at"]) or 0.0) != update["updated_at"]:
+                        continue
+                    if row["access_count"] != update["access_count"]:
+                        continue
+                    cur = c.execute(
+                        """
+                        UPDATE memories SET current_strength = ?,
+                            metadata = json_set(
+                                CASE WHEN json_valid(metadata) AND json_type(metadata) = 'object'
+                                     THEN metadata ELSE '{}' END,
+                                '$.decay', json(?))
+                        WHERE key = ?
+                        """,
+                        (update["current_strength"], json.dumps(update["decay"]), update["key"]),
+                    )
+                    written += cur.rowcount
+                c.commit()
+            except Exception:
+                c.rollback()
+                raise
+            await asyncio.sleep(0)
+        return written
+
     async def load(self, key: str) -> Optional[MemoryEntry]:
         row = self._get_conn().execute("SELECT * FROM memories WHERE key = ?", (key,)).fetchone()
         return self._row_to_entry(row) if row else None

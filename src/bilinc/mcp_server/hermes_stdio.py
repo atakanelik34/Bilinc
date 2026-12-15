@@ -58,14 +58,14 @@ async def _build_server():
     scheduler = None
     if _env_bool("BILINC_ENABLE_SCHEDULER", True):
         try:
-            from bilinc.scheduler import BackgroundScheduler
+            from bilinc.scheduler import BackgroundScheduler, initial_delay_from_env
         except ModuleNotFoundError:
             logger.warning("Background scheduler module is unavailable; continuing without scheduled jobs")
         else:
             scheduler = BackgroundScheduler(plane)
             scheduler.register_phase7_jobs()
             tick_seconds = float(os.getenv("BILINC_SCHEDULER_TICK_SECONDS", "5.0"))
-            await scheduler.start(tick_seconds=tick_seconds)
+            await scheduler.start(tick_seconds=tick_seconds, initial_delay=initial_delay_from_env())
     return server, scheduler
 
 
