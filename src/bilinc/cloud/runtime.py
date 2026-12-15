@@ -18,6 +18,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import hmac
 import inspect
 import json
 import math
@@ -41,7 +42,7 @@ from bilinc.core import postgres_chain_lock
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
-from bilinc.core.trace import build_recall_event, build_write_event, key_digest, new_trace_id
+from bilinc.core.trace import build_recall_event, build_write_event, key_digest, keyed, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
 from bilinc.storage.sqlite import SQLiteBackend
@@ -257,6 +258,83 @@ def _serialized_project_mutation(
         return wrapped
 
     return decorate if method is None else decorate(method)
+
+
+@dataclass(frozen=True)
+class _Idempotency:
+    """A write's `idempotency` block, validated (the runtime is also called directly, without the request model).
+
+    Only `request_id` is used. The block also carries `retry` and `issued_at` (the control plane sends them and the request
+    model accepts them), but nothing here depends on either: a repeated id is answered from its claim row alone.
+    """
+
+    request_id: str
+
+
+def _idempotency(value: Any) -> _Idempotency | None:
+    """Validate an `idempotency` argument (a dict or the request model); None when the write does not carry one."""
+    if value is None:
+        return None
+    if hasattr(value, "model_dump"):
+        value = value.model_dump()
+    if not isinstance(value, dict):
+        raise ValueError("invalid_request")
+    request_id = value.get("request_id")
+    if not isinstance(request_id, str) or not 1 <= len(request_id) <= 128:
+        raise ValueError("invalid_request")
+    return _Idempotency(request_id=request_id)
+
+
+def _stored_result(body: dict[str, Any], own_key: str) -> dict[str, Any]:
+    """The route's response as kept on its claim row: without `state_version` (a replay answers the current one) and
+    naming no key but the row's own.
+
+    `affected_keys` / `removed_keys` can name other keys (beliefs the AGM engine contracted). A purge of one of them
+    clears only the rows whose `memory_key` it is, so its name would survive in this row's result.
+    """
+    stored = {name: value for name, value in body.items() if name != "state_version"}
+    for name in ("affected_keys", "removed_keys"):
+        if isinstance(stored.get(name), list):
+            stored[name] = [item for item in stored[name] if item == own_key]
+    return stored
+
+
+#: Most entries in each list of a recall log `viewer`, and the longest entry (the request model enforces the same).
+MAX_VIEWER_ENTRIES = 32
+MAX_VIEWER_VALUE_LENGTH = 128
+
+
+def _viewer_lists(viewer: Any) -> tuple[list[str], list[str]] | None:
+    """Validate a recall log `viewer` (a dict or the request model) into `(actors, connections)`; None when not sent."""
+    if viewer is None:
+        return None
+    if hasattr(viewer, "model_dump"):
+        viewer = viewer.model_dump()
+    if not isinstance(viewer, dict):
+        raise ValueError("invalid_request")
+    lists = []
+    for name in ("actors", "connections"):
+        values = viewer.get(name) or []
+        if (
+            not isinstance(values, list)
+            or len(values) > MAX_VIEWER_ENTRIES
+            or any(not isinstance(v, str) or len(v) > MAX_VIEWER_VALUE_LENGTH for v in values)
+        ):
+            raise ValueError("invalid_request")
+        lists.append(values)
+    return lists[0], lists[1]
+
+
+def _first_match(stored: Any, candidates: list[str]) -> int | None:
+    """Index of the first candidate equal to `stored`, compared in constant time; None for a row with nothing stored."""
+    if not isinstance(stored, str) or not stored:
+        return None
+    wanted = stored.encode("utf-8")
+    found = None
+    for index, candidate in enumerate(candidates):
+        if hmac.compare_digest(candidate.encode("utf-8"), wanted) and found is None:
+            found = index
+    return found
 
 
 def _scan_write(
@@ -1154,6 +1232,57 @@ class ProjectRuntimeManager:
 
         return exclusion
 
+    @staticmethod
+    async def _idempotent_replay(plane: StatePlane, idem: _Idempotency, key: str, route: str) -> dict[str, Any] | None:
+        """Look up the request id of an idempotent write: the stored answer to replay, None to go on, or a refusal.
+
+        Called first in the route, inside the project's mutation exclusion, before any check that could refuse (so a
+        repeat never turns into `memory_exists`, `version_conflict` or `memory_not_found`). By the row for the id:
+
+        - none: no store write was ever started for it, go on (None).
+        - `result` set: the write completed. Its stored response comes back with `replayed: true` and the CURRENT
+          `state_version`, nothing is written. A row of another route or key is a client bug: `invalid_request`.
+        - `result` NULL: a write was started and its outcome was not recorded (a crash, an error after the save, a key
+          purge): `write_outcome_unknown` (409), nothing is written.
+        """
+        lookup = getattr(plane.backend, "get_write_request", None)
+        if lookup is None:
+            raise ValueError("invalid_request")
+        row = await lookup(idem.request_id)
+        if row is None:
+            return None
+        result = row.get("result")
+        if not isinstance(result, dict):
+            raise ValueError("write_outcome_unknown")
+        if row.get("route") != route or row.get("memory_key") != key:
+            raise ValueError("invalid_request")
+        return {**result, "state_version": state_version(plane), "replayed": True}
+
+    @staticmethod
+    async def _claim_write(plane: StatePlane, idem: _Idempotency, key: str, route: str) -> None:
+        """Insert the claim row for the request id, right before the route's first store write.
+
+        An insert that raises propagates: nothing was saved. No row inserted means another process holds the id:
+        `write_outcome_unknown`, nothing saved. The claim is never deleted or reset, whatever the write does next.
+        """
+        claim = getattr(plane.backend, "claim_write_request", None)
+        if claim is None:
+            raise ValueError("invalid_request")
+        if not await claim(idem.request_id, route, key):
+            raise ValueError("write_outcome_unknown")
+
+    @staticmethod
+    async def _store_write_result(plane: StatePlane, idem: _Idempotency, key: str, response: dict[str, Any]) -> None:
+        """Last step of an idempotent write: keep its response on the claim row. Best effort.
+
+        When it fails the write has landed and the caller gets its normal answer; a repeat of the id then answers
+        `write_outcome_unknown`. The log carries the exception type only.
+        """
+        try:
+            await plane.backend.store_write_result(idem.request_id, _stored_result(response, key))
+        except Exception as error:
+            logger.warning("idempotent write result could not be stored (%s)", type(error).__name__)
+
     @_leased_plane
     @_serialized_project_mutation
     async def commit(
@@ -1171,6 +1300,8 @@ class ProjectRuntimeManager:
         priority: float | None = None,
         ttl: float | None = None,
         if_absent: bool = False,
+        trace: Any = None,
+        idempotency: Any = None,
     ) -> dict[str, Any]:
         """Write ``key``, revising it if it already exists.
 
@@ -1178,21 +1309,47 @@ class ProjectRuntimeManager:
         untouched and ``memory_exists`` is raised instead. The check runs inside
         the per-project mutation lock, so it cannot race another writer. It uses
         the same existence test as ``revise``, so exactly one of the two succeeds.
+
+        With ``trace`` (contract v2) a commit that changed the entry logs a write trace event: ``commit`` when the key
+        did not exist before, ``revise`` when it did (the ledger names it the same way). A refused commit or one that left
+        the entry's version as it was logs nothing. Without ``trace`` nothing is logged, as before.
+
+        With ``idempotency`` the request id is looked up first (see ``_idempotent_replay``): a completed write is
+        answered from its claim row with ``replayed: true`` and writes nothing. Otherwise the claim row is inserted right
+        before the store write and the response is stored on it last.
         """
-        scan = _scan_write(
-            key=key,
-            value=value,
-            metadata=metadata,
-            labels={"source": source, "session_id": session_id},
-        )
+        idem = _idempotency(idempotency)
+        if idem is not None:
+            replay = await self._idempotent_replay(await self.get_plane(project_id), idem, key, "commit")
+            if replay is not None:
+                return replay
+        scan_labels: dict[str, Any] = {"source": source, "session_id": session_id}
+        who: dict[str, Any] = {}
+        labels: dict[str, str | None] = {}
+        if trace is not None:
+            who, labels = _write_labels(trace, source, session_id)
+            # The write trace event carries the connection's source and session too: same rule as revise.
+            scan_labels.update({"trace_source": who.get("source"), "trace_session_id": who.get("session_id")})
+        scan = _scan_write(key=key, value=value, metadata=metadata, labels=scan_labels)
         value, metadata = scan.value, scan.metadata
         plane = await self.get_plane(project_id)
+        previous = None
         if if_absent:
             if not plane.backend:
                 raise ValueError("invalid_request")
             if await plane.backend.load(key) is not None:
                 raise ValueError("memory_exists")
+        elif trace is not None and plane.backend:
+            previous = await plane.backend.load(key)  # before the write: decides `commit` or `revise` for the event
         await self._stamp_trace_before_write(plane, key)  # before the write: the key's new rows keep the name
+
+        claimed = False
+
+        async def claim() -> None:
+            nonlocal claimed
+            await self._claim_write(plane, idem, key, "commit")
+            claimed = True
+
         result = await plane.commit_with_agm_async(
             key=key,
             value=value,
@@ -1209,6 +1366,9 @@ class ProjectRuntimeManager:
             source=source or "bilinc_cloud",
             session_id=session_id or "",
             ttl=ttl,
+            # Awaited by the plane before it changes the belief state or the store: what it raises (the claim lost, the
+            # insert failing) ends the commit with both as they were. An AGM refusal comes later, so it has a claim.
+            **({"on_saving": claim} if idem is not None else {}),
         )
         success = bool(getattr(result, "success", False))
         response = {
@@ -1221,6 +1381,15 @@ class ProjectRuntimeManager:
         }
         if scan.redactions:
             response["warnings"] = _redaction_warnings(scan)
+        if trace is not None and success:
+            version = response["entry_version"]
+            # A refused commit, or one that left the entry as it was, is not a write.
+            if version != (entry_version(previous.to_dict()) if previous is not None else None):
+                self._record_write_event(
+                    plane, op="revise" if previous is not None else "commit", key=key, version=version, who=who, labels=labels
+                )
+        if claimed:
+            await self._store_write_result(plane, idem, key, response)
         return response
 
     @staticmethod
@@ -1472,38 +1641,72 @@ class ProjectRuntimeManager:
         return {**await self.trace_recorder.prune(backend, cutoff), "older_than": cutoff}
 
     @_leased_plane
-    async def recall_log(self, project_id: str, *, limit: int = 50, before: float | None = None) -> dict[str, Any]:
+    async def recall_log(
+        self,
+        project_id: str,
+        *,
+        limit: int = 50,
+        before: float | None = None,
+        before_id: str | None = None,
+        viewer: Any = None,
+    ) -> dict[str, Any]:
         """Recent recalls of this project, newest first. Read-only: key names, versions and scores.
 
         Never returns memory values, the query hash, or who asked (`actor_id_hash`, connection). Query text
         appears only if a row stored it (workspace trace detail, not available in M1). A result whose key was
         purged is returned as `{"key": null, "entry_version": null, "purged": true, rank, score}`: the
         tombstone marker is not exposed. A store that has a trace log but no usable salt answers `trace_pepper_unavailable`
-        or `trace_pepper_mismatch` (503) instead of listing rows it cannot scrub. Pages by `before`, the previous page's `next_before`, which compares
-        `at` alone: a recall sharing the exact float `at` of a page's last row could be skipped (accepted for M1).
+        or `trace_pepper_mismatch` (503) instead of listing rows it cannot scrub.
+
+        Pages by `before`, the previous page's `next_before`, which compares `at` alone: a recall sharing the exact float
+        `at` of a page's last row is skipped. Contract v2 closes that: with `before_id` (the previous page's
+        `next_before_id`, only together with `before`) rows are ordered and cut by `(at, id)`, so none is skipped or
+        repeated. `next_before_id` is null on the last page.
+
+        With `viewer {actors, connections}` (the control plane's plain sha256 values, at most 32 each) every recall gets
+        `match {actor, connection}`: the index of the first entry whose project-keyed form equals the stored one, or null.
+        A row with nothing stored never matches. Only list positions leave the runtime, never a stored or a given hash.
         """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_RECALL_LOG_LIMIT:
             raise ValueError("invalid_request")
         if before is not None and (isinstance(before, bool) or not isinstance(before, (int, float)) or not math.isfinite(before)):
             raise ValueError("invalid_request")
+        if before_id is not None and (before is None or not isinstance(before_id, str) or not 1 <= len(before_id) <= 128):
+            raise ValueError("invalid_request")
+        viewer_lists = _viewer_lists(viewer)
         plane = await self.get_plane(project_id)
         backend = getattr(plane, "backend", None)
         list_events = getattr(backend, "list_trace_events", None)
         if list_events is None:
-            return {"recalls": [], "next_before": None}
+            return {"recalls": [], "next_before": None, "next_before_id": None}
         if not isinstance(getattr(backend, "trace_salt", None), bytes):
             # The ledger scrub needs the salt. Without it (no pepper, or one that does not match the stored digests)
             # a purged key's name could be shown, so the log is refused rather than returned unscrubbed.
             raise ValueError("trace_pepper_mismatch" if getattr(backend, "trace_pepper_mismatch", False) else "trace_pepper_unavailable")
         # Writes already handed over show up in the very next read; bounded, never waits on later traffic.
         await self.trace_recorder.drain(backend, timeout=TRACE_DRAIN_TIMEOUT)
-        rows = await list_events(kind="recall", before=before, limit=limit + 1, newest_first=True)
+        cursor = {"before_id": before_id} if before_id is not None else {}
+        rows = await list_events(kind="recall", before=before, limit=limit + 1, newest_first=True, **cursor)
         page = rows[:limit]
         # A purge whose tombstone is still pending must not show its key's name: scrub by the ledger before building
         # items (the cursor below still uses the stored rows' `at`, which scrubbing does not change).
         shown = await scrub_rows(backend, page)
         recalls = [_recall_log_item(row) for row in shown]
-        return {"recalls": recalls, "next_before": page[-1]["at"] if len(rows) > limit else None}
+        if viewer_lists is not None:
+            salt = backend.trace_salt
+            actors = [keyed(salt, value) for value in viewer_lists[0]]
+            connections = [keyed(salt, value) for value in viewer_lists[1]]
+            for item, row in zip(recalls, shown):
+                item["match"] = {
+                    "actor": _first_match(row.get("actor_id_hash"), actors),
+                    "connection": _first_match(row.get("connection"), connections),
+                }
+        more = len(rows) > limit
+        return {
+            "recalls": recalls,
+            "next_before": page[-1]["at"] if more else None,
+            "next_before_id": page[-1]["id"] if more else None,
+        }
 
     @_leased_plane
     async def list_memories(
@@ -1644,13 +1847,22 @@ class ProjectRuntimeManager:
         source: str | None = None,
         session_id: str | None = None,
         trace: Any = None,
+        idempotency: Any = None,
     ) -> dict[str, Any]:
         """Deliberately replace a known memory, preserving AGM conflict handling.
 
         Unlike ``commit``, this refuses to create the entry: revising something
         that is not there is a caller mistake, not a silent insert. That is what
         makes a revision distinguishable from an accidental overwrite.
+
+        With ``idempotency`` the request id is looked up first and the claim row is inserted right before the store write
+        (see ``commit`` and ``_idempotent_replay``).
         """
+        idem = _idempotency(idempotency)
+        if idem is not None:
+            replay = await self._idempotent_replay(await self.get_plane(project_id), idem, key, "revise")
+            if replay is not None:
+                return replay
         who, labels = _write_labels(trace, source, session_id)
         scan = _scan_write(key=key, value=value, reason=reason, labels=_provenance(labels) or None)
         plane = await self.get_plane(project_id)
@@ -1663,6 +1875,13 @@ class ProjectRuntimeManager:
 
         previous_state = previous.to_dict()
         self._assert_expected_version(previous_state, expected_version)
+        claimed = False
+
+        async def claim() -> None:
+            nonlocal claimed
+            await self._claim_write(plane, idem, key, "revise")
+            claimed = True
+
         response = await self._revise_loaded(
             plane,
             key=key,
@@ -1671,6 +1890,7 @@ class ProjectRuntimeManager:
             importance=importance,
             strategy=strategy,
             audit_metadata={"reason": scan.reason, **_provenance(labels)},
+            before_write=claim if idem is not None else None,
         )
         # A revision the AGM engine refused, or one that left the entry as it was, is not a write.
         if response.get("success") and response.get("entry_version") != entry_version(previous_state):
@@ -1679,6 +1899,8 @@ class ProjectRuntimeManager:
             )
         if scan.redactions:
             response["warnings"] = _redaction_warnings(scan)
+        if claimed:
+            await self._store_write_result(plane, idem, key, response)
         return response
 
     @_leased_plane
@@ -1693,6 +1915,7 @@ class ProjectRuntimeManager:
         source: str | None = None,
         session_id: str | None = None,
         trace: Any = None,
+        idempotency: Any = None,
     ) -> dict[str, Any]:
         """Record that a memory is still accurate, without resending its value.
 
@@ -1700,9 +1923,17 @@ class ProjectRuntimeManager:
         value, type, importance, verification results and metadata stay
         exactly as stored. The audit trail gets an UPDATE marked ``confirmed``
         so history can tell a confirmation from an edit.
+
+        With ``idempotency`` the request id is looked up first and the claim row is inserted right before the store write
+        (see ``commit`` and ``_idempotent_replay``). A confirm writes no ledger row, with or without it.
         """
         from bilinc.core.models import MemoryEntry
 
+        idem = _idempotency(idempotency)
+        if idem is not None:
+            replay = await self._idempotent_replay(await self.get_plane(project_id), idem, key, "confirm")
+            if replay is not None:
+                return replay
         reason, warnings = _scrub_reason(reason)
         who, labels, label_warnings = _forgiving_write_labels(trace, source, session_id)
         warnings = [*warnings, *label_warnings]
@@ -1721,6 +1952,8 @@ class ProjectRuntimeManager:
         next_state["updated_at"] = time.time()
         confirmed = MemoryEntry.from_dict(dict(next_state))
         await self._stamp_trace_before_write(plane, key)  # before the write: the key's new rows keep the name
+        if idem is not None:
+            await self._claim_write(plane, idem, key, "confirm")
         if not await plane.backend.save(confirmed):
             raise ValueError("invalid_request")
         plane.working_memory.remove(key)
@@ -1754,6 +1987,8 @@ class ProjectRuntimeManager:
         )
         if warnings:
             response["warnings"] = warnings
+        if idem is not None:
+            await self._store_write_result(plane, idem, key, response)
         return response
 
     def _record_write_event(
@@ -1848,10 +2083,12 @@ class ProjectRuntimeManager:
         importance: float,
         strategy: str,
         audit_metadata: dict[str, Any],
+        before_write: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Apply a revision to an entry the caller already loaded and version-checked.
 
-        Callers hold the project mutation lock.
+        Callers hold the project mutation lock. ``before_write`` is awaited before the belief state or the store is
+        changed (an idempotent revise records its claim there); what it raises ends the revision with both as they were.
         """
         from bilinc.adaptive.agm_engine import ConflictStrategy
         from bilinc.core.models import MemoryEntry
@@ -1866,6 +2103,8 @@ class ProjectRuntimeManager:
         # Before anything of the belief state is touched: a refused stamp (`audit_store_unavailable`) leaves the in-memory
         # belief exactly as it was, like the stored entry.
         await self._stamp_trace_before_write(plane, key)
+        if before_write is not None:
+            await before_write()
 
         # The backend is the source of truth. A rollback restores entries in
         # the backend only, so the in-memory belief and its entrenchment can
@@ -1925,6 +2164,7 @@ class ProjectRuntimeManager:
         )
 
         next_state = winning.to_dict()
+
         if plane.enable_audit and plane.audit and next_state != previous_state:
             plane.audit.log(
                 OpType.UPDATE,
@@ -1965,8 +2205,13 @@ class ProjectRuntimeManager:
         source: str | None = None,
         session_id: str | None = None,
         trace: Any = None,
+        idempotency: Any = None,
     ) -> dict[str, Any]:
         """Remove a memory from active recall, keeping an audit-safe receipt.
+
+        With ``idempotency`` (not with ``purge``: a purge rewrites stored rows, so the two together are
+        ``invalid_request``) the request id is looked up first and the claim row is inserted right before the removal
+        (see ``commit`` and ``_idempotent_replay``).
 
         The deleted value is never returned. Without ``purge`` the audit trail
         keeps the prior state (history hides it), so the change stays
@@ -1977,6 +2222,13 @@ class ProjectRuntimeManager:
         is the evidence), so a retry never turns into ``memory_not_found``. It is removal from storage and
         history, not cryptographic erasure: key names and value hashes remain.
         """
+        idem = _idempotency(idempotency)
+        if idem is not None:
+            if purge:
+                raise ValueError("invalid_request")  # fail loudly: the control plane never sends this
+            replay = await self._idempotent_replay(await self.get_plane(project_id), idem, key, "forget")
+            if replay is not None:
+                return replay
         reason, warnings = _scrub_reason(reason)
         who, labels, label_warnings = _forgiving_write_labels(trace, source, session_id)
         warnings = [*warnings, *label_warnings]
@@ -2012,6 +2264,8 @@ class ProjectRuntimeManager:
             (plane.enable_audit and plane.audit and plane.audit.has_purgeable_rows(key))
             or any(key in _snapshot_entries(payload) for _, payload in snapshot_files)
             or await self._trace_knows_key(plane, key)
+            # A purge cut short after the audit step left ledger payloads or write requests: it can be finished.
+            or await self._has_unpurged_events(plane, key)
         ):
             # Decided read-only, before the ledger is touched: nothing left to purge, no trace row names the key and the
             # ledger never saw it, so it is really unknown and the permanent ledger does not grow.
@@ -2023,6 +2277,7 @@ class ProjectRuntimeManager:
         mark = None
         prepared = None
         removed = False
+        claimed = False
         response: dict[str, Any] = {}
         try:
             # Inside the try: an error or a cancellation after the ledger row was written but before the mark came back
@@ -2035,6 +2290,9 @@ class ProjectRuntimeManager:
             # is older than the first write's stamp even when that write comes from a worker whose clock is behind.
             purge_at = mark.purged_at if mark is not None else time.time()
             if existing is not None:
+                if idem is not None:
+                    await self._claim_write(plane, idem, key, "forget")
+                    claimed = True
                 removed = await plane.forget(key)
                 if plane.enable_audit and plane.audit:
                     # A second, value-free entry so the reason is auditable without
@@ -2089,7 +2347,15 @@ class ProjectRuntimeManager:
         if warnings:
             response["warnings"] = warnings
         response["state_version"] = state_version(plane)
+        if claimed:
+            await self._store_write_result(plane, idem, key, response)
         return response
+
+    @staticmethod
+    async def _has_unpurged_events(plane: Any, key: str) -> bool:
+        """Whether the store still holds ledger payloads or idempotent write requests of the key (a purge left unfinished)."""
+        lookup = getattr(getattr(plane, "backend", None), "has_unpurged_memory_events", None)
+        return bool(await lookup(key)) if lookup is not None else False
 
     @staticmethod
     async def _trace_knows_key(plane: Any, key: str) -> bool:
@@ -2208,7 +2474,7 @@ class ProjectRuntimeManager:
         reason: str,
         snapshot_files: list[tuple[Path, dict[str, Any]]],
     ) -> dict[str, int]:
-        """Remove one key's values from the audit trail, event ledger, snapshots and entity index.
+        """Remove one key's values from the audit trail, event ledger, write requests, snapshots and entity index.
 
         The in-process revision log goes first: it only touches memory and cannot fail, so it is
         clean even if a later step raises. The capture rows that name the key go next: if that step
@@ -2230,6 +2496,11 @@ class ProjectRuntimeManager:
         purge_events = getattr(plane.backend, "purge_memory_event_payloads", None)
         if purge_events is not None:
             events = await purge_events(key)
+        # The idempotent write requests of the key: its name and the stored responses go in the same step as the ledger
+        # payloads, so a repeat of such an id after the purge answers `write_outcome_unknown` and names no key.
+        purge_requests = getattr(plane.backend, "purge_write_requests", None)
+        if purge_requests is not None:
+            await purge_requests(key)
         delete_mentions = getattr(plane.backend, "delete_entity_mentions_for_memory_key", None)
         if delete_mentions is not None:
             await delete_mentions(key)

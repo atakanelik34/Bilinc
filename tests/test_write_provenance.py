@@ -272,7 +272,7 @@ async def test_trace_is_not_part_of_the_mutation(tmp_path):
 
 def test_write_event_builder_rejects_unknown_ops_and_omits_empty_session():
     with pytest.raises(ValueError, match="invalid_trace_op"):
-        build_write_event(op="commit", key="k", entry_version="v1", at=1.0, attribution=None, salt=SALT)
+        build_write_event(op="rollback", key="k", entry_version="v1", at=1.0, attribution=None, salt=SALT)
     row = build_write_event(
         op="revise", key="k", entry_version=None, at=1.0, attribution={"source": "api"}, salt=SALT
     )

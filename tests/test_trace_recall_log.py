@@ -158,7 +158,7 @@ def test_sidecar_recall_log_route_auth_validation_and_isolation(tmp_path):
         assert response.status_code == 200
         body = response.json()
         assert [item["id"] for item in body["recalls"]] == [recalled["recall_id"]]
-        assert body["next_before"] is None
+        assert body["next_before"] is None and body["next_before_id"] is None
         assert client.post(url, json={}, headers=headers).status_code == 200  # defaults
 
         assert client.post(url, json={"limit": 10}).status_code == 401
@@ -167,4 +167,4 @@ def test_sidecar_recall_log_route_auth_validation_and_isolation(tmp_path):
             assert client.post(url, json=bad, headers=headers).status_code == 422
 
         isolated = client.post(f"/v1/projects/{other}/trace/recalls", json={}, headers=headers)
-        assert isolated.status_code == 200 and isolated.json() == {"recalls": [], "next_before": None}
+        assert isolated.status_code == 200 and isolated.json() == {"recalls": [], "next_before": None, "next_before_id": None}

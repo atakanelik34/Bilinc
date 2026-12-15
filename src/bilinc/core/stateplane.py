@@ -23,7 +23,7 @@ import json
 import time
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 from bilinc.core.models import MemoryEntry, MemoryType, strip_reserved_metadata, ttl_expired
 from bilinc.core.event_ledger import EventOperation
 from bilinc.core.working_memory import WorkingMemory
@@ -3740,10 +3740,14 @@ class StatePlane:
 
     async def commit_with_agm_async(self, key: str, value: Any, memory_type: str = "semantic",
                         importance: float = 1.0, metadata: Optional[Dict[str, Any]] = None,
-                        source: str = "", session_id: str = "", ttl: Optional[float] = None) -> Any:
+                        source: str = "", session_id: str = "", ttl: Optional[float] = None,
+                        on_saving: Optional[Callable[[], Awaitable[None]]] = None) -> Any:
         """
         Async variant of commit_with_agm that keeps backend, verification, AGM,
         knowledge graph, and audit trail synchronized. Supports Hermes metadata.
+
+        `on_saving` is awaited before the belief state or the store is changed; whatever it raises ends the commit with
+        both as they were (the cloud runtime records an idempotent write's claim there).
         """
         try:
             entry = MemoryEntry(
@@ -3784,6 +3788,8 @@ class StatePlane:
                     if cached is None or previous_entry.created_at > cached.created_at:
                         self.agm_engine.belief_state.add_belief(previous_entry)
 
+                if self.backend and on_saving is not None:
+                    await on_saving()
                 result = self.agm_engine.revise(entry)
 
                 if self.backend and result.success:
@@ -3829,6 +3835,8 @@ class StatePlane:
                 # Fallback mode
                 if self.backend:
                     previous_entry = await self.backend.load(key)
+                    if on_saving is not None:
+                        await on_saving()
                     saved = await self.backend.save(entry)
                     if not saved:
                         raise PersistenceWriteError(

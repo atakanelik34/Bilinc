@@ -1365,6 +1365,9 @@ async def _purge_key_history(plane: StatePlane, audit, key: str, reason: str) ->
     purge_events = getattr(plane.backend, "purge_memory_event_payloads", None)
     if purge_events is not None:
         events = await purge_events(key)
+    purge_requests = getattr(plane.backend, "purge_write_requests", None)
+    if purge_requests is not None:
+        await purge_requests(key)  # the store may hold cloud write requests of the key (`has_unpurged_memory_events` counts them)
     delete_mentions = getattr(plane.backend, "delete_entity_mentions_for_memory_key", None)
     if delete_mentions is not None:
         await delete_mentions(key)

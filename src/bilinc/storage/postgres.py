@@ -510,6 +510,19 @@ class PostgresBackend(StorageBackend):
             )
             # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
             await conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            # Idempotent cloud writes (contract v2): one claim row per request id, inserted right before the write's first
+            # store write. `result` stays NULL until the write has completed; a key purge sets `memory_key` and `result`
+            # of that key's rows to NULL. Rows are never deleted.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS write_requests (
+                    request_id TEXT PRIMARY KEY,
+                    route TEXT NOT NULL,
+                    memory_key TEXT,
+                    result JSONB,
+                    claimed_at DOUBLE PRECISION NOT NULL,
+                    completed_at DOUBLE PRECISION
+                )
+            """)
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
                     id BIGSERIAL PRIMARY KEY,
@@ -1529,6 +1542,78 @@ class PostgresBackend(StorageBackend):
             rows = await conn.fetch(sql, *params)
         return [(row["memory_key"], float(row["score"])) for row in rows]
 
+    async def has_unpurged_memory_events(self, memory_key: str) -> bool:
+        """Whether any event, or idempotent write request, for the key still carries its payload (a purge left unfinished)."""
+        if not self._initialized:
+            await self.init()
+        return bool(
+            await self.pool.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM memory_events WHERE memory_key = $1 AND payload_json <> $2::jsonb) "
+                "OR EXISTS (SELECT 1 FROM write_requests WHERE memory_key = $1)",
+                memory_key,
+                json.dumps({"purged": True}),
+            )
+        )
+
+    async def get_write_request(self, request_id: str) -> Optional[dict]:
+        """The claim row of an idempotent write: `{request_id, route, memory_key, result}`, or None.
+
+        `result` is the stored response (a dict) once the write completed, else None; `memory_key` is None after a purge
+        of the key.
+        """
+        if not self._initialized:
+            await self.init()
+        row = await self.pool.fetchrow(
+            "SELECT request_id, route, memory_key, result FROM write_requests WHERE request_id = $1", request_id
+        )
+        if row is None:
+            return None
+        result = row["result"]
+        if isinstance(result, str):
+            result = json.loads(result)
+        return {
+            "request_id": row["request_id"],
+            "route": row["route"],
+            "memory_key": row["memory_key"],
+            "result": result,
+        }
+
+    async def claim_write_request(self, request_id: str, route: str, memory_key: str) -> bool:
+        """Insert the claim row; True when it was inserted, False when the id already has a row. Errors raise."""
+        if not self._initialized:
+            await self.init()
+        status = await self.pool.execute(
+            "INSERT INTO write_requests (request_id, route, memory_key, result, claimed_at, completed_at) "
+            "VALUES ($1, $2, $3, NULL, $4, NULL) ON CONFLICT (request_id) DO NOTHING",
+            request_id,
+            route,
+            memory_key,
+            time.time(),
+        )
+        return status.split()[-1] == "1"
+
+    async def store_write_result(self, request_id: str, result: dict) -> bool:
+        """Record the completed write's response on its claim row; False when the row is gone or was purged. Errors raise."""
+        if not self._initialized:
+            await self.init()
+        status = await self.pool.execute(
+            "UPDATE write_requests SET result = $2::jsonb, completed_at = $3 "
+            "WHERE request_id = $1 AND memory_key IS NOT NULL AND result IS NULL",
+            request_id,
+            json.dumps(result, sort_keys=True),
+            time.time(),
+        )
+        return status.split()[-1] == "1"
+
+    async def purge_write_requests(self, memory_key: str) -> int:
+        """Set `memory_key` and `result` to NULL on every write request of a key (the key purge's step; the rows stay)."""
+        if not self._initialized:
+            await self.init()
+        status = await self.pool.execute(
+            "UPDATE write_requests SET memory_key = NULL, result = NULL WHERE memory_key = $1", memory_key
+        )
+        return int(status.split()[-1])
+
     async def purge_memory_event_payloads(self, memory_key: str) -> int:
         """Replace the payload of every event for a key with a purge marker (see the SQLite backend)."""
         if not self._initialized:
@@ -1630,6 +1715,7 @@ class PostgresBackend(StorageBackend):
         limit: Optional[int] = None,
         newest_first: bool = False,
         ids: Optional[List[str]] = None,
+        before_id: Optional[str] = None,
     ) -> List[dict]:
         if ids is not None and not ids:
             return []
@@ -1648,7 +1734,12 @@ class PostgresBackend(StorageBackend):
         if sealed_by is not None:
             params.append(sealed_by)
             clauses.append(f"sealed_by = ${len(params)}")
-        if before is not None:
+        if before is not None and before_id is not None:
+            # (at, id) cursor: rows sharing the page's last `at` are not skipped. Parenthesised: the clauses are ANDed.
+            params.append(before)
+            params.append(before_id)
+            clauses.append(f"(at < ${len(params) - 1} OR (at = ${len(params) - 1} AND id < ${len(params)}))")
+        elif before is not None:
             params.append(before)
             clauses.append(f"at < ${len(params)}")
         if since_at is not None:
