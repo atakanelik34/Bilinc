@@ -226,6 +226,12 @@ def batch_hash(event_hashes: Iterable[str]) -> str:
     return hashlib.sha256("".join(event_hashes).encode("utf-8")).hexdigest()
 
 
+def _claim_status(reports: Any) -> Optional[str]:
+    """One word for a recalled memory: the worst of its statements."""
+    found = {report.get("status") for report in reports or [] if isinstance(report, dict)}
+    return next((status for status in ("superseded", "pending", "current") if status in found), None)
+
+
 def _result_rows(results: Any) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for item in results or []:
@@ -239,8 +245,8 @@ def _result_rows(results: Any) -> list[dict[str, Any]]:
                 "rank": len(rows) + 1,
                 # NaN/inf is not valid JSON (the jsonb insert would refuse the whole row).
                 "score": float(score) if isinstance(score, (int, float)) and math.isfinite(score) else None,
-                # Filled by the statements layer (M2); null until then.
-                "claim_status": None,
+                # Whether what was read was still valid then; null for a memory that states nothing (or was not asked).
+                "claim_status": _claim_status(item.get("statements")),
             }
         )
     return rows
@@ -280,7 +286,8 @@ def build_recall_event(
 
 
 #: `commit` is a write that created a key (contract v2); a commit over an existing key is logged as `revise`.
-WRITE_OPS = ("commit", "revise", "forget", "purge", "confirm")
+#: `approve` and `reject` are a person's answers about a statement of the key; the memory itself does not change.
+WRITE_OPS = ("commit", "revise", "forget", "purge", "confirm", "approve", "reject")
 
 
 def build_write_event(

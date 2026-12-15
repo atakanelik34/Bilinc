@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 from bilinc.core.models import MemoryEntry, MemoryType, strip_reserved_metadata, ttl_expired
 from bilinc.core.event_ledger import EventOperation
+from bilinc.core.statements import Decision, Statement, statements_of
 from bilinc.core.working_memory import WorkingMemory
 from bilinc.core.confidence import ConfidenceEstimator
 from bilinc.core.dual_process import System1Engine, System2Engine, Arbiter
@@ -293,6 +294,12 @@ class StatePlane:
         self.verifier = StateVerifier() if enable_verification else None
         self.audit = self._build_audit_trail() if enable_audit else None
         self._ops_count = 0
+        #: Whether the store holds any statement row (None: not looked up yet); a project without any pays no query.
+        self.has_statements: Optional[bool] = None
+        #: Keys whose statement rows may be behind their entry, with the order they were doubted in (`doubt_statements`).
+        self.statement_retry: Dict[str, int] = {}
+        self.statement_failure_total = 0
+        self._statement_doubts = 0
         # Folded lexical surface per memory key: (fingerprint, folded text, tokens). See _lexical_surface.
         self._lexical_surface_cache: "OrderedDict[str, Tuple[Tuple[int, int], str, frozenset]]" = OrderedDict()
         self._lexical_surface_cache_chars = 0
@@ -674,8 +681,115 @@ class StatePlane:
         except Exception:
             logger.debug("eval capture failed", exc_info=True)
 
+    def doubt_statements(self, key: str) -> None:
+        """The key's entry may have changed without its statement rows: a write of it failed and may still have landed."""
+        self._statement_doubts += 1
+        self.statement_retry[key] = self._statement_doubts
+
+    async def _project_statements_for_entry(self, entry: MemoryEntry, *, retry: bool = True) -> None:
+        """Make the stored statement rows match what the entry says. Never breaks the write that called it.
+
+        A key whose rows could not be written is doubted. The next write tries it again (writes are serialized, reads are
+        not); until that works ``statement_slots`` answers None and no statement line is shown.
+        """
+        if not self.backend or not hasattr(self.backend, "replace_statements"):
+            return
+        try:
+            rows = statements_of(entry, self.statement_salt)
+            if rows or await self.backend.has_statements():
+                await self.backend.replace_statements(entry.key, rows)
+        except Exception as error:
+            self.doubt_statements(entry.key)
+            self.statement_failure_total += 1
+            logger.warning("statement rows could not be written (%s)", type(error).__name__)  # no key, no text
+            return
+        self.statement_retry.pop(entry.key, None)
+        if rows and self.has_statements is False:
+            self.has_statements = True
+        if not retry:
+            return
+        try:
+            for key in list(self.statement_retry):
+                left = await self.backend.load(key)
+                if left is None:
+                    await self.backend.delete_statement_rows(key)  # only rows: another writer may re-create the key
+                    self.statement_retry.pop(key, None)
+                else:
+                    await self._project_statements_for_entry(left, retry=False)
+        except Exception as error:  # the keys stay doubted; this write has landed and must not fail now
+            logger.warning("doubted statement rows could not be checked (%s)", type(error).__name__)
+
+    async def statements_settled(self) -> bool:
+        """Whether every doubted key turned out to match its entry. Only reads, so a recall may ask it.
+
+        The first call compares every stored row with its entry once: the process before this one may have stopped
+        between an entry and its rows, or have been an older release that changes entries and leaves these rows alone.
+        """
+        if self.has_statements is False and await self.backend.has_statements():
+            self.has_statements = None  # another process wrote the first rows: compare them like at the start
+        if self.has_statements is None:
+            found = await self.backend.live_statement_ids()
+            bound = await self.backend.keys_with_bound_statements()
+            keys = sorted(set(found) | set(bound))
+            entries = await self.backend.load_many(keys) if keys else {}
+            for key in keys:
+                entry = entries.get(key)
+                if entry is None or found.get(key, set()) != {row.id for row in statements_of(entry, self.statement_salt)}:
+                    self.doubt_statements(key)
+            if self.has_statements is None:  # a write that landed meanwhile has set it
+                self.has_statements = bool(found or bound)
+        for key, doubt in list(self.statement_retry.items()):
+            entry = await self.backend.load(key)
+            rows, _ = await self.backend.load_statement_slots([key])
+            own = [row for row in rows if row.memory_key == key]
+            if (own and entry is None) or {row.id for row in own if row.live} != {
+                row.id for row in (statements_of(entry, self.statement_salt) if entry is not None else [])
+            }:
+                return False
+            if self.statement_retry.get(key) == doubt:  # not doubted again while this looked
+                del self.statement_retry[key]
+        return True
+
+    async def statement_slots(self, keys: list[str]) -> tuple[list[Statement], list[Decision]] | None:
+        """The rows and decisions of every slot these memories have a row in; None when they cannot be trusted now."""
+        if not self.backend or not hasattr(self.backend, "load_statement_slots"):
+            return None
+        if not await self.statements_settled():
+            return None
+        if not self.has_statements:
+            return [], []
+        return await self.verified_statement_slots(await self.backend.load_statement_slots(keys))
+
+    @property
+    def statement_salt(self) -> Optional[bytes]:
+        """The project's salt for slot names (the trace salt), when the store has one."""
+        salt = getattr(self.backend, "trace_salt", None)
+        return salt if isinstance(salt, bytes) else None
+
+    async def verified_statement_slots(
+        self, slots: Tuple[List[Statement], List[Decision]]
+    ) -> Tuple[List[Statement], List[Decision]]:
+        """Leave out every slot that holds a row its memory no longer matches.
+
+        Doubts are per process; this check is not: a write another process left half done (its entry saved, its rows
+        not) silences that slot here too until the rows match again.
+        """
+        rows, decisions = slots
+        keys = sorted({row.memory_key for row in rows})
+        entries = await self.backend.load_many(keys) if keys else {}
+        bad = set()
+        for key in keys:
+            entry = entries.get(key)
+            said = {row.id for row in statements_of(entry, self.statement_salt)} if entry is not None else set()
+            if {row.id for row in rows if row.memory_key == key and row.live} != said:
+                bad.update(row.slot for row in rows if row.memory_key == key)
+        if not bad:
+            return rows, decisions
+        return [row for row in rows if row.slot not in bad], [item for item in decisions if item.slot not in bad]
+
     async def _project_claims_for_entry(self, entry: MemoryEntry) -> None:
-        """Best-effort deterministic claim projection. Never breaks commit."""
+        """Best-effort deterministic claim projection. Never breaks commit. Every path that saves an entry calls it."""
+        await self._project_statements_for_entry(entry)
         if not self.backend or not hasattr(self.backend, "save_claim"):
             return
         try:

@@ -26,6 +26,8 @@ TENANT_TABLES = (
     "trace_purged",
     "trace_meta",
     "write_requests",
+    "statements",
+    "statement_decisions",
     "audit_log",
 )
 

@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from bilinc.cloud.runtime import MAX_VIEWER_ENTRIES, MAX_VIEWER_VALUE_LENGTH, ProjectRuntimeManager
 from bilinc.cloud.trace_log import PRUNE_MIN_DAYS
+from bilinc.core.statements import MAX_STATEMENTS
 from bilinc.core.trace import trace_pepper
 from bilinc.observability import stage_timing
 from bilinc.core.postgres_audit_sync import describe_error, is_connection_failure
@@ -81,6 +82,11 @@ SIDECAR_CAPABILITIES = [
     # decide nothing. A key purge clears the key and the stored responses from its claim rows (a later repeat answers 409).
     # No lease, clock or per-process state is involved: any number of sidecar processes on one store agree through the row.
     "write_idempotent",
+    # Trace M2. commit and revise accept `claims [{subject, attribute, value, observed_at?, source_ref?, evidence?}]`; a
+    # recall with `statements: true` says for each memory that states something which value is current now; POST
+    # /v1/projects/{id}/statements reads them for one key, or the changes that wait for a person; POST
+    # /v1/projects/{id}/statements/decide records a person's answer. Needs no pepper.
+    "memory_statements",
 ]
 
 # Capabilities that need BILINC_TRACE_PEPPER (digests, seals, purge tombstones). Without a valid pepper they are
@@ -130,6 +136,17 @@ class Idempotency(BaseModel):
     retry: bool = False
 
 
+class StatementClaim(BaseModel):
+    """One thing the value says: ``subject``'s ``attribute`` is ``value`` (core/statements.py has the limits)."""
+
+    subject: str = Field(min_length=1, max_length=200)
+    attribute: str = Field(min_length=1, max_length=100)
+    value: str = Field(min_length=1, max_length=500)
+    observed_at: float | None = Field(default=None, allow_inf_nan=False)
+    source_ref: str | None = Field(default=None, max_length=256)
+    evidence: str | None = Field(default=None, max_length=300)
+
+
 class CommitRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
     value: Any
@@ -142,6 +159,7 @@ class CommitRequest(BaseModel):
     priority: float | None = Field(default=None, ge=0.0, le=1.0)
     ttl: float | None = Field(default=None, gt=0.0)
     if_absent: bool = False
+    claims: list[StatementClaim] | None = Field(default=None, max_length=MAX_STATEMENTS)
     #: Not part of the mutation: it only labels the write trace event (contract v2). Keep it out of any request hash.
     trace: TraceAttribution | None = None
     idempotency: Idempotency | None = None
@@ -154,6 +172,8 @@ class RecallRequest(BaseModel):
     memory_types: list[str] | None = None
     explain: bool = False
     query_timestamp: str | None = Field(default=None, max_length=64)
+    #: Say which value is current for the memories that state one.
+    statements: bool = False
     trace: TraceAttribution | None = None
 
 
@@ -162,6 +182,7 @@ class ReviseRequest(BaseModel):
     value: Any
     importance: float = Field(default=1.0, ge=0.0, le=1.0)
     strategy: str = "entrenchment"
+    claims: list[StatementClaim] | None = Field(default=None, max_length=MAX_STATEMENTS)
     reason: str | None = Field(default=None, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
     source: str | None = Field(default=None, max_length=256)
@@ -191,6 +212,22 @@ class ConfirmRequest(BaseModel):
     session_id: str | None = Field(default=None, max_length=256)
     trace: TraceAttribution | None = None
     idempotency: Idempotency | None = None
+
+
+class StatementsRequest(BaseModel):
+    #: None: the changes that wait for a person, in the whole project.
+    key: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+class StatementDecisionRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=512)
+    statement_id: str = Field(min_length=1, max_length=64)
+    decision: Literal["approve", "reject"]
+    #: The ids the person was shown; the answer is refused when they are no longer what the store says.
+    #: None: the page showed no current value (a person's approved value is no longer stored).
+    seen_current: str | None = Field(default=..., max_length=64)
+    seen_pending: str | None = Field(default=None, max_length=64)
+    trace: TraceAttribution
 
 
 class HistoryRequest(BaseModel):
@@ -291,6 +328,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "trace_pepper_unavailable",
         "trace_pepper_mismatch",
         "trace_cleanup_incomplete",
+        "statements_unavailable",
     }
 )
 
@@ -316,6 +354,8 @@ _ERROR_STATUS = {
     "trace_pepper_mismatch": 503,
     # forget(purge): the data is removed, the trace tombstone did not finish in time. Retryable: a repeat finishes it.
     "trace_cleanup_incomplete": 503,
+    # A write's statement rows could not be stored and are tried again with the next write: which value is current is not known.
+    "statements_unavailable": 503,
 }
 
 
@@ -407,6 +447,8 @@ def create_app(
             # Rewrite stamps (made before a write) that could not be made: a refused write, or, with no usable salt, a write that
             # went ahead unstamped. Alert on > 0.
             "trace_ledger_failure_total": manager.trace_recorder.ledger_failure_total,
+            # Writes whose statement rows could not be stored at once (open projects; the next write tries them again).
+            "statement_failure_total": manager.statement_failure_total,
         }
 
     @app.post("/v1/projects/{project_id}/commit")
@@ -463,6 +505,18 @@ def create_app(
         """Irreversibly remove a project's runtime data; refused unless BILINC_PURGE_ENABLED is on."""
         with _runtime_errors():
             return await manager.purge_project(project_id, dry_run=dry_run)
+
+    @app.post("/v1/projects/{project_id}/statements")
+    async def statements(project_id: str, payload: StatementsRequest, _: None = Depends(require_sidecar_token)):
+        with _runtime_errors():
+            return await manager.statements(project_id, **payload.model_dump())
+
+    @app.post("/v1/projects/{project_id}/statements/decide")
+    async def decide_statement(
+        project_id: str, payload: StatementDecisionRequest, _: None = Depends(require_sidecar_token)
+    ):
+        with _runtime_errors():
+            return await manager.decide_statement(project_id, **payload.model_dump())
 
     @app.post("/v1/projects/{project_id}/confirm")
     async def confirm(
