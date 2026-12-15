@@ -2,7 +2,7 @@
 
 import pytest
 
-from bilinc.core.models import MemoryEntry, MemoryType
+from bilinc.core.models import MemoryType
 from bilinc.core.stateplane import StatePlane
 from bilinc.storage.sqlite import SQLiteBackend
 
