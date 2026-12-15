@@ -11,7 +11,7 @@ import hashlib
 import math
 import unicodedata
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from typing import Any
 
@@ -87,6 +87,10 @@ class Statement:
     @property
     def order(self) -> tuple[float, float, str]:
         return (self.observed_at, self.written_at, self.id)
+
+
+#: The stored columns, in order: the two backends read and write a row as these.
+STATEMENT_COLUMNS = ", ".join(field.name for field in fields(Statement))
 
 
 @dataclass(frozen=True)

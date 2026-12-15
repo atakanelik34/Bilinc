@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.event_ledger import MemoryEvent, create_memory_event, event_from_dict, stable_json
+from bilinc.core.statements import STATEMENT_COLUMNS, Decision, Statement
 from bilinc.core.trace import (
     PEPPER_CHECK_NAME,
     PEPPER_ENV,
@@ -344,6 +345,21 @@ class SQLiteBackend(StorageBackend):
             "request_id TEXT PRIMARY KEY, route TEXT NOT NULL, memory_key TEXT, result TEXT, "
             "claimed_at REAL NOT NULL, completed_at REAL)"
         )
+        # What memories say about one attribute of one subject, and people's answers about it (see the Postgres backend).
+        for statement in (
+            "CREATE TABLE IF NOT EXISTS statements ("
+            "id TEXT PRIMARY KEY, slot TEXT NOT NULL, memory_key TEXT NOT NULL, subject TEXT NOT NULL, "
+            "attribute TEXT NOT NULL, value TEXT NOT NULL, observed_at REAL NOT NULL, written_at REAL NOT NULL, "
+            "source TEXT NOT NULL, source_ref TEXT NOT NULL, evidence TEXT NOT NULL, live INTEGER NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_statements_slot ON statements(slot)",
+            "CREATE INDEX IF NOT EXISTS idx_statements_memory_key ON statements(memory_key)",
+            "CREATE TABLE IF NOT EXISTS statement_decisions ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, statement_id TEXT NOT NULL, memory_key TEXT NOT NULL, "
+            "decision TEXT NOT NULL, actor_id_hash TEXT NOT NULL, at REAL NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_statement_decisions_statement ON statement_decisions(statement_id)",
+            "CREATE INDEX IF NOT EXISTS idx_statement_decisions_memory_key ON statement_decisions(memory_key)",
+        ):
+            self._conn.execute(statement)
         self._conn.commit()
         self._check_trace_pepper()
 
@@ -599,6 +615,7 @@ class SQLiteBackend(StorageBackend):
         # earlier DELETEs open for the next commit on this connection to make permanent.
         try:
             conn.execute("DELETE FROM claims WHERE memory_key = ?", (key,))
+            conn.execute("DELETE FROM statements WHERE memory_key = ?", (key,))
             touched = self._entity_ids_for_memory_key(conn, key)
             conn.execute("DELETE FROM entity_mentions WHERE memory_key = ?", (key,))
             self._prune_orphan_entities(conn, touched)
@@ -1202,9 +1219,10 @@ class SQLiteBackend(StorageBackend):
         ).fetchone()
         if row is not None:
             return True
-        return self._get_conn().execute(
-            "SELECT 1 FROM write_requests WHERE memory_key = ? LIMIT 1", (memory_key,)
-        ).fetchone() is not None
+        return any(
+            self._get_conn().execute(f"SELECT 1 FROM {table} WHERE memory_key = ? LIMIT 1", (memory_key,)).fetchone()
+            for table in ("write_requests", "statements", "statement_decisions")
+        )
 
     async def get_write_request(self, request_id: str) -> Optional[dict]:
         """The claim row of an idempotent write: `{request_id, route, memory_key, result}`, or None.
@@ -1266,6 +1284,79 @@ class SQLiteBackend(StorageBackend):
             c.rollback()
             raise
         return int(cursor.rowcount or 0)
+
+    async def replace_statements(self, memory_key: str, statements: list[Statement]) -> None:
+        """Make ``statements`` what the memory says now; what it said before stays as rows that are not live.
+
+        A statement the memory already makes keeps its first dates. All or nothing; errors raise.
+        """
+        c = self._get_conn()
+        ids = [row.id for row in statements]
+        try:
+            c.execute(
+                "UPDATE statements SET live = 0 WHERE memory_key = ? AND live "
+                f"AND id NOT IN ({','.join('?' * len(ids))})",
+                (memory_key, *ids),
+            )
+            for row in statements:
+                c.execute(
+                    f"INSERT INTO statements ({STATEMENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET value = excluded.value, observed_at = excluded.observed_at, "
+                    "written_at = excluded.written_at, source = excluded.source, source_ref = excluded.source_ref, "
+                    "evidence = excluded.evidence, live = 1 WHERE NOT statements.live",
+                    (row.id, row.slot, row.memory_key, row.subject, row.attribute, row.value, row.observed_at,
+                     row.written_at, row.source, row.source_ref, row.evidence, int(row.live)),
+                )
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+
+    async def load_statement_slots(self, memory_keys: list[str]) -> tuple[list[Statement], list[Decision]]:
+        """Every row of every slot these memories have a row in, whoever wrote it, and the decisions about those rows."""
+        if not memory_keys:
+            return [], []
+        c = self._get_conn()
+        of_slots = (
+            "FROM statements WHERE slot IN "
+            f"(SELECT slot FROM statements WHERE memory_key IN ({','.join('?' * len(memory_keys))}))"
+        )
+        rows = c.execute(f"SELECT {STATEMENT_COLUMNS} {of_slots} ORDER BY id", list(memory_keys)).fetchall()
+        decisions = c.execute(
+            f"SELECT statement_id, decision, at FROM statement_decisions WHERE statement_id IN (SELECT id {of_slots}) ORDER BY id",
+            list(memory_keys),
+        ).fetchall() if rows else []
+        return [Statement(**{**dict(row), "live": bool(row["live"])}) for row in rows], [Decision(**dict(row)) for row in decisions]
+
+    async def has_statements(self) -> bool:
+        return self._get_conn().execute("SELECT 1 FROM statements LIMIT 1").fetchone() is not None
+
+    async def add_statement_decision(self, statement_id: str, decision: str, actor_id_hash: str, at: float) -> bool:
+        """Record a person's answer about a stored statement; False when there is no such row. Errors raise."""
+        c = self._get_conn()
+        try:
+            cursor = c.execute(
+                "INSERT INTO statement_decisions (statement_id, memory_key, decision, actor_id_hash, at) "
+                "SELECT id, memory_key, ?, ?, ? FROM statements WHERE id = ?",
+                (decision, actor_id_hash, at, statement_id),
+            )
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        return cursor.rowcount == 1
+
+    async def purge_statements(self, memory_key: str) -> int:
+        """Delete a key's statements and the decisions about them (the key purge's step); returns the rows deleted."""
+        c = self._get_conn()
+        try:
+            rows = c.execute("DELETE FROM statements WHERE memory_key = ?", (memory_key,)).rowcount
+            rows += c.execute("DELETE FROM statement_decisions WHERE memory_key = ?", (memory_key,)).rowcount
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        return rows
 
     async def purge_memory_event_payloads(self, memory_key: str) -> int:
         """Replace the payload of every event for a key with a purge marker.

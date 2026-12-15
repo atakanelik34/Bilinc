@@ -34,6 +34,7 @@ from bilinc.core.text_fold import fold_text
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core import postgres_chain_lock
 from bilinc.core.event_ledger import MemoryEvent, create_memory_event, event_from_dict
+from bilinc.core.statements import STATEMENT_COLUMNS, Decision, Statement
 from bilinc.observability.health import _redact_dsn
 from bilinc.storage.backend import StorageBackend
 from bilinc.core.trace import (
@@ -522,6 +523,38 @@ class PostgresBackend(StorageBackend):
                     claimed_at DOUBLE PRECISION NOT NULL,
                     completed_at DOUBLE PRECISION
                 )
+            """)
+            # What memories say about one attribute of one subject (core/statements.py), and people's answers about it.
+            # `live`: the memory's present version says it. No status is stored: which value is current is worked out on
+            # read. A decision keeps ids only, and outlives a forget so that a rollback brings an approval back; a purge
+            # deletes it.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS statements (
+                    id TEXT PRIMARY KEY,
+                    slot TEXT NOT NULL,
+                    memory_key TEXT NOT NULL,
+                    subject TEXT NOT NULL,
+                    attribute TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    observed_at DOUBLE PRECISION NOT NULL,
+                    written_at DOUBLE PRECISION NOT NULL,
+                    source TEXT NOT NULL,
+                    source_ref TEXT NOT NULL,
+                    evidence TEXT NOT NULL,
+                    live BOOLEAN NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_statements_slot ON statements(slot);
+                CREATE INDEX IF NOT EXISTS idx_statements_memory_key ON statements(memory_key);
+                CREATE TABLE IF NOT EXISTS statement_decisions (
+                    id BIGSERIAL PRIMARY KEY,
+                    statement_id TEXT NOT NULL,
+                    memory_key TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    actor_id_hash TEXT NOT NULL,
+                    at DOUBLE PRECISION NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_statement_decisions_statement ON statement_decisions(statement_id);
+                CREATE INDEX IF NOT EXISTS idx_statement_decisions_memory_key ON statement_decisions(memory_key);
             """)
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS audit_log (
@@ -1424,6 +1457,7 @@ class PostgresBackend(StorageBackend):
                 # forget and a concurrent re-embed of the key cannot deadlock.
                 await conn.execute("SELECT 1 FROM bilinc_entries WHERE key = $1 FOR UPDATE", key)
                 await conn.execute("DELETE FROM bilinc_claims WHERE memory_key = $1", key)
+                await conn.execute("DELETE FROM statements WHERE memory_key = $1", key)
                 # A forgotten memory must not keep entity links, as in the SQLite backend.
                 touched = await self._entity_ids(conn, key)
                 await conn.execute("DELETE FROM entity_mentions WHERE memory_key = $1", key)
@@ -1549,7 +1583,9 @@ class PostgresBackend(StorageBackend):
         return bool(
             await self.pool.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM memory_events WHERE memory_key = $1 AND payload_json <> $2::jsonb) "
-                "OR EXISTS (SELECT 1 FROM write_requests WHERE memory_key = $1)",
+                "OR EXISTS (SELECT 1 FROM write_requests WHERE memory_key = $1) "
+                "OR EXISTS (SELECT 1 FROM statements WHERE memory_key = $1) "
+                "OR EXISTS (SELECT 1 FROM statement_decisions WHERE memory_key = $1)",
                 memory_key,
                 json.dumps({"purged": True}),
             )
@@ -1613,6 +1649,74 @@ class PostgresBackend(StorageBackend):
             "UPDATE write_requests SET memory_key = NULL, result = NULL WHERE memory_key = $1", memory_key
         )
         return int(status.split()[-1])
+
+    async def replace_statements(self, memory_key: str, statements: Sequence[Statement]) -> None:
+        """Make ``statements`` what the memory says now; what it said before stays as rows that are not live.
+
+        A statement the memory already makes keeps its first dates. All or nothing; errors raise.
+        """
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "UPDATE statements SET live = false WHERE memory_key = $1 AND live AND NOT (id = ANY($2::text[]))",
+                memory_key, [row.id for row in statements],
+            )
+            for row in statements:
+                await conn.execute(
+                    f"INSERT INTO statements ({STATEMENT_COLUMNS}) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (id) DO UPDATE SET "
+                    "value = EXCLUDED.value, observed_at = EXCLUDED.observed_at, written_at = EXCLUDED.written_at, "
+                    "source = EXCLUDED.source, source_ref = EXCLUDED.source_ref, evidence = EXCLUDED.evidence, live = true "
+                    "WHERE NOT statements.live",
+                    row.id, row.slot, row.memory_key, row.subject, row.attribute, row.value, row.observed_at,
+                    row.written_at, row.source, row.source_ref, row.evidence, row.live,
+                )
+
+    async def load_statement_slots(self, memory_keys: Sequence[str]) -> Tuple[List[Statement], List[Decision]]:
+        """Every row of every slot these memories have a row in, whoever wrote it, and the decisions about those rows."""
+        if not memory_keys:
+            return [], []
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"SELECT {STATEMENT_COLUMNS} FROM statements "
+                "WHERE slot IN (SELECT slot FROM statements WHERE memory_key = ANY($1::text[])) ORDER BY id",
+                list(memory_keys),
+            )
+            if not rows:
+                return [], []
+            decisions = await conn.fetch(
+                "SELECT statement_id, decision, at FROM statement_decisions WHERE statement_id = ANY($1::text[]) ORDER BY id",
+                [row["id"] for row in rows],
+            )
+        return [Statement(**dict(row)) for row in rows], [Decision(**dict(row)) for row in decisions]
+
+    async def has_statements(self) -> bool:
+        if not self._initialized:
+            await self.init()
+        return bool(await self.pool.fetchval("SELECT EXISTS (SELECT 1 FROM statements)"))
+
+    async def add_statement_decision(self, statement_id: str, decision: str, actor_id_hash: str, at: float) -> bool:
+        """Record a person's answer about a stored statement; False when there is no such row. Errors raise."""
+        if not self._initialized:
+            await self.init()
+        status = await self.pool.execute(
+            "INSERT INTO statement_decisions (statement_id, memory_key, decision, actor_id_hash, at) "
+            "SELECT id, memory_key, $2, $3, $4 FROM statements WHERE id = $1",
+            statement_id, decision, actor_id_hash, at,
+        )
+        return status.split()[-1] == "1"
+
+    async def purge_statements(self, memory_key: str) -> int:
+        """Delete a key's statements and the decisions about them (the key purge's step); returns the rows deleted."""
+        if not self._initialized:
+            await self.init()
+        async with self.pool.acquire() as conn, conn.transaction():
+            rows = await conn.execute("DELETE FROM statements WHERE memory_key = $1", memory_key)
+            decisions = await conn.execute("DELETE FROM statement_decisions WHERE memory_key = $1", memory_key)
+        return int(rows.split()[-1]) + int(decisions.split()[-1])
 
     async def purge_memory_event_payloads(self, memory_key: str) -> int:
         """Replace the payload of every event for a key with a purge marker (see the SQLite backend)."""

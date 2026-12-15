@@ -2501,6 +2501,10 @@ class ProjectRuntimeManager:
         purge_requests = getattr(plane.backend, "purge_write_requests", None)
         if purge_requests is not None:
             await purge_requests(key)
+        # What the key said about a subject, and people's answers about it: a forget leaves the answers for a rollback.
+        purge_statements = getattr(plane.backend, "purge_statements", None)
+        if purge_statements is not None:
+            await purge_statements(key)
         delete_mentions = getattr(plane.backend, "delete_entity_mentions_for_memory_key", None)
         if delete_mentions is not None:
             await delete_mentions(key)
