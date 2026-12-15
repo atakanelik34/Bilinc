@@ -43,7 +43,7 @@ from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
 from bilinc.core.statements import STATEMENTS_METADATA_KEY, bind_statements, currency, entry_statements, statement_report
-from bilinc.core.trace import build_recall_event, build_write_event, key_digest, keyed, new_trace_id
+from bilinc.core.trace import build_client_event, build_recall_event, build_write_event, key_digest, keyed, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
 from bilinc.storage.sqlite import SQLiteBackend
@@ -2039,6 +2039,54 @@ class ProjectRuntimeManager:
         reports = self._slot_reports((rows, after))
         # Rejecting the only waiting value of a held slot leaves nothing to report: the answer is still recorded.
         return {"success": True, "statement": reports[0] if reports else None}
+
+    #: Caps on client-reported events (spec 7): per connection a minute, per session a day. Per process.
+    CLIENT_EVENTS_PER_MINUTE = 600
+    CLIENT_EVENTS_PER_SESSION_DAY = 5000
+    MAX_CLIENT_EVENTS_PER_REQUEST = 100
+
+    def _client_event_allowance(self, connection: str, session_id: str, now: float) -> bool:
+        """Count one event against both caps; False when either is reached (the event is not stored)."""
+        windows = self.__dict__.setdefault("_client_event_windows", {})
+        minute = [t for t in windows.get(("c", connection), []) if t > now - 60.0]
+        day = [t for t in windows.get(("s", session_id), []) if t > now - 86_400.0]
+        if len(minute) >= self.CLIENT_EVENTS_PER_MINUTE or len(day) >= self.CLIENT_EVENTS_PER_SESSION_DAY:
+            windows[("c", connection)], windows[("s", session_id)] = minute, day
+            return False
+        windows[("c", connection)], windows[("s", session_id)] = minute + [now], day + [now]
+        return True
+
+    @_leased_plane
+    async def ingest_trace_events(self, project_id: str, *, events: list[Any], trace: Any) -> dict[str, Any]:
+        """Store events a client reported about its session (binds and tool events), one answer per event in order:
+        `stored`, `duplicate` (the same session, tool_use_id and kind is already stored) or `rejected` with a reason.
+
+        The control plane must have checked the key's `trace:write` scope and its workspace. Nothing here is proof of
+        what happened: rows are `client_reported`, and whether a bind matches its recall is checked when it is read.
+        """
+        who, _ = _write_labels(trace, None, None)
+        if not who.get("connection"):
+            raise ValueError("invalid_request")
+        if not isinstance(events, list) or not 1 <= len(events) <= self.MAX_CLIENT_EVENTS_PER_REQUEST:
+            raise ValueError("invalid_request")
+        plane = await self.get_plane(project_id)
+        salt = _trace_salt(plane)
+        if salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        now = time.time()
+        results: list[dict[str, Any]] = []
+        for event in events:
+            try:
+                row = build_client_event(event, attribution=who, received_at=now, salt=salt)
+            except ValueError as error:
+                results.append({"status": "rejected", "reason": str(error)})
+                continue
+            if not self._client_event_allowance(who["connection"], row["session_id"], now):
+                results.append({"status": "rejected", "reason": "cap_reached"})
+                continue
+            stored = await plane.backend.append_trace_event(row)
+            results.append({"status": "stored", "id": row["id"]} if stored else {"status": "duplicate"})
+        return {"results": results}
 
     @property
     def statement_failure_total(self) -> int:
