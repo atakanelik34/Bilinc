@@ -946,6 +946,8 @@ class StatePlane:
         explain: bool = False,
         include_stale: bool = False,
         query_timestamp: Optional[str] = None,
+        *,
+        _backend_snapshot: Optional[List[MemoryEntry]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Multi-path retrieval with lightweight fusion:
@@ -966,6 +968,7 @@ class StatePlane:
             candidates = await self._collect_recall_candidates(
                 memory_types=memory_types,
                 include_stale=include_stale or valid_as_of is not None,
+                backend_entries=_backend_snapshot,
             )
             stopwatch.lap("candidates")
             candidates = self._filter_candidates_as_of(candidates, query_timestamp)
@@ -1854,6 +1857,11 @@ class StatePlane:
                 max_reflections = 0
             queries_tried = [current_query]
             reflections_used = 0
+            # Read the store once for every round: recall does not write, so each round
+            # would otherwise rescan the same rows (one full scan per reflection). All rounds
+            # therefore see the store as of the start of this call; a write that lands while
+            # the rounds run shows up in the next recall, not in a later round of this one.
+            snapshot = await self.backend.list_all() if self.backend and max_reflections > 0 else None
 
             results = await self.recall_intelligent(
                 current_query,
@@ -1861,6 +1869,7 @@ class StatePlane:
                 memory_types=memory_types,
                 explain=explain,
                 query_timestamp=query_timestamp,
+                _backend_snapshot=snapshot,
             )
             adequacy = self._evaluate_recall_adequacy(current_query, results)
 
@@ -1880,6 +1889,7 @@ class StatePlane:
                     memory_types=memory_types,
                     explain=explain,
                     query_timestamp=query_timestamp,
+                    _backend_snapshot=snapshot,
                 )
                 next_adequacy = self._evaluate_recall_adequacy(current_query, next_results)
 
@@ -2193,7 +2203,9 @@ class StatePlane:
         self,
         memory_types: Optional[List[MemoryType]] = None,
         include_stale: bool = False,
+        backend_entries: Optional[List[MemoryEntry]] = None,
     ) -> Dict[str, MemoryEntry]:
+        """Working memory plus every stored entry; backend_entries reuses a scan the caller already made."""
         allowed_types = None
         if memory_types:
             allowed_types = {
@@ -2210,7 +2222,8 @@ class StatePlane:
             candidates[entry.key] = entry
 
         if self.backend:
-            for entry in await self.backend.list_all():
+            stored = backend_entries if backend_entries is not None else await self.backend.list_all()
+            for entry in stored:
                 if allowed_types and entry.memory_type.value not in allowed_types:
                     continue
                 if not include_stale and not self._is_recallable_entry(entry):
