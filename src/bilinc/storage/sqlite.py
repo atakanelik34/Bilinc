@@ -336,6 +336,14 @@ class SQLiteBackend(StorageBackend):
         )
         # The pepper fingerprint (never the pepper or a salt): see `_check_trace_pepper`.
         self._conn.execute("CREATE TABLE IF NOT EXISTS trace_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        # Idempotent cloud writes (contract v2): one claim row per request id, inserted right before the write's first
+        # store write. `result` (JSON) stays NULL until the write has completed; a key purge sets `memory_key` and
+        # `result` of that key's rows to NULL. Rows are never deleted.
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS write_requests ("
+            "request_id TEXT PRIMARY KEY, route TEXT NOT NULL, memory_key TEXT, result TEXT, "
+            "claimed_at REAL NOT NULL, completed_at REAL)"
+        )
         self._conn.commit()
         self._check_trace_pepper()
 
@@ -1187,12 +1195,77 @@ class SQLiteBackend(StorageBackend):
         return not busy
 
     async def has_unpurged_memory_events(self, memory_key: str) -> bool:
-        """Whether any event for the key still carries its payload (a purge left unfinished)."""
+        """Whether any event, or idempotent write request, for the key still carries its payload (a purge left unfinished)."""
         row = self._get_conn().execute(
             "SELECT 1 FROM memory_events WHERE memory_key = ? AND payload_json != ? LIMIT 1",
             (memory_key, PURGED_EVENT_PAYLOAD),
         ).fetchone()
-        return row is not None
+        if row is not None:
+            return True
+        return self._get_conn().execute(
+            "SELECT 1 FROM write_requests WHERE memory_key = ? LIMIT 1", (memory_key,)
+        ).fetchone() is not None
+
+    async def get_write_request(self, request_id: str) -> Optional[dict]:
+        """The claim row of an idempotent write: `{request_id, route, memory_key, result}`, or None.
+
+        `result` is the stored response (a dict) once the write completed, else None; `memory_key` is None after a purge
+        of the key.
+        """
+        row = self._get_conn().execute(
+            "SELECT request_id, route, memory_key, result FROM write_requests WHERE request_id = ?", (request_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "request_id": row["request_id"],
+            "route": row["route"],
+            "memory_key": row["memory_key"],
+            "result": json.loads(row["result"]) if row["result"] is not None else None,
+        }
+
+    async def claim_write_request(self, request_id: str, route: str, memory_key: str) -> bool:
+        """Insert the claim row; True when it was inserted, False when the id already has a row. Errors raise."""
+        c = self._get_conn()
+        try:
+            cursor = c.execute(
+                "INSERT INTO write_requests (request_id, route, memory_key, result, claimed_at, completed_at) "
+                "VALUES (?, ?, ?, NULL, ?, NULL) ON CONFLICT(request_id) DO NOTHING",
+                (request_id, route, memory_key, time.time()),
+            )
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        return cursor.rowcount == 1
+
+    async def store_write_result(self, request_id: str, result: dict) -> bool:
+        """Record the completed write's response on its claim row; False when the row is gone or was purged. Errors raise."""
+        c = self._get_conn()
+        try:
+            cursor = c.execute(
+                "UPDATE write_requests SET result = ?, completed_at = ? "
+                "WHERE request_id = ? AND memory_key IS NOT NULL AND result IS NULL",
+                (json.dumps(result, sort_keys=True), time.time(), request_id),
+            )
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        return cursor.rowcount == 1
+
+    async def purge_write_requests(self, memory_key: str) -> int:
+        """Set `memory_key` and `result` to NULL on every write request of a key (the key purge's step; the rows stay)."""
+        c = self._get_conn()
+        try:
+            cursor = c.execute(
+                "UPDATE write_requests SET memory_key = NULL, result = NULL WHERE memory_key = ?", (memory_key,)
+            )
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+        return int(cursor.rowcount or 0)
 
     async def purge_memory_event_payloads(self, memory_key: str) -> int:
         """Replace the payload of every event for a key with a purge marker.
@@ -1271,6 +1344,7 @@ class SQLiteBackend(StorageBackend):
         limit: Optional[int] = None,
         newest_first: bool = False,
         ids: Optional[List[str]] = None,
+        before_id: Optional[str] = None,
     ) -> List[dict]:
         if ids is not None and not ids:
             return []
@@ -1287,7 +1361,11 @@ class SQLiteBackend(StorageBackend):
         if sealed_by is not None:
             clauses.append("sealed_by = ?")
             params.append(sealed_by)
-        if before is not None:
+        if before is not None and before_id is not None:
+            # (at, id) cursor: rows sharing the page's last `at` are not skipped. Parenthesised: the clauses are ANDed.
+            clauses.append("(at < ? OR (at = ? AND id < ?))")
+            params.extend([before, before, before_id])
+        elif before is not None:
             clauses.append("at < ?")
             params.append(before)
         if since_at is not None:

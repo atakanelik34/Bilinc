@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from bilinc.cloud.runtime import ProjectRuntimeManager
+from bilinc.cloud.runtime import MAX_VIEWER_ENTRIES, MAX_VIEWER_VALUE_LENGTH, ProjectRuntimeManager
 from bilinc.cloud.trace_log import PRUNE_MIN_DAYS
 from bilinc.core.trace import trace_pepper
 from bilinc.observability import stage_timing
@@ -64,17 +64,70 @@ SIDECAR_CAPABILITIES = [
     # POST /v1/projects/{id}/trace/prune {older_than_days} deletes whole sealed trace batches older than that
     # (retention, spec 17.1) and logs a `trace_prune` ledger event: {seals_pruned, rows_pruned, older_than}.
     "trace_prune",
+    # Contract v2 (2026-12-15). The recall log request may carry `viewer {actors, connections}` (the site's plain
+    # sha256 values, at most 32 each); each recall then carries `match {actor, connection}`: the position of the first
+    # matching entry in those lists, or null. No stored value leaves the runtime.
+    "trace_recall_viewer_match",
+    # The recall log pages by (at, id): `before_id` with `before`, and `next_before_id` with `next_before`.
+    "trace_recall_cursor_v2",
+    # Commit accepts `trace`: a commit that changed the entry logs a `server_observed` write trace event.
+    "write_trace_commit",
+    # commit, revise, forget (not purge) and confirm accept `idempotency {request_id, issued_at, retry}`. Right before the
+    # write's first store write the sidecar inserts a claim row for the request_id into the project's store; the route's
+    # response is stored on it last. A request_id with a stored response is answered from it (`replayed: true`, the
+    # current `state_version`) and writes nothing; a claim without a stored response means a write was started and its
+    # outcome was not recorded: 409 `write_outcome_unknown`, nothing written, whether the request is a first attempt or a
+    # retry. A request_id with no claim was never started, so it is applied. `retry` and `issued_at` are accepted and
+    # decide nothing. A key purge clears the key and the stored responses from its claim rows (a later repeat answers 409).
+    # No lease, clock or per-process state is involved: any number of sidecar processes on one store agree through the row.
+    "write_idempotent",
 ]
 
 # Capabilities that need BILINC_TRACE_PEPPER (digests, seals, purge tombstones). Without a valid pepper they are
 # not advertised, so the control plane shows "not available yet" instead of an empty log.
 # `write_provenance` is not here: source/session land in the audit trail without the pepper.
-TRACE_CAPABILITIES = frozenset({"recall_trace", "trace_recall_log", "trace_seal_verify", "trace_prune"})
+# `write_trace_commit` is not here either (like `write_provenance`): the write works without the pepper and its event is
+# dropped and counted. `write_idempotent` needs no pepper.
+TRACE_CAPABILITIES = frozenset(
+    {
+        "recall_trace",
+        "trace_recall_log",
+        "trace_seal_verify",
+        "trace_prune",
+        "trace_recall_viewer_match",
+        "trace_recall_cursor_v2",
+    }
+)
+
+#: Informational (`/health.contract_version`): the control plane gates on capabilities, never on this number.
+CONTRACT_VERSION = 2
 
 
 def trace_ready() -> bool:
     """True when a valid trace pepper is configured. Reports presence only, never the value."""
     return trace_pepper() is not None
+
+
+class TraceAttribution(BaseModel):
+    """Who asked, as the control plane saw it. Ids arrive already hashed; raw user ids never reach the sidecar."""
+
+    actor_id_hash: str | None = Field(default=None, max_length=128)
+    connection: str | None = Field(default=None, max_length=128)
+    source: str | None = Field(default=None, max_length=256)
+    session_id: str | None = Field(default=None, max_length=256)
+
+
+class Idempotency(BaseModel):
+    """Makes a write safe to repeat (contract v2). `request_id` is opaque to the sidecar (the site sends `<receiptId>:<attempt>`).
+
+    The sidecar keeps one claim row per `request_id` (see the `write_idempotent` capability). `issued_at` (when the
+    control plane first issued the request, epoch seconds) and `retry` are accepted and decide nothing: a first attempt
+    and a retry get the same answer for the same row.
+    """
+
+    request_id: str = Field(min_length=1, max_length=128)
+    issued_at: float = Field(allow_inf_nan=False)
+    retry: bool = False
 
 
 class CommitRequest(BaseModel):
@@ -89,15 +142,9 @@ class CommitRequest(BaseModel):
     priority: float | None = Field(default=None, ge=0.0, le=1.0)
     ttl: float | None = Field(default=None, gt=0.0)
     if_absent: bool = False
-
-
-class TraceAttribution(BaseModel):
-    """Who asked, as the control plane saw it. Ids arrive already hashed; raw user ids never reach the sidecar."""
-
-    actor_id_hash: str | None = Field(default=None, max_length=128)
-    connection: str | None = Field(default=None, max_length=128)
-    source: str | None = Field(default=None, max_length=256)
-    session_id: str | None = Field(default=None, max_length=256)
+    #: Not part of the mutation: it only labels the write trace event (contract v2). Keep it out of any request hash.
+    trace: TraceAttribution | None = None
+    idempotency: Idempotency | None = None
 
 
 class RecallRequest(BaseModel):
@@ -121,6 +168,7 @@ class ReviseRequest(BaseModel):
     session_id: str | None = Field(default=None, max_length=256)
     #: Not part of the mutation: it only labels the write trace event. Keep it out of any request hash.
     trace: TraceAttribution | None = None
+    idempotency: Idempotency | None = None
 
 
 class ForgetRequest(BaseModel):
@@ -131,6 +179,8 @@ class ForgetRequest(BaseModel):
     source: str | None = Field(default=None, max_length=256)
     session_id: str | None = Field(default=None, max_length=256)
     trace: TraceAttribution | None = None
+    #: With `purge` it is a 400 `invalid_request` (a purge rewrites stored rows, so it is never idempotent).
+    idempotency: Idempotency | None = None
 
 
 class ConfirmRequest(BaseModel):
@@ -140,6 +190,7 @@ class ConfirmRequest(BaseModel):
     source: str | None = Field(default=None, max_length=256)
     session_id: str | None = Field(default=None, max_length=256)
     trace: TraceAttribution | None = None
+    idempotency: Idempotency | None = None
 
 
 class HistoryRequest(BaseModel):
@@ -148,9 +199,27 @@ class HistoryRequest(BaseModel):
     values: Literal["full", "preview", "none"] = "full"
 
 
+class ViewerHashes(BaseModel):
+    """Who is looking, as the control plane knows it: the plain sha256 values it sends in `trace` on its own calls."""
+
+    actors: list[str] = Field(default_factory=list, max_length=MAX_VIEWER_ENTRIES)
+    connections: list[str] = Field(default_factory=list, max_length=MAX_VIEWER_ENTRIES)
+
+    @field_validator("actors", "connections")
+    @classmethod
+    def _bounded_entries(cls, values: list[str]) -> list[str]:
+        if any(len(value) > MAX_VIEWER_VALUE_LENGTH for value in values):
+            raise ValueError(f"each entry is at most {MAX_VIEWER_VALUE_LENGTH} characters")
+        return values
+
+
 class RecallLogRequest(BaseModel):
     limit: int = Field(default=50, ge=1, le=100)
     before: float | None = Field(default=None, allow_inf_nan=False)
+    #: With `before`: the id of the previous page's last row (`next_before_id`), so rows sharing an `at` are not skipped.
+    before_id: str | None = Field(default=None, max_length=128)
+    #: Contract v2: each recall in the answer carries `match` (list positions, never a value) only when this is sent.
+    viewer: ViewerHashes | None = None
 
 
 class TracePruneRequest(BaseModel):
@@ -206,6 +275,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "invalid_request",
         "invalid_cursor",
         "memory_not_found",
+        "write_outcome_unknown",
         "seal_not_found",
         "memory_exists",
         "snapshot_not_found",
@@ -228,6 +298,9 @@ _ERROR_STATUS = {
     "memory_not_found": 404,
     "seal_not_found": 404,
     "memory_exists": 409,
+    # An idempotent write whose request id has a claim but no stored response (a write started, its outcome not
+    # recorded), or that another process claimed first: nothing was written by this request.
+    "write_outcome_unknown": 409,
     "snapshot_not_found": 404,
     "snapshot_unreadable": 404,
     "version_conflict": 409,
@@ -319,6 +392,7 @@ def create_app(
         ready = trace_ready() and not manager.trace_pepper_mismatch
         return {
             "status": "ok",
+            "contract_version": CONTRACT_VERSION,
             "runtimeIsolation": "project_filesystem",
             "capabilities": [c for c in SIDECAR_CAPABILITIES if ready or c not in TRACE_CAPABILITIES],
             "trace_ready": ready,

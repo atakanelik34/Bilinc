@@ -3,6 +3,7 @@
 The same file lives in the site repo. Only keys and JSON types are contract; values are examples.
 """
 
+import asyncio
 import json
 from pathlib import Path
 from uuid import uuid4
@@ -12,8 +13,11 @@ import pytest
 pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
+from bilinc.cloud.runtime import ProjectRuntimeManager  # noqa: E402
 from bilinc.cloud.service import (  # noqa: E402
     SIDECAR_CAPABILITIES,
+    TRACE_CAPABILITIES,
+    CommitRequest,
     ConfirmRequest,
     ForgetRequest,
     RecallLogRequest,
@@ -58,22 +62,51 @@ def assert_same_shape(expected, actual, path="$"):
             assert_same_shape(expected[0], item, f"{path}[{index}]")
 
 
+def with_request_id(route, body):
+    """The fixture gives every write body the same request id; one id per route keeps the writes from replaying each other."""
+    return {**body, "idempotency": {**body["idempotency"], "request_id": f"{route}:1"}}
+
+
+def test_the_fixture_is_version_2():
+    assert CONTRACT["version"] == 2
+    assert CONTRACT["health"]["contract_version"] == 2
+
+
 def test_capabilities_in_the_fixture_are_all_advertised_by_the_sidecar():
     assert set(CONTRACT["capabilities"]) <= set(SIDECAR_CAPABILITIES)
     assert set(CONTRACT["sidecar_only_capabilities"]) <= set(SIDECAR_CAPABILITIES)
+    assert set(CONTRACT["v2_capability_gated"]) <= set(SIDECAR_CAPABILITIES)
+
+
+def test_v2_capabilities_are_split_between_pepper_gated_and_not():
+    assert {"trace_recall_viewer_match", "trace_recall_cursor_v2"} <= TRACE_CAPABILITIES
+    assert not {"write_trace_commit", "write_idempotent"} & TRACE_CAPABILITIES
+
+
+def test_health_reports_the_contract_version_and_drops_pepper_gated_v2_capabilities(tmp_path, monkeypatch):
+    with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
+        health = client.get("/health", headers=HEADERS).json()
+        assert health["contract_version"] == CONTRACT["health"]["contract_version"]
+        assert set(CONTRACT["capabilities"]) <= set(health["capabilities"])
+        monkeypatch.delenv("BILINC_TRACE_PEPPER")
+        health = client.get("/health", headers=HEADERS).json()
+        assert health["contract_version"] == 2
+        assert {"write_trace_commit", "write_idempotent"} <= set(health["capabilities"])
+        assert not {"trace_recall_viewer_match", "trace_recall_cursor_v2"} & set(health["capabilities"])
 
 
 @pytest.mark.parametrize(
     "model, body",
     [
         (RecallRequest, CONTRACT["recall"]["request"]),
+        (CommitRequest, CONTRACT["write"]["commit"]["request"]),
         (ReviseRequest, CONTRACT["write"]["revise"]["request"]),
         (ForgetRequest, CONTRACT["write"]["forget"]["request"]),
         (ForgetRequest, CONTRACT["forget_purge"]["request"]),
         (ConfirmRequest, CONTRACT["write"]["confirm"]["request"]),
         (RecallLogRequest, CONTRACT["recall_log"]["request"]),
     ],
-    ids=["recall", "revise", "forget", "forget_purge", "confirm", "recall_log"],
+    ids=["recall", "commit", "revise", "forget", "forget_purge", "confirm", "recall_log"],
 )
 def test_request_bodies_parse_and_no_key_is_silently_ignored(model, body):
     parsed = model.model_validate(body)
@@ -82,17 +115,28 @@ def test_request_bodies_parse_and_no_key_is_silently_ignored(model, body):
         if key == "trace":
             assert set(value) <= set(TraceAttribution.model_fields)
             assert parsed.trace.model_dump(exclude_none=True) == value
+        elif key in ("idempotency", "viewer"):
+            nested = getattr(parsed, key)
+            assert set(value) <= set(type(nested).model_fields), "a nested key the sidecar does not know would be dropped"
+            assert nested.model_dump() == value
         else:
             assert getattr(parsed, key) == value
 
 
 def test_actual_sidecar_responses_have_the_fixtures_keys_and_types(tmp_path):
-    key = CONTRACT["forget_purge"]["request"]["key"]
     with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
         project = f"/v1/projects/{uuid4()}"
         post = lambda route, body: client.post(f"{project}/{route}", json=body, headers=HEADERS)  # noqa: E731
-        assert post("commit", {"key": key, "value": "ship friday"}).status_code == 200
         assert post("commit", {"key": "refund.limit", "value": "refund limit is $25"}).status_code == 200
+        commit_body = CONTRACT["write"]["commit"]["request"]
+        commit = post("commit", with_request_id("commit", commit_body))
+        assert commit.status_code == 200
+        assert_same_shape(CONTRACT["write"]["commit"]["response"], commit.json())
+        assert "replayed" not in commit.json()
+        replay = post("commit", with_request_id("commit", commit_body))
+        assert replay.status_code == 200
+        assert_same_shape(CONTRACT["write"]["commit"]["replayed_response"], replay.json())
+        assert replay.json()["replayed"] is True
 
         recall = post("recall", CONTRACT["recall"]["request"])
         assert recall.status_code == 200
@@ -101,13 +145,13 @@ def test_actual_sidecar_responses_have_the_fixtures_keys_and_types(tmp_path):
         assert post("recall", {**CONTRACT["recall"]["request"], "query": "plan ship friday"}).status_code == 200
 
         for route in ("revise", "confirm"):
-            assert post(route, CONTRACT["write"][route]["request"]).status_code == 200
+            assert post(route, with_request_id(route, CONTRACT["write"][route]["request"])).status_code == 200
 
         purge = post("forget", CONTRACT["forget_purge"]["request"])
         assert purge.status_code == 200
         assert_same_shape(CONTRACT["forget_purge"]["response"], purge.json())
 
-        log = post("trace/recalls", CONTRACT["recall_log"]["request"] | {"before": None})
+        log = post("trace/recalls", CONTRACT["recall_log"]["request"] | {"before": None, "before_id": None})
         assert log.status_code == 200
         body = log.json()
         assert_same_shape(CONTRACT["recall_log"]["response"], body)
@@ -143,3 +187,30 @@ def test_verify_and_prune_shapes_match_the_fixture(tmp_path):
         assert prune.status_code == 200
         assert_same_shape(PRUNE_RESPONSE, prune.json())
     assert set(VERIFY_PRUNED_RESPONSE) == set(VERIFY_RESPONSE) | {"pruned"}
+
+
+def test_forget_with_idempotency_and_the_409_body_match_the_fixture(tmp_path):
+    forget = CONTRACT["write"]["forget"]["request"]
+    unknown = CONTRACT["write_outcome_unknown"]
+    project_id = str(uuid4())
+
+    async def started_write():  # a claim without a stored result, as a write that died leaves it
+        stray = ProjectRuntimeManager(tmp_path)
+        try:
+            backend = (await stray.get_plane(project_id)).backend
+            assert await backend.claim_write_request("other:1", "commit", "k2") is True
+        finally:
+            await stray.close()
+
+    asyncio.run(started_write())
+    with TestClient(create_app(runtime_dir=tmp_path, sidecar_token="secret")) as client:
+        project = f"/v1/projects/{project_id}"
+        post = lambda route, body: client.post(f"{project}/{route}", json=body, headers=HEADERS)  # noqa: E731
+        assert post("commit", {"key": forget["key"], "value": "x"}).status_code == 200
+        assert post("forget", with_request_id("forget", forget)).status_code == 200
+        replay = post("forget", with_request_id("forget", forget))
+        assert replay.status_code == 200 and replay.json()["replayed"] is True
+        retry = {**forget, "idempotency": {**forget["idempotency"], "request_id": "other:1", "retry": True, "issued_at": 1.0}}
+        refused = post("commit", {"key": "k2", "value": "v", "idempotency": retry["idempotency"]})
+        assert refused.status_code == unknown["status"]
+        assert refused.json() == unknown["response"]
