@@ -1,4 +1,4 @@
-"""Bilinc 2.7.5: cloud-only SDK for agent memory."""
+"""Bilinc 2.7.6: cloud-only SDK for agent memory."""
 
 from bilinc.client import (
     ACTIVATION_SIGNUP_URL,
@@ -26,7 +26,7 @@ from bilinc.client import (
     CloudClient,
 )
 
-__version__ = "2.7.5"
+__version__ = "2.7.6"
 version = __version__
 
 __all__ = [

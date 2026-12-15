@@ -2,7 +2,9 @@
 
 All notable changes to Bilinc.
 
-## [Unreleased]
+## [2.7.6] — 2026-12-16
+
+The `bilinc` package (SDK, CLI and MCP adapter) has no code changes in this release; it ships with Bilinc Trace setup for the Claude Code plugin. The fixes below are in the memory engine and its local MCP server, which are not part of the package.
 
 ### Fixed
 
