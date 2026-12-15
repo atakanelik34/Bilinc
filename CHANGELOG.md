@@ -2,6 +2,17 @@
 
 All notable changes to Bilinc.
 
+## [Unreleased]
+
+### Fixed
+
+- Local MCP servers (stdio and HTTP) answer `initialize` before running scheduled jobs. The first scheduler tick now waits `BILINC_SCHEDULER_INITIAL_DELAY` seconds (default 120, plus up to 60 s jitter), and each tick runs at most one job. Before, every job ran on start and blocked the server for 10–30 s.
+- The scheduled decay pass writes only strength and decay metadata, in batched transactions, instead of rewriting each memory row in its own commit. A row that another process changed after the pass read it is skipped, so a concurrent revise is no longer overwritten by stale values.
+- When several local processes share one database, only one of them runs the decay pass in each interval (a claim in the `maintenance` table).
+- A failing scheduled job is logged and no longer stops the scheduler loop.
+- Session summaries use one key per session (`session_summary:<session>`), so two processes summarizing the same session write one row.
+- Writer connections set `journal_size_limit` (64 MiB), so the `-wal` file shrinks back after a burst instead of keeping its largest size. A warning is logged when the linked SQLite predates the WAL-reset fix (3.51.3).
+
 ## [2.7.5] — 2026-12-14
 
 ### Changed

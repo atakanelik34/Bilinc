@@ -85,6 +85,7 @@ class EmbeddingDaemon:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA secure_delete=ON")
+        conn.execute("PRAGMA journal_size_limit=67108864")
         return conn
 
     def _in_scope(self, key: str) -> bool:
