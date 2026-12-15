@@ -87,6 +87,10 @@ SIDECAR_CAPABILITIES = [
     # /v1/projects/{id}/statements reads them for one key, or the changes that wait for a person; POST
     # /v1/projects/{id}/statements/decide records a person's answer. Needs no pepper.
     "memory_statements",
+    # Trace M3. POST /v1/projects/{id}/trace/events {events: [...], trace} stores what a client reports about its
+    # session: `bind` (a recall or a write tied to the session's turn) and `tool_event` (one tool call, its input only as
+    # a sha256). Rows are client_reported; one answer per event: stored, duplicate or rejected with a reason.
+    "trace_ingest",
 ]
 
 # Capabilities that need BILINC_TRACE_PEPPER (digests, seals, purge tombstones). Without a valid pepper they are
@@ -100,6 +104,7 @@ TRACE_CAPABILITIES = frozenset(
         "trace_recall_log",
         "trace_seal_verify",
         "trace_prune",
+        "trace_ingest",
         "trace_recall_viewer_match",
         "trace_recall_cursor_v2",
     }
@@ -212,6 +217,12 @@ class ConfirmRequest(BaseModel):
     session_id: str | None = Field(default=None, max_length=256)
     trace: TraceAttribution | None = None
     idempotency: Idempotency | None = None
+
+
+class TraceEventsRequest(BaseModel):
+    #: Each event is checked one by one (core/trace.py build_client_event); a bad event is answered, not fatal.
+    events: list[Any] = Field(min_length=1, max_length=100)
+    trace: TraceAttribution
 
 
 class StatementsRequest(BaseModel):
@@ -505,6 +516,11 @@ def create_app(
         """Irreversibly remove a project's runtime data; refused unless BILINC_PURGE_ENABLED is on."""
         with _runtime_errors():
             return await manager.purge_project(project_id, dry_run=dry_run)
+
+    @app.post("/v1/projects/{project_id}/trace/events")
+    async def trace_events(project_id: str, payload: TraceEventsRequest, _: None = Depends(require_sidecar_token)):
+        with _runtime_errors():
+            return await manager.ingest_trace_events(project_id, events=payload.events, trace=payload.trace.model_dump())
 
     @app.post("/v1/projects/{project_id}/statements")
     async def statements(project_id: str, payload: StatementsRequest, _: None = Depends(require_sidecar_token)):

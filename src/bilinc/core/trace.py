@@ -11,6 +11,7 @@ import hmac
 import json
 import math
 import os
+import re
 import time
 from typing import Any, Iterable, Optional
 
@@ -340,6 +341,103 @@ def build_write_event(
         "prompt_id": None,
         "tool_use_id": None,
         "ref_id": f"{key}@{entry_version}" if entry_version else key,
+        "payload": payload,
+        "sealed_by": None,
+    }
+    row["event_hash"] = canonical_event_hash(row, salt)
+    return row
+
+
+#: What a client (the Claude Code hooks, an SDK) may report about a session: a bind ties a recall or a write that the
+#: server logged to the session's turn; a tool event is one tool call. Always `client_reported`: nothing here is proof.
+CLIENT_KINDS = ("bind", "tool_event")
+TOOL_OUTCOMES = ("ok", "error", "unknown")
+MAX_CLIENT_EVENT_BYTES = 8 * 1024
+MAX_CLIENT_SKEW_PAST = 86_400.0
+MAX_CLIENT_SKEW_AHEAD = 300.0
+_ID = re.compile(r"^[A-Za-z0-9_.:@/+=-]{1,128}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _short(value: Any, limit: int) -> str | None:
+    return value if isinstance(value, str) and value.strip() and len(value) <= limit and value.isprintable() else None
+
+
+def build_client_event(event: Any, *, attribution: Optional[dict[str, Any]], received_at: float, salt: bytes) -> dict[str, Any]:
+    """A `client_reported` trace row from one event a client sent. Raises ValueError(<reason>) for an event that is
+    not usable; the reason names the field, never echoes a value.
+
+    The event: `{kind, session_id, prompt_id, tool_use_id, at, ...}` plus, for `bind`, `ref: {kind: "recall",
+    recall_id}` or `ref: {kind: "write", key, entry_version}`, and for `tool_event`, `tool_name`, `input_digest`
+    (sha256 hex of the input; the input itself never comes), `outcome` and optionally `duration_ms`.
+    """
+    if not isinstance(event, dict):
+        raise ValueError("not_an_object")
+    if len(json.dumps(event, default=str)) > MAX_CLIENT_EVENT_BYTES:
+        raise ValueError("too_large")
+    kind = event.get("kind")
+    if kind not in CLIENT_KINDS:
+        raise ValueError("kind")
+    ids = {}
+    for name in ("session_id", "prompt_id", "tool_use_id"):
+        value = event.get(name)
+        if not isinstance(value, str) or not _ID.match(value):
+            raise ValueError(name)
+        ids[name] = value
+    at = event.get("at")
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        raise ValueError("at")
+    if not received_at - MAX_CLIENT_SKEW_PAST <= at <= received_at + MAX_CLIENT_SKEW_AHEAD:
+        raise ValueError("at")
+    payload: dict[str, Any]
+    if kind == "bind":
+        ref = event.get("ref")
+        if isinstance(ref, dict) and ref.get("kind") == "recall" and isinstance(ref.get("recall_id"), str) and _ID.match(ref["recall_id"]) and ref["recall_id"].startswith("rcl_"):
+            payload, ref_id = {"ref": {"kind": "recall", "recall_id": ref["recall_id"]}}, ref["recall_id"]
+        elif isinstance(ref, dict) and ref.get("kind") == "write" and _short(ref.get("key"), 512) and (
+            ref.get("entry_version") is None or (isinstance(ref.get("entry_version"), str) and _ID.match(ref["entry_version"]))
+        ):
+            # The key sits in `payload.key`, like a write row's, so a purge of it finds and tombstones this row too. The
+            # indexed `ref_id` holds only the key's digest: no column outside the payload ever names the key.
+            payload = {"ref": {"kind": "write", "entry_version": ref.get("entry_version")}, "key": ref["key"]}
+            digest = key_digest(salt, ref["key"])
+            ref_id = f"{digest}@{ref['entry_version']}" if ref.get("entry_version") else digest
+        else:
+            raise ValueError("ref")
+    else:
+        tool = _short(event.get("tool_name"), 128)
+        digest = event.get("input_digest")
+        outcome = event.get("outcome")
+        if tool is None:
+            raise ValueError("tool_name")
+        if not isinstance(digest, str) or not _HEX64.match(digest):
+            raise ValueError("input_digest")
+        if outcome not in TOOL_OUTCOMES:
+            raise ValueError("outcome")
+        payload = {"tool_name": tool, "input_digest": digest, "outcome": outcome}
+        duration = event.get("duration_ms")
+        if duration is not None:
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or not 0 <= duration <= 86_400_000:
+                raise ValueError("duration_ms")
+            payload["duration_ms"] = float(duration)
+        ref_id = None
+    who = attribution or {}
+    # A session the control plane attested wins: a client may not file events under another session.
+    if who.get("session_id") and who["session_id"] != ids["session_id"]:
+        raise ValueError("session_id")
+    row: dict[str, Any] = {
+        "id": new_trace_id(kind, float(at)),
+        "kind": kind,
+        "trust": TRUST_CLIENT,
+        "at": float(at),
+        "received_at": float(received_at),
+        "actor_id_hash": _keyed_or_none(salt, who.get("actor_id_hash")),
+        "connection": _keyed_or_none(salt, who.get("connection")),
+        "source": who.get("source") or None,
+        "session_id": ids["session_id"],
+        "prompt_id": ids["prompt_id"],
+        "tool_use_id": ids["tool_use_id"],
+        "ref_id": ref_id,
         "payload": payload,
         "sealed_by": None,
     }

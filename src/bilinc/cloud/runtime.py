@@ -43,7 +43,7 @@ from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
 from bilinc.core.statements import STATEMENTS_METADATA_KEY, bind_statements, currency, entry_statements, statement_report
-from bilinc.core.trace import build_recall_event, build_write_event, key_digest, keyed, new_trace_id
+from bilinc.core.trace import build_client_event, build_recall_event, build_write_event, key_digest, keyed, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
 from bilinc.storage.sqlite import SQLiteBackend
@@ -2039,6 +2039,77 @@ class ProjectRuntimeManager:
         reports = self._slot_reports((rows, after))
         # Rejecting the only waiting value of a held slot leaves nothing to report: the answer is still recorded.
         return {"success": True, "statement": reports[0] if reports else None}
+
+    #: Caps on client-reported events (spec 7): per connection a minute, per session a day. Per process.
+    CLIENT_EVENTS_PER_MINUTE = 600
+    CLIENT_EVENTS_PER_SESSION_DAY = 5000
+    MAX_CLIENT_EVENTS_PER_REQUEST = 100
+
+    def _client_event_allowance(self, project_id: str, connection: str, session_id: str, now: float) -> bool:
+        """Count one event against both caps; False when either is reached (the event is not stored).
+
+        The session window is the connection's own (a session id is a client value: another tenant sending the same
+        string must not use up this one's cap). Windows that went quiet are dropped, so the map stays bounded.
+        """
+        windows = self.__dict__.setdefault("_client_event_windows", {})
+        if len(windows) > 10_000:
+            for name in [name for name, times in windows.items() if not times or times[-1] <= now - 86_400.0]:
+                del windows[name]
+        minute_key, day_key = ("c", connection), ("s", project_id, connection, session_id)
+        minute = [t for t in windows.get(minute_key, []) if t > now - 60.0]
+        day = [t for t in windows.get(day_key, []) if t > now - 86_400.0]
+        if len(minute) >= self.CLIENT_EVENTS_PER_MINUTE or len(day) >= self.CLIENT_EVENTS_PER_SESSION_DAY:
+            windows[minute_key], windows[day_key] = minute, day
+            return False
+        windows[minute_key], windows[day_key] = minute + [now], day + [now]
+        return True
+
+    @_leased_plane
+    async def ingest_trace_events(self, project_id: str, *, events: list[Any], trace: Any) -> dict[str, Any]:
+        """Store events a client reported about its session (binds and tool events), one answer per event in order:
+        `stored`, `duplicate` (the same session, tool_use_id and kind is already stored) or `rejected` with a reason.
+
+        The control plane must have checked the key's `trace:write` scope and its workspace. Nothing here is proof of
+        what happened: rows are `client_reported`, and whether a bind matches its recall is checked when it is read.
+        """
+        who, _ = _write_labels(trace, None, None)
+        if not who.get("connection"):
+            raise ValueError("invalid_request")
+        if not isinstance(events, list) or not 1 <= len(events) <= self.MAX_CLIENT_EVENTS_PER_REQUEST:
+            raise ValueError("invalid_request")
+        plane = await self.get_plane(project_id)
+        salt = _trace_salt(plane)
+        if salt is None:
+            raise ValueError("trace_pepper_unavailable")
+        now = time.time()
+        results: list[dict[str, Any]] = []
+        for event in events:
+            try:
+                row = build_client_event(event, attribution=who, received_at=now, salt=salt)
+            except ValueError as error:
+                results.append({"status": "rejected", "reason": str(error)})
+                continue
+            if not self._client_event_allowance(project_id, who["connection"], row["session_id"], now):
+                results.append({"status": "rejected", "reason": "cap_reached"})
+                continue
+            try:
+                # The purge ledger check every writer runs: a bind that names a key purged meanwhile is stored tombstoned.
+                [row] = await scrub_rows(plane.backend, [row])
+                stored = await plane.backend.append_trace_event(row)
+            except Exception as error:
+                logger.warning("client trace event not stored (%s)", type(error).__name__)
+                results.append({"status": "rejected", "reason": "unavailable"})
+                continue
+            if stored:
+                # Like any recorder write: count the row towards the next seal and make sure a seal is scheduled.
+                self.trace_recorder._after_write(self.trace_recorder._state(plane.backend), 1)
+                results.append({"status": "stored", "id": row["id"]})
+            elif await plane.backend.trace_event_connection(row["session_id"], row["tool_use_id"], row["kind"]) == row["connection"]:
+                results.append({"status": "duplicate"})
+            else:
+                # Another connection of the project sent this id first: say so, never pretend it was this event.
+                results.append({"status": "rejected", "reason": "taken_by_another_connection"})
+        return {"results": results}
 
     @property
     def statement_failure_total(self) -> int:
