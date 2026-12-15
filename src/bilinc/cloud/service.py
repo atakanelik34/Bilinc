@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from bilinc.cloud.runtime import MAX_VIEWER_ENTRIES, MAX_VIEWER_VALUE_LENGTH, ProjectRuntimeManager
 from bilinc.cloud.trace_log import PRUNE_MIN_DAYS
+from bilinc.core.statements import MAX_STATEMENTS
 from bilinc.core.trace import trace_pepper
 from bilinc.observability import stage_timing
 from bilinc.core.postgres_audit_sync import describe_error, is_connection_failure
@@ -130,6 +131,17 @@ class Idempotency(BaseModel):
     retry: bool = False
 
 
+class StatementClaim(BaseModel):
+    """One thing the value says: ``subject``'s ``attribute`` is ``value`` (core/statements.py has the limits)."""
+
+    subject: str = Field(min_length=1, max_length=200)
+    attribute: str = Field(min_length=1, max_length=100)
+    value: str = Field(min_length=1, max_length=500)
+    observed_at: float | None = Field(default=None, allow_inf_nan=False)
+    source_ref: str | None = Field(default=None, max_length=256)
+    evidence: str | None = Field(default=None, max_length=300)
+
+
 class CommitRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
     value: Any
@@ -142,6 +154,7 @@ class CommitRequest(BaseModel):
     priority: float | None = Field(default=None, ge=0.0, le=1.0)
     ttl: float | None = Field(default=None, gt=0.0)
     if_absent: bool = False
+    claims: list[StatementClaim] | None = Field(default=None, max_length=MAX_STATEMENTS)
     #: Not part of the mutation: it only labels the write trace event (contract v2). Keep it out of any request hash.
     trace: TraceAttribution | None = None
     idempotency: Idempotency | None = None
@@ -154,6 +167,8 @@ class RecallRequest(BaseModel):
     memory_types: list[str] | None = None
     explain: bool = False
     query_timestamp: str | None = Field(default=None, max_length=64)
+    #: Say which value is current for the memories that state one.
+    statements: bool = False
     trace: TraceAttribution | None = None
 
 
@@ -162,6 +177,7 @@ class ReviseRequest(BaseModel):
     value: Any
     importance: float = Field(default=1.0, ge=0.0, le=1.0)
     strategy: str = "entrenchment"
+    claims: list[StatementClaim] | None = Field(default=None, max_length=MAX_STATEMENTS)
     reason: str | None = Field(default=None, max_length=512)
     expected_version: str | None = Field(default=None, max_length=128)
     source: str | None = Field(default=None, max_length=256)

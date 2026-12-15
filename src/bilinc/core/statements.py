@@ -8,6 +8,7 @@ could be wrong.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import unicodedata
 from collections.abc import Iterable
@@ -112,6 +113,57 @@ class SlotView:
     conflicts_with: Statement | None = None
 
 
+#: Where an entry keeps its statements. They are bound to the value they came with: once the value changes, by any
+#: path, they no longer count, so no writer has to remember to clear them.
+STATEMENTS_METADATA_KEY = "statements"
+MAX_STATEMENTS = 20
+_LIMITS = {"subject": 200, "attribute": 100, "value": 500, "source_ref": 256, "evidence": 300}
+
+
+def _value_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def bind_statements(value: Any, items: Iterable[dict[str, Any]], *, source: str = "") -> dict[str, Any]:
+    """The metadata that says ``value`` makes these statements. Raises ValueError for one that is not usable.
+
+    ``source`` is who wrote this value: an entry's own ``source`` stays the first writer's through every revision.
+    """
+    bound, seen = [], set()
+    for item in items:
+        row = {name: str(item.get(name) or "").strip() for name in _LIMITS}
+        if any(len(text) > _LIMITS[name] for name, text in row.items()) or not all(
+            normalize(row[name]) for name in ("subject", "attribute", "value")
+        ):
+            raise ValueError("invalid_request")
+        slot = slot_id(row["subject"], row["attribute"])
+        if slot in seen:  # one memory says one thing about one attribute
+            raise ValueError("invalid_request")
+        seen.add(slot)
+        if item.get("observed_at") is not None:
+            row["observed_at"] = item["observed_at"]
+        bound.append({**row, "source": source})
+    if len(bound) > MAX_STATEMENTS:
+        raise ValueError("invalid_request")
+    return {"of": _value_digest(value), "items": bound}
+
+
+def statements_of(entry: Any) -> list[Statement]:
+    """What an entry's present value says. Anything malformed, or bound to another value, says nothing."""
+    bound = (entry.metadata or {}).get(STATEMENTS_METADATA_KEY)
+    if not isinstance(bound, dict) or not isinstance(bound.get("items"), list) or bound.get("of") != _value_digest(entry.value):
+        return []
+    rows = {}
+    for item in bound["items"][:MAX_STATEMENTS]:
+        if isinstance(item, dict) and all(isinstance(item.get(name), str) for name in _LIMITS):
+            row = Statement.build(
+                memory_key=entry.key, written_at=float(entry.updated_at), observed_at=item.get("observed_at"),
+                source=str(item.get("source") or ""), **{name: item[name] for name in _LIMITS},
+            )
+            rows[row.id] = row
+    return list(rows.values())
+
+
 def currency(statements: Iterable[Statement], decisions: Iterable[Decision] = ()) -> SlotView | None:
     """Which value of one slot is current. ``statements`` are the slot's stored rows, in any order.
 
@@ -152,6 +204,46 @@ def currency(statements: Iterable[Statement], decisions: Iterable[Decision] = ()
             before = row
             break
     return SlotView(current, since, approval is not None, before, pending, conflict)
+
+
+def statement_report(view: SlotView, row: Statement) -> dict[str, Any]:
+    """What a recall says about one slot of the memory that holds ``row``."""
+
+    def brief(item: Statement | None) -> dict[str, Any] | None:
+        return None if item is None else {"id": item.id, "value": item.value, "observed_at": item.observed_at}
+
+    same = normalize(row.value) == normalize(view.current.value)
+    waits = view.pending is not None and normalize(row.value) == normalize(view.pending.value)
+    return {
+        "subject": row.subject,
+        "attribute": row.attribute,
+        "status": "current" if same else "pending" if waits else "superseded",
+        "approved": view.approved,
+        "since": view.since,
+        "current": brief(view.current),
+        "before": brief(view.before),
+        "pending": brief(view.pending),
+        "line": statement_line(view),
+    }
+
+
+def entry_statements(entry: Any, rows: Iterable[Statement], decisions: Iterable[Decision]) -> list[dict[str, Any]] | None:
+    """The reports for one memory, from the rows of its slots. None: the rows do not match the entry, so say nothing.
+
+    A slot the memory spoke about before and no longer does is reported only while a person's approval holds it: an
+    approved rule must not go quiet because its memory was rewritten without it.
+    """
+    rows, decisions = list(rows), list(decisions)
+    own = [row for row in rows if row.memory_key == entry.key]
+    if {row.id for row in own if row.live} != {row.id for row in statements_of(entry)}:
+        return None
+    reports = []
+    for slot in dict.fromkeys(row.slot for row in sorted(own, key=lambda r: (r.attribute, r.slot))):
+        view = currency([row for row in rows if row.slot == slot], decisions)
+        mine = max((row for row in own if row.slot == slot), key=lambda r: (r.live, r.order))
+        if view is not None and (mine.live or view.approved):
+            reports.append(statement_report(view, mine))
+    return reports
 
 
 def _date(at: float) -> str:

@@ -42,6 +42,7 @@ from bilinc.core import postgres_chain_lock
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
+from bilinc.core.statements import STATEMENTS_METADATA_KEY, bind_statements, entry_statements
 from bilinc.core.trace import build_recall_event, build_write_event, key_digest, keyed, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
@@ -1302,8 +1303,11 @@ class ProjectRuntimeManager:
         if_absent: bool = False,
         trace: Any = None,
         idempotency: Any = None,
+        claims: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Write ``key``, revising it if it already exists.
+
+        ``claims`` is what the value says about attributes of subjects (core/statements.py). It is kept with the value.
 
         With ``if_absent`` the write is create-only: an existing entry is left
         untouched and ``memory_exists`` is raised instead. The check runs inside
@@ -1330,8 +1334,16 @@ class ProjectRuntimeManager:
             who, labels = _write_labels(trace, source, session_id)
             # The write trace event carries the connection's source and session too: same rule as revise.
             scan_labels.update({"trace_source": who.get("source"), "trace_session_id": who.get("session_id")})
+        # A caller's own metadata cannot pose as statements: they come from ``claims`` only.
+        metadata = {name: item for name, item in (metadata or {}).items() if name != STATEMENTS_METADATA_KEY}
+        if claims:
+            metadata[STATEMENTS_METADATA_KEY] = claims
         scan = _scan_write(key=key, value=value, metadata=metadata, labels=scan_labels)
-        value, metadata = scan.value, scan.metadata
+        value, metadata = scan.value, dict(scan.metadata or {})
+        if claims:
+            metadata[STATEMENTS_METADATA_KEY] = bind_statements(
+                value, metadata[STATEMENTS_METADATA_KEY], source=labels.get("source") or source or ""
+            )
         plane = await self.get_plane(project_id)
         previous = None
         if if_absent:
@@ -1393,12 +1405,15 @@ class ProjectRuntimeManager:
         return response
 
     @staticmethod
-    async def _attach_provenance(plane: StatePlane, results: Any) -> None:
+    async def _attach_provenance(plane: StatePlane, results: Any, *, statements: bool = False) -> None:
         """Add ``entry_version``, ``source`` and timestamps to each recalled entry.
 
         The version is what ``revise`` and ``forget`` accept as
         ``expected_version``, so a caller can act on exactly what it read.
         Only public provenance is added, never internal scoring state.
+
+        With ``statements`` a memory that says something about an attribute also gets ``statements``: which value is
+        current now (core/statements.py). A failure there never fails the recall; the memories then come without it.
         """
         if not plane.backend or not isinstance(results, list):
             return
@@ -1415,6 +1430,19 @@ class ProjectRuntimeManager:
             item["source"] = _effective_source(state)
             item["created_at"] = state.get("created_at")
             item["updated_at"] = state.get("updated_at")
+        if statements:
+            timer = Stopwatch()
+            try:
+                slots = await plane.statement_slots(list(entries))
+                if slots is not None and slots[0]:
+                    for item in items:
+                        entry = entries.get(item["key"])
+                        reports = entry_statements(entry, *slots) if entry is not None else None
+                        if reports:
+                            item["statements"] = reports
+            except Exception as error:
+                logger.warning("statements could not be read (%s)", type(error).__name__)
+            timer.lap("statements")
 
     @staticmethod
     async def _entry_version(plane: StatePlane, key: str) -> str | None:
@@ -1436,6 +1464,7 @@ class ProjectRuntimeManager:
         explain: bool = False,
         query_timestamp: str | None = None,
         trace: dict[str, Any] | None = None,
+        statements: bool = False,
     ) -> dict[str, Any]:
         """Recall, then log what was returned. Both recall paths (time window and profiled) pass here.
 
@@ -1462,6 +1491,7 @@ class ProjectRuntimeManager:
             explain=explain,
             query_timestamp=query_timestamp,
             plane=plane,
+            statements=statements,
         )
         try:
             if self._planes.get(self.normalize_project_id(project_id)) is not plane:
@@ -1500,7 +1530,9 @@ class ProjectRuntimeManager:
         explain: bool = False,
         query_timestamp: str | None = None,
         plane: StatePlane | None = None,
+        statements: bool = False,
     ) -> dict[str, Any]:
+        statements = statements and query_timestamp is None  # an as-of recall must not say what is current today
         if plane is None:
             plane = await self.get_plane(project_id)
 
@@ -1536,7 +1568,7 @@ class ProjectRuntimeManager:
                 if routed is not None:
                     routed["state_version"] = state_version(plane)
                     provenance_timer = Stopwatch()
-                    await self._attach_provenance(plane, routed.get("results"))
+                    await self._attach_provenance(plane, routed.get("results"), statements=statements)
                     provenance_timer.lap("provenance")
                     return routed
 
@@ -1551,7 +1583,7 @@ class ProjectRuntimeManager:
         payload = await plane.recall_profiled(**kwargs)
         payload["state_version"] = state_version(plane)
         provenance_timer = Stopwatch()
-        await self._attach_provenance(plane, payload.get("results"))
+        await self._attach_provenance(plane, payload.get("results"), statements=statements)
         provenance_timer.lap("provenance")
 
         # Never let a caller believe it received evidence it did not get.
@@ -1848,8 +1880,11 @@ class ProjectRuntimeManager:
         session_id: str | None = None,
         trace: Any = None,
         idempotency: Any = None,
+        claims: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Deliberately replace a known memory, preserving AGM conflict handling.
+
+        Without ``claims`` a changed value says nothing about any attribute any more; an unchanged one keeps what it said.
 
         Unlike ``commit``, this refuses to create the entry: revising something
         that is not there is a caller mistake, not a silent insert. That is what
@@ -1864,7 +1899,15 @@ class ProjectRuntimeManager:
             if replay is not None:
                 return replay
         who, labels = _write_labels(trace, source, session_id)
-        scan = _scan_write(key=key, value=value, reason=reason, labels=_provenance(labels) or None)
+        scan = _scan_write(
+            key=key, value=value, reason=reason, labels=_provenance(labels) or None,
+            metadata={STATEMENTS_METADATA_KEY: claims} if claims else None,
+        )
+        statements = None
+        if claims:
+            statements = bind_statements(
+                scan.value, scan.metadata[STATEMENTS_METADATA_KEY], source=labels.get("source") or source or ""
+            )
         plane = await self.get_plane(project_id)
         if not plane.backend or not plane.agm_engine:
             raise ValueError("invalid_request")
@@ -1891,6 +1934,7 @@ class ProjectRuntimeManager:
             strategy=strategy,
             audit_metadata={"reason": scan.reason, **_provenance(labels)},
             before_write=claim if idem is not None else None,
+            statements=statements,
         )
         # A revision the AGM engine refused, or one that left the entry as it was, is not a write.
         if response.get("success") and response.get("entry_version") != entry_version(previous_state):
@@ -2084,6 +2128,7 @@ class ProjectRuntimeManager:
         strategy: str,
         audit_metadata: dict[str, Any],
         before_write: Callable[[], Awaitable[None]] | None = None,
+        statements: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Apply a revision to an entry the caller already loaded and version-checked.
 
@@ -2129,6 +2174,8 @@ class ProjectRuntimeManager:
                 "updated_at": time.time(),
             }
         )
+        if statements is not None:
+            entry_data["metadata"] = {**(entry_data.get("metadata") or {}), STATEMENTS_METADATA_KEY: statements}
         entry = MemoryEntry.from_dict(entry_data)
         plane._apply_entry_verification(entry)
 

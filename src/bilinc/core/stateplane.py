@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 from bilinc.core.models import MemoryEntry, MemoryType, strip_reserved_metadata, ttl_expired
 from bilinc.core.event_ledger import EventOperation
+from bilinc.core.statements import Decision, Statement, statements_of
 from bilinc.core.working_memory import WorkingMemory
 from bilinc.core.confidence import ConfidenceEstimator
 from bilinc.core.dual_process import System1Engine, System2Engine, Arbiter
@@ -293,6 +294,10 @@ class StatePlane:
         self.verifier = StateVerifier() if enable_verification else None
         self.audit = self._build_audit_trail() if enable_audit else None
         self._ops_count = 0
+        #: Whether the store holds any statement row (None: not looked up yet); a project without any pays no query.
+        self.has_statements: Optional[bool] = None
+        self.statement_retry: set[str] = set()
+        self.statement_failure_total = 0
         # Folded lexical surface per memory key: (fingerprint, folded text, tokens). See _lexical_surface.
         self._lexical_surface_cache: "OrderedDict[str, Tuple[Tuple[int, int], str, frozenset]]" = OrderedDict()
         self._lexical_surface_cache_chars = 0
@@ -674,8 +679,49 @@ class StatePlane:
         except Exception:
             logger.debug("eval capture failed", exc_info=True)
 
+    async def _project_statements_for_entry(self, entry: MemoryEntry, *, retry: bool = True) -> None:
+        """Make the stored statement rows match what the entry says. Never breaks the write that called it.
+
+        A key whose rows could not be written is kept in ``statement_retry``. The next write tries it again (writes are
+        serialized, reads are not); until that works ``statement_slots`` answers None and no statement line is shown.
+        """
+        if not self.backend or not hasattr(self.backend, "replace_statements"):
+            return
+        try:
+            rows = statements_of(entry)
+            if rows or await self.backend.has_statements():
+                await self.backend.replace_statements(entry.key, rows)
+        except Exception as error:
+            self.statement_retry.add(entry.key)
+            self.statement_failure_total += 1
+            logger.warning("statement rows could not be written (%s)", type(error).__name__)  # no key, no text
+            return
+        self.statement_retry.discard(entry.key)
+        if rows:
+            self.has_statements = True
+        if retry:
+            for key in list(self.statement_retry):
+                left = await self.backend.load(key)
+                if left is None:
+                    self.statement_retry.discard(key)  # the store deletes the rows of a forgotten memory itself
+                else:
+                    await self._project_statements_for_entry(left, retry=False)
+
+    async def statement_slots(self, keys: list[str]) -> tuple[list[Statement], list[Decision]] | None:
+        """The rows and decisions of every slot these memories have a row in; None when they cannot be trusted now."""
+        if not self.backend or not hasattr(self.backend, "load_statement_slots"):
+            return None
+        if self.statement_retry:
+            return None
+        if self.has_statements is None:
+            found = await self.backend.has_statements()
+            if self.has_statements is None:  # a write that landed meanwhile has set it
+                self.has_statements = found
+        return await self.backend.load_statement_slots(keys) if self.has_statements else ([], [])
+
     async def _project_claims_for_entry(self, entry: MemoryEntry) -> None:
-        """Best-effort deterministic claim projection. Never breaks commit."""
+        """Best-effort deterministic claim projection. Never breaks commit. Every path that saves an entry calls it."""
+        await self._project_statements_for_entry(entry)
         if not self.backend or not hasattr(self.backend, "save_claim"):
             return
         try:
