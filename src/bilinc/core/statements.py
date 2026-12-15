@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, fields
@@ -96,21 +97,28 @@ STATEMENT_COLUMNS = ", ".join(field.name for field in fields(Statement))
 
 @dataclass(frozen=True)
 class Decision:
-    """A person's answer about one statement. It holds no text of the memory."""
+    """A person's answer about one statement. It holds no text of the memory.
+
+    It is kept with the slot: an approval holds the slot even after its statement is gone, so no value becomes current
+    again without a person. A purge clears ``statement_id`` and keeps that hold.
+    """
 
     statement_id: str
     decision: str  # "approve" | "reject"
     at: float
+    slot: str = ""
 
 
 @dataclass(frozen=True)
 class SlotView:
-    current: Statement
+    #: None only while ``held``: a person approved a value of this slot that is no longer stored.
+    current: Statement | None
     since: float
     approved: bool = False
     before: Statement | None = None
     pending: Statement | None = None
     conflicts_with: Statement | None = None
+    held: bool = False
 
 
 #: Where an entry keeps its statements. They are bound to the value they came with: once the value changes, by any
@@ -164,28 +172,39 @@ def statements_of(entry: Any) -> list[Statement]:
     return list(rows.values())
 
 
-def currency(statements: Iterable[Statement], decisions: Iterable[Decision] = ()) -> SlotView | None:
-    """Which value of one slot is current. ``statements`` are the slot's stored rows, in any order.
+def _applies(decision: Decision, rows: dict[str, Statement]) -> bool:
+    """A decision is about the row as it was then: a row written again after it (the same value forgotten and said
+    again, or said again after another value) is a new question."""
+    row = rows.get(decision.statement_id)
+    return row is not None and row.written_at <= decision.at
 
-    - A person's approval holds until a person changes it: a newer, different value written after it waits (``pending``).
-    - Without one, the live row observed last is current; equal observation times go to the later write.
-    - A rejected row counts for nothing. A decision about a row that no longer exists has no effect.
+
+def currency(statements: Iterable[Statement], decisions: Iterable[Decision] = ()) -> SlotView | None:
+    """Which value of one slot is current. ``statements`` are the slot's stored rows, ``decisions`` the slot's.
+
+    - Once a person approved a value of the slot, only a person makes a value current again: the approved value holds,
+      and a different value written after the approval waits (``pending``). If the approved value is no longer stored
+      the slot is ``held``: nothing is current and the latest value waits.
+    - Without an approval, the live row observed last is current; equal observation times go to the later write.
+    - A rejected row counts for nothing.
     """
     rows = {row.id: row for row in statements}
-    last: dict[str, Decision] = {}
-    for decision in sorted(decisions, key=lambda item: item.at):
-        if decision.statement_id in rows:
-            last[decision.statement_id] = decision
+    ordered = sorted(decisions, key=lambda item: item.at)
+    last = {d.statement_id: d for d in ordered if _applies(d, rows)}
     kept = sorted((r for r in rows.values() if r.id not in last or last[r.id].decision != "reject"), key=lambda r: r.order)
     live = [row for row in kept if row.live]
-    approval = max((d for d in last.values() if d.decision == "approve"), key=lambda d: d.at, default=None)
+    approvals = [d for d in ordered if d.decision == "approve"]
+    in_force = max((d for d in last.values() if d.decision == "approve"), key=lambda d: d.at, default=None)
 
+    if approvals and in_force is None:
+        waiting = [row for row in live if row.written_at > approvals[-1].at] or live
+        return SlotView(None, 0.0, held=True, pending=waiting[-1]) if waiting else None
     pending = None
-    if approval is not None:
-        current = rows[approval.statement_id]
+    if in_force is not None:
+        current = rows[in_force.statement_id]
         waiting = [
             row for row in live
-            if normalize(row.value) != normalize(current.value) and row.order > current.order and row.written_at > approval.at
+            if normalize(row.value) != normalize(current.value) and row.order > current.order and row.written_at > in_force.at
         ]
         pending = waiting[-1] if waiting else None
     elif live:
@@ -198,12 +217,12 @@ def currency(statements: Iterable[Statement], decisions: Iterable[Decision] = ()
     for row in reversed([row for row in kept if row.order < current.order]):
         if normalize(row.value) == value:
             since = row.observed_at
-        elif row.live and row.observed_at == current.observed_at:
+        elif row.live and row.observed_at == current.observed_at and in_force is None:
             conflict = conflict or row
         else:
             before = row
             break
-    return SlotView(current, since, approval is not None, before, pending, conflict)
+    return SlotView(current, since, in_force is not None, before, pending, conflict)
 
 
 def statement_report(view: SlotView, row: Statement) -> dict[str, Any]:
@@ -212,13 +231,14 @@ def statement_report(view: SlotView, row: Statement) -> dict[str, Any]:
     def brief(item: Statement | None) -> dict[str, Any] | None:
         return None if item is None else {"id": item.id, "value": item.value, "observed_at": item.observed_at}
 
-    same = normalize(row.value) == normalize(view.current.value)
+    same = view.current is not None and normalize(row.value) == normalize(view.current.value)
     waits = view.pending is not None and normalize(row.value) == normalize(view.pending.value)
     return {
         "subject": row.subject,
         "attribute": row.attribute,
         "status": "current" if same else "pending" if waits else "superseded",
         "approved": view.approved,
+        "held": view.held,
         "since": view.since,
         "current": brief(view.current),
         "before": brief(view.before),
@@ -239,9 +259,9 @@ def entry_statements(entry: Any, rows: Iterable[Statement], decisions: Iterable[
         return None
     reports = []
     for slot in dict.fromkeys(row.slot for row in sorted(own, key=lambda r: (r.attribute, r.slot))):
-        view = currency([row for row in rows if row.slot == slot], decisions)
+        view = currency([row for row in rows if row.slot == slot], [item for item in decisions if item.slot == slot])
         mine = max((row for row in own if row.slot == slot), key=lambda r: (r.live, r.order))
-        if view is not None and (mine.live or view.approved):
+        if view is not None and (mine.live or view.approved or view.held):
             reports.append(statement_report(view, mine))
     return reports
 
@@ -261,11 +281,20 @@ def _quoted(value: str) -> str:
 
 
 def statement_line(view: SlotView) -> str:
-    """The one line a recall shows above the memory. Values and labels are data from callers and cannot end their place."""
-    label = _cut(_clean("".join(" " if char in '"\\()[]' else char for char in view.current.source)), MAX_LINE_LABEL)
-    notes = ", ".join(part for part in (label, "approved" if view.approved else "") if part)
-    line = f"Current: {_quoted(view.current.value)} since {_date(view.since)}" + (f" ({notes})" if notes else "")
-    if view.current.source.startswith("import:") and not view.approved:
+    """The one line a recall shows above the memory. Values and labels are data from writers and cannot end their place.
+
+    It starts with ``Approved:`` only for a person's approval; the label in parentheses is the server's name for the
+    connection that wrote the value, cut to plain characters, so it cannot pose as either.
+    """
+    if view.current is None:
+        line = "No approved value: the value a person approved is no longer stored."
+        return line + (f" Pending change: {_quoted(view.pending.value)}, not approved." if view.pending else "")
+    plain = "".join(char if char.isalnum() or char in " :_.-" else " " for char in view.current.source)
+    # A connection's name is chosen by whoever registered it: it may not say "approved" in any form.
+    label = _cut(_clean(re.sub(r"(?i)approv\w*", " ", plain)), MAX_LINE_LABEL)
+    head = "Approved" if view.approved else "Current"
+    line = f"{head}: {_quoted(view.current.value)} since {_date(view.since)}" + (f" ({label})" if label else "")
+    if view.current.source_ref.startswith("transcript:") and not view.approved:
         line += " [imported, not confirmed]"
     line += "."
     if view.before is not None:

@@ -224,7 +224,8 @@ class StatementDecisionRequest(BaseModel):
     statement_id: str = Field(min_length=1, max_length=64)
     decision: Literal["approve", "reject"]
     #: The ids the person was shown; the answer is refused when they are no longer what the store says.
-    seen_current: str = Field(min_length=1, max_length=64)
+    #: None: the page showed no current value (a person's approved value is no longer stored).
+    seen_current: str | None = Field(default=..., max_length=64)
     seen_pending: str | None = Field(default=None, max_length=64)
     trace: TraceAttribution
 

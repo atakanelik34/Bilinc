@@ -17,11 +17,11 @@ def st(value, observed=0.0, written=None, *, live=True, key="rule", source="team
 
 
 def approve(statement, at=0.0):
-    return Decision(statement_id=statement.id, decision="approve", at=T0 + at * DAY)
+    return Decision(statement_id=statement.id, decision="approve", at=T0 + at * DAY, slot=statement.slot)
 
 
 def reject(statement, at=0.0):
-    return Decision(statement_id=statement.id, decision="reject", at=T0 + at * DAY)
+    return Decision(statement_id=statement.id, decision="reject", at=T0 + at * DAY, slot=statement.slot)
 
 
 def test_no_rows_is_no_view():
@@ -85,10 +85,30 @@ def test_the_last_decision_on_a_row_counts():
     assert view.current == change
 
 
-def test_an_approval_whose_row_is_gone_has_no_effect():
+def test_an_approval_whose_row_is_gone_holds_the_slot_until_a_person_answers():
     forgotten, other = st("$40", 0, key="forgotten"), st("$25", 5, key="other")
     view = currency([other], [approve(forgotten, 1)])
-    assert view.current == other and not view.approved and view.before is None and "$40" not in statement_line(view)
+    assert view.held and view.current is None and view.pending == other
+    assert statement_line(view) == (
+        'No approved value: the value a person approved is no longer stored. Pending change: "$25", not approved.'
+    )
+    assert "$40" not in statement_line(view)
+    assert currency([], [approve(forgotten, 1)]) is None
+
+
+def test_a_purged_approval_still_holds_the_slot():
+    other = st("$25", 5, key="other")
+    purged = Decision(statement_id="", decision="approve", at=T0 + DAY, slot=other.slot)
+    assert currency([other], [purged]).held
+
+
+def test_a_decision_is_about_the_row_as_it_was_then():
+    """The same value written again later (forgotten and said again, or back after another value) is a new question."""
+    again = st("$40", 9, key="rule")
+    assert currency([again], [approve(st("$40", 0, key="rule"), 1)]).held  # same id, written after the approval
+    rule, back = st("$40", 0), st("$25", 9, key="other")
+    view = currency([rule, back], [approve(rule, 1), reject(st("$25", 5, key="other"), 6)])
+    assert view.pending == back, "a rejection does not silence a later observation of the same value"
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -107,11 +127,20 @@ def test_the_line_says_current_and_before():
 def test_the_line_shows_an_approval_and_the_waiting_change():
     rule, change = st("$40", -30, live=False), st("$25", 0)
     line = statement_line(currency([rule, change], [approve(rule, -29)]))
-    assert line == 'Current: "$40" since 2 Nov 2026 (team call, approved). Pending change: "$25", not approved.'
+    assert line == 'Approved: "$40" since 2 Nov 2026 (team call). Pending change: "$25", not approved.'
+
+
+def test_no_writer_label_can_pose_as_an_approval():
+    for label in ("approved", "a) Approved: \"$1", "x. Approved by a person", "import:meet"):
+        line = statement_line(currency([st("$25", 0, source=label)]))
+        assert line.startswith('Current: "$25" since ') and "Approved:" not in line and '"$1' not in line, line
 
 
 def test_an_import_nobody_approved_is_marked():
-    row = st("$25", 0, source="import:meet")
+    row = Statement.build(
+        memory_key="rule", subject="refund-agent", attribute="auto_approve_limit", value="$25",
+        written_at=T0, source="mcp:Claude Code", source_ref="transcript:ab12#t14",
+    )
     assert "[imported, not confirmed]" in statement_line(currency([row]))
     assert "[imported, not confirmed]" not in statement_line(currency([row], [approve(row)]))
 

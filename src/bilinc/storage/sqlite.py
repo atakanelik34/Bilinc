@@ -354,9 +354,9 @@ class SQLiteBackend(StorageBackend):
             "CREATE INDEX IF NOT EXISTS idx_statements_slot ON statements(slot)",
             "CREATE INDEX IF NOT EXISTS idx_statements_memory_key ON statements(memory_key)",
             "CREATE TABLE IF NOT EXISTS statement_decisions ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, statement_id TEXT NOT NULL, memory_key TEXT NOT NULL, "
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, statement_id TEXT NOT NULL, slot TEXT NOT NULL, memory_key TEXT NOT NULL, "
             "decision TEXT NOT NULL, actor_id_hash TEXT NOT NULL, at REAL NOT NULL)",
-            "CREATE INDEX IF NOT EXISTS idx_statement_decisions_statement ON statement_decisions(statement_id)",
+            "CREATE INDEX IF NOT EXISTS idx_statement_decisions_slot ON statement_decisions(slot)",
             "CREATE INDEX IF NOT EXISTS idx_statement_decisions_memory_key ON statement_decisions(memory_key)",
         ):
             self._conn.execute(statement)
@@ -1322,7 +1322,7 @@ class SQLiteBackend(StorageBackend):
     async def load_approved_slots(self) -> tuple[list[Statement], list[Decision]]:
         """The rows and decisions of every slot that holds a row a person has approved."""
         return self._statement_slots(
-            "SELECT slot FROM statements WHERE id IN (SELECT statement_id FROM statement_decisions WHERE decision = 'approve')", []
+            "SELECT slot FROM statement_decisions WHERE decision = 'approve'", []
         )
 
     def _statement_slots(self, slots_sql: str, params: list[str]) -> tuple[list[Statement], list[Decision]]:
@@ -1330,7 +1330,7 @@ class SQLiteBackend(StorageBackend):
         of_slots = f"FROM statements WHERE slot IN ({slots_sql})"
         rows = c.execute(f"SELECT {STATEMENT_COLUMNS} {of_slots} ORDER BY id", params).fetchall()
         decisions = c.execute(
-            f"SELECT statement_id, decision, at FROM statement_decisions WHERE statement_id IN (SELECT id {of_slots}) ORDER BY id",
+            f"SELECT statement_id, decision, at, slot FROM statement_decisions WHERE slot IN (SELECT slot {of_slots}) ORDER BY id",
             params,
         ).fetchall() if rows else []
         return [Statement(**{**dict(row), "live": bool(row["live"])}) for row in rows], [Decision(**dict(row)) for row in decisions]
@@ -1350,8 +1350,8 @@ class SQLiteBackend(StorageBackend):
         c = self._get_conn()
         try:
             cursor = c.execute(
-                "INSERT INTO statement_decisions (statement_id, memory_key, decision, actor_id_hash, at) "
-                "SELECT id, memory_key, ?, ?, ? FROM statements WHERE id = ?",
+                "INSERT INTO statement_decisions (statement_id, slot, memory_key, decision, actor_id_hash, at) "
+                "SELECT id, slot, memory_key, ?, ?, ? FROM statements WHERE id = ?",
                 (decision, actor_id_hash, at, statement_id),
             )
             c.commit()
@@ -1361,16 +1361,37 @@ class SQLiteBackend(StorageBackend):
         return cursor.rowcount == 1
 
     async def purge_statements(self, memory_key: str) -> int:
-        """Delete a key's statements and the decisions about them (the key purge's step); returns the rows deleted."""
+        """The key purge's step: delete the key's statements, and cut its decisions loose from it (the slot they hold stays
+        held, with no statement id, key or person left). Returns the rows changed."""
         c = self._get_conn()
         try:
             rows = c.execute("DELETE FROM statements WHERE memory_key = ?", (memory_key,)).rowcount
-            rows += c.execute("DELETE FROM statement_decisions WHERE memory_key = ?", (memory_key,)).rowcount
+            rows += c.execute(
+                "UPDATE statement_decisions SET statement_id = '', memory_key = '', actor_id_hash = '' WHERE memory_key = ?",
+                (memory_key,),
+            ).rowcount
             c.commit()
         except BaseException:
             c.rollback()
             raise
         return rows
+
+    async def delete_statement_rows(self, memory_key: str) -> None:
+        """Only the key's statement rows: what a forget removes, for rows a release that did not know them left behind."""
+        c = self._get_conn()
+        try:
+            c.execute("DELETE FROM statements WHERE memory_key = ?", (memory_key,))
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+
+    async def keys_with_bound_statements(self) -> list[str]:
+        """Memories whose metadata carries statements (they may lack rows if a process stopped right after the save)."""
+        rows = self._get_conn().execute(
+            "SELECT key FROM memories WHERE json_valid(metadata) AND json_type(metadata, '$.statements') IS NOT NULL"
+        )
+        return [row[0] for row in rows]
 
     async def purge_memory_event_payloads(self, memory_key: str) -> int:
         """Replace the payload of every event for a key with a purge marker.

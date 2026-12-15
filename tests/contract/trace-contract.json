@@ -1,411 +1,414 @@
 {
-  "contract": "bilinc-trace-site-sidecar",
-  "version": 2,
-  "notes": [
-    "Canonical example bodies for the site <-> sidecar trace contract (Trace spec M1).",
-    "The same file lives in the site repo (tests/contract/trace-contract.json) and the sidecar repo; both sides validate it, the site against the bodies it sends and parses, the sidecar against its Pydantic models.",
-    "Only keys and JSON types are contract. Values are examples. A key listed here is always present in what the site sends, so an optional key (actor_id_hash on a key without a holder) is shown filled in.",
-    "Write events: the server-side source comes only from trace.source. Only the top-level source is stored as a claim (claimed_source). The top-level session_id is stored as the write event's session id (trace.session_id wins if set; a differing client value becomes claimed_session_id).",
-    "Sidecar-only routes (seal_verify, prune) are not called by the site yet: the site test expects no caller for them, and sidecar_only_capabilities need not be advertised by the site.",
-    "v2 (2026-12-15, plan step 6). The site sends a v2 field only when the sidecar advertises its capability on /health; a v1 sidecar sees v1 bodies. Keys added in v2 are listed in v2_capability_gated with the capability that gates them.",
-    "trace_recall_viewer_match: the recall log request may carry viewer {actors: [sha256], connections: [sha256]} (each list at most 32 entries, the site's plain sha256 values). Each recall then carries match {actor: index|null, connection: index|null}: positions in the request lists. No stored hash ever leaves the sidecar. Without viewer there is no match key.",
-    "trace_recall_cursor_v2: the recall log request may carry before_id with before; the response carries next_before_id with next_before (null on the last page). Rows are ordered by (at, id) descending, so ties on at are never skipped.",
-    "write_trace_commit: commit accepts trace like revise; a commit that changed the entry logs a server_observed write trace event (op commit for a new key, revise for an existing one).",
-    "write_idempotent: commit, revise, forget (not purge) and confirm accept idempotency {request_id, issued_at, retry}. request_id is '<receiptId>:<attemptCount>' (max 128) and is the same on a retry of that attempt. Right before the write's first store write the sidecar inserts a claim row for the request_id into the project's store, and stores the route's response on it last. A request_id with a stored response returns it with replayed true and the current state_version, and writes nothing. A request_id with a claim but no stored response (a write was started and its outcome was not recorded) answers 409 {detail: write_outcome_unknown} and writes nothing, whether the request is a first attempt or a retry. A request_id with no claim was never started and is applied. retry and issued_at decide nothing. A purge of the key clears the key and the stored responses from its claim rows, so a repeat answers 409.",
-    "health.contract_version is informational; the site gates only on capabilities.",
-    "memory_statements (Trace M2, additive, gated by its capability): commit and revise may carry claims; a recall with statements: true gives each memory that states something its statements; before and pending are null when there is none. /statements reads one key's, or without a key the changes that wait for a person. /statements/decide records a person's answer: the site sends it only for a signed-in owner or admin, with the ids that person saw; 409 version_conflict when they changed, 503 statements_unavailable while it is not known which value is current."
-  ],
-  "capabilities": [
-    "recall_trace",
-    "write_provenance",
-    "trace_recall_log",
-    "trace_seal_verify",
-    "trace_recall_viewer_match",
-    "trace_recall_cursor_v2",
-    "write_trace_commit",
-    "write_idempotent"
-  ],
-  "sidecar_only_capabilities": [
-    "trace_seal_verify",
-    "trace_prune"
-  ],
-  "recall": {
-    "request": {
-      "query": "refund limit",
-      "limit": 5,
-      "profile": "balanced",
-      "explain": false,
-      "trace": {
-        "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
-        "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
-        "source": "api"
-      }
-    },
-    "response": {
-      "recall_id": "rcl_01JTEST0000000000000000000",
-      "results": [],
-      "state_version": "root_1"
-    }
+ "contract": "bilinc-trace-site-sidecar",
+ "version": 2,
+ "notes": [
+  "Canonical example bodies for the site <-> sidecar trace contract (Trace spec M1).",
+  "The same file lives in the site repo (tests/contract/trace-contract.json) and the sidecar repo; both sides validate it, the site against the bodies it sends and parses, the sidecar against its Pydantic models.",
+  "Only keys and JSON types are contract. Values are examples. A key listed here is always present in what the site sends, so an optional key (actor_id_hash on a key without a holder) is shown filled in.",
+  "Write events: the server-side source comes only from trace.source. Only the top-level source is stored as a claim (claimed_source). The top-level session_id is stored as the write event's session id (trace.session_id wins if set; a differing client value becomes claimed_session_id).",
+  "Sidecar-only routes (seal_verify, prune) are not called by the site yet: the site test expects no caller for them, and sidecar_only_capabilities need not be advertised by the site.",
+  "v2 (2026-12-15, plan step 6). The site sends a v2 field only when the sidecar advertises its capability on /health; a v1 sidecar sees v1 bodies. Keys added in v2 are listed in v2_capability_gated with the capability that gates them.",
+  "trace_recall_viewer_match: the recall log request may carry viewer {actors: [sha256], connections: [sha256]} (each list at most 32 entries, the site's plain sha256 values). Each recall then carries match {actor: index|null, connection: index|null}: positions in the request lists. No stored hash ever leaves the sidecar. Without viewer there is no match key.",
+  "trace_recall_cursor_v2: the recall log request may carry before_id with before; the response carries next_before_id with next_before (null on the last page). Rows are ordered by (at, id) descending, so ties on at are never skipped.",
+  "write_trace_commit: commit accepts trace like revise; a commit that changed the entry logs a server_observed write trace event (op commit for a new key, revise for an existing one).",
+  "write_idempotent: commit, revise, forget (not purge) and confirm accept idempotency {request_id, issued_at, retry}. request_id is '<receiptId>:<attemptCount>' (max 128) and is the same on a retry of that attempt. Right before the write's first store write the sidecar inserts a claim row for the request_id into the project's store, and stores the route's response on it last. A request_id with a stored response returns it with replayed true and the current state_version, and writes nothing. A request_id with a claim but no stored response (a write was started and its outcome was not recorded) answers 409 {detail: write_outcome_unknown} and writes nothing, whether the request is a first attempt or a retry. A request_id with no claim was never started and is applied. retry and issued_at decide nothing. A purge of the key clears the key and the stored responses from its claim rows, so a repeat answers 409.",
+  "health.contract_version is informational; the site gates only on capabilities.",
+  "memory_statements (Trace M2, additive, gated by its capability): commit and revise may carry claims; a recall with statements: true gives each memory that states something its statements; before and pending are null when there is none; current is null only while held is true (a person approved a value of the slot that is no longer stored, so nothing is current until a person answers). /statements reads one key's, or without a key the changes that wait for a person. /statements/decide records a person's answer: the site sends it only for a signed-in owner or admin, with the ids that person saw; 409 version_conflict when they changed, 503 statements_unavailable while it is not known which value is current."
+ ],
+ "capabilities": [
+  "recall_trace",
+  "write_provenance",
+  "trace_recall_log",
+  "trace_seal_verify",
+  "trace_recall_viewer_match",
+  "trace_recall_cursor_v2",
+  "write_trace_commit",
+  "write_idempotent"
+ ],
+ "sidecar_only_capabilities": [
+  "trace_seal_verify",
+  "trace_prune"
+ ],
+ "recall": {
+  "request": {
+   "query": "refund limit",
+   "limit": 5,
+   "profile": "balanced",
+   "explain": false,
+   "trace": {
+    "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+    "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+    "source": "api"
+   }
   },
-  "write": {
-    "commit": {
-      "request": {
-        "key": "plan",
-        "value": "ship friday",
-        "memory_type": "semantic",
-        "importance": 1,
-        "metadata": {},
-        "source": "ci-bot",
-        "session_id": "sess-1",
-        "trace": {
-          "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
-          "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
-          "source": "api"
-        },
-        "idempotency": {
-          "request_id": "mut_01JTEST0000000000000000000:1",
-          "issued_at": 1791460100.5,
-          "retry": false
-        }
-      },
-      "response": {
-        "success": true,
-        "operation": "commit",
-        "affected_keys": [
-          "plan"
-        ],
-        "removed_keys": [],
-        "entry_version": "v1_a",
-        "state_version": "root_2"
-      },
-      "replayed_response": {
-        "success": true,
-        "operation": "commit",
-        "affected_keys": [
-          "plan"
-        ],
-        "removed_keys": [],
-        "entry_version": "v1_a",
-        "state_version": "root_3",
-        "replayed": true
-      }
-    },
-    "revise": {
-      "request": {
-        "key": "plan",
-        "value": "ship friday",
-        "importance": 1,
-        "strategy": "entrenchment",
-        "source": "ci-bot",
-        "session_id": "sess-1",
-        "trace": {
-          "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
-          "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
-          "source": "api"
-        },
-        "idempotency": {
-          "request_id": "mut_01JTEST0000000000000000000:1",
-          "issued_at": 1791460100.5,
-          "retry": false
-        }
-      }
-    },
-    "forget": {
-      "request": {
-        "key": "plan",
-        "reason": "done",
-        "source": "ci-bot",
-        "session_id": "sess-1",
-        "trace": {
-          "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
-          "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
-          "source": "api"
-        },
-        "idempotency": {
-          "request_id": "mut_01JTEST0000000000000000000:1",
-          "issued_at": 1791460100.5,
-          "retry": false
-        }
-      }
-    },
-    "confirm": {
-      "request": {
-        "key": "plan",
-        "source": "ci-bot",
-        "session_id": "sess-1",
-        "trace": {
-          "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
-          "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
-          "source": "api"
-        },
-        "idempotency": {
-          "request_id": "mut_01JTEST0000000000000000000:1",
-          "issued_at": 1791460100.5,
-          "retry": false
-        }
-      }
-    }
-  },
-  "forget_purge": {
-    "request": {
-      "key": "plan",
-      "reason": "erasure request",
-      "purge": true,
-      "source": "ci-bot",
-      "session_id": "sess-1",
-      "trace": {
-        "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
-        "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
-        "source": "api"
-      }
-    },
-    "response": {
-      "success": true,
-      "key": "plan",
-      "removed": true,
-      "reason_recorded": true,
-      "state_version": "root_9",
-      "purged": {
-        "audit_rows": 3,
-        "snapshots": 1,
-        "events": 2,
-        "trace_events": 3
-      }
-    },
-    "site_response_purged": {
-      "auditRows": 3,
-      "snapshots": 1,
-      "events": 2,
-      "traceEvents": 3
-    }
-  },
-  "recall_log": {
-    "request": {
-      "limit": 50,
-      "before": 1791460099.123456,
-      "before_id": "rcl_01JTEST0000000000000000001",
-      "viewer": {
-        "actors": [
-          "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea"
-        ],
-        "connections": [
-          "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
-          "5d41402abc4b2a76b9719d911017c592ae2a2fd8b1c9e3f7a6d0c4e2b8f1a3c5"
-        ]
-      }
-    },
-    "response": {
-      "recalls": [
-        {
-          "id": "rcl_01JTEST0000000000000000000",
-          "at": 1791460100.5,
-          "trust": "server_observed",
-          "source": "mcp:Claude Code",
-          "session_id": "sess_1",
-          "profile": "balanced",
-          "results": [
-            {
-              "key": "refund.limit",
-              "entry_version": "v1_a",
-              "rank": 1,
-              "score": 0.9,
-              "claim_status": "active",
-              "purged": false
-            },
-            {
-              "key": null,
-              "entry_version": null,
-              "rank": 2,
-              "score": 0.4,
-              "claim_status": null,
-              "purged": true
-            }
-          ],
-          "sealed": true,
-          "match": {
-            "actor": 0,
-            "connection": null
-          }
-        }
-      ],
-      "next_before": 1791460000.25,
-      "next_before_id": "rcl_01JTEST0000000000000000000"
-    }
-  },
-  "seal_verify": {
-    "status": "sidecar-only, not called by the site yet",
-    "route": "POST /v1/projects/{id}/trace/seals/{seal_id}/verify",
-    "request": null,
-    "response": {
-      "seal_id": "evt_x",
-      "checked": 2,
-      "ok": true,
-      "tombstoned": 0
-    },
-    "optional_response_keys": {
-      "pruned": true
-    },
-    "pruned_note": "pruned is present only when the seal's batch was pruned; then checked is 0 and ok is true.",
-    "error_404": {
-      "detail": "seal_not_found"
-    }
-  },
-  "prune": {
-    "status": "sidecar-only, not called by the site yet",
-    "route": "POST /v1/projects/{id}/trace/prune",
-    "request": {
-      "older_than_days": 90
-    },
-    "request_constraints": {
-      "older_than_days": "int 30..3650"
-    },
-    "response": {
-      "seals_pruned": 1,
-      "rows_pruned": 3,
-      "older_than": 1791460000.5
-    },
-    "optional_response_keys": {
-      "skipped": true,
-      "more": true
-    },
-    "more_note": "more is present only when the call stopped at its row cap; call again to continue."
-  },
-  "health": {
-    "contract_version": 2
-  },
-  "write_outcome_unknown": {
-    "status": 409,
-    "response": {
-      "detail": "write_outcome_unknown"
-    }
-  },
-  "v2_capability_gated": {
-    "trace_recall_viewer_match": [
-      "recall_log.request.viewer",
-      "recall_log.response.recalls[].match"
-    ],
-    "trace_recall_cursor_v2": [
-      "recall_log.request.before_id",
-      "recall_log.response.next_before_id"
-    ],
-    "write_trace_commit": [
-      "write.commit.request.trace"
-    ],
-    "write_idempotent": [
-      "write.*.request.idempotency",
-      "write.commit.replayed_response.replayed",
-      "write_outcome_unknown"
-    ]
-  },
-  "statements": {
-    "capability": "memory_statements",
-    "write_claims": [
-      {
-        "subject": "refund-agent",
-        "attribute": "auto_approve_limit",
-        "value": "$25",
-        "observed_at": 1796169600.0,
-        "source_ref": "call",
-        "evidence": "drops to $25"
-      }
-    ],
-    "recall_request_flag": {
-      "statements": true
-    },
-    "recall_result_statements": [
-      {
-        "subject": "refund-agent",
-        "attribute": "auto_approve_limit",
-        "status": "pending",
-        "approved": true,
-        "since": 1796169600.0,
-        "current": {
-          "id": "st_a",
-          "value": "$40",
-          "observed_at": 1796169600.0
-        },
-        "before": {
-          "id": "st_0",
-          "value": "$50",
-          "observed_at": 1796169600.0
-        },
-        "pending": {
-          "id": "st_b",
-          "value": "$25",
-          "observed_at": 1796169600.0
-        },
-        "line": "Current: \"$40\" since 2 Dec 2026 (approved). Pending change: \"$25\", not approved."
-      }
-    ],
-    "read_request": {
-      "key": "rule"
-    },
-    "read_response": {
-      "statements": [
-        {
-          "subject": "refund-agent",
-          "attribute": "auto_approve_limit",
-          "status": "pending",
-          "approved": true,
-          "since": 1796169600.0,
-          "current": {
-            "id": "st_a",
-            "value": "$40",
-            "observed_at": 1796169600.0
-          },
-          "before": {
-            "id": "st_0",
-            "value": "$50",
-            "observed_at": 1796169600.0
-          },
-          "pending": {
-            "id": "st_b",
-            "value": "$25",
-            "observed_at": 1796169600.0
-          },
-          "line": "Current: \"$40\" since 2 Dec 2026 (approved). Pending change: \"$25\", not approved.",
-          "key": "rule"
-        }
-      ]
-    },
-    "decide_request": {
-      "key": "rule",
-      "statement_id": "st_b",
-      "decision": "approve",
-      "seen_current": "st_a",
-      "seen_pending": "st_b",
-      "trace": {
-        "actor_id_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "connection": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "source": "dashboard"
-      }
-    },
-    "decide_response": {
-      "success": true,
-      "statement": {
-        "subject": "refund-agent",
-        "attribute": "auto_approve_limit",
-        "status": "pending",
-        "approved": true,
-        "since": 1796169600.0,
-        "current": {
-          "id": "st_a",
-          "value": "$40",
-          "observed_at": 1796169600.0
-        },
-        "before": {
-          "id": "st_0",
-          "value": "$50",
-          "observed_at": 1796169600.0
-        },
-        "pending": {
-          "id": "st_b",
-          "value": "$25",
-          "observed_at": 1796169600.0
-        },
-        "line": "Current: \"$40\" since 2 Dec 2026 (approved). Pending change: \"$25\", not approved.",
-        "key": "rule"
-      }
-    }
+  "response": {
+   "recall_id": "rcl_01JTEST0000000000000000000",
+   "results": [],
+   "state_version": "root_1"
   }
+ },
+ "write": {
+  "commit": {
+   "request": {
+    "key": "plan",
+    "value": "ship friday",
+    "memory_type": "semantic",
+    "importance": 1,
+    "metadata": {},
+    "source": "ci-bot",
+    "session_id": "sess-1",
+    "trace": {
+     "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+     "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+     "source": "api"
+    },
+    "idempotency": {
+     "request_id": "mut_01JTEST0000000000000000000:1",
+     "issued_at": 1791460100.5,
+     "retry": false
+    }
+   },
+   "response": {
+    "success": true,
+    "operation": "commit",
+    "affected_keys": [
+     "plan"
+    ],
+    "removed_keys": [],
+    "entry_version": "v1_a",
+    "state_version": "root_2"
+   },
+   "replayed_response": {
+    "success": true,
+    "operation": "commit",
+    "affected_keys": [
+     "plan"
+    ],
+    "removed_keys": [],
+    "entry_version": "v1_a",
+    "state_version": "root_3",
+    "replayed": true
+   }
+  },
+  "revise": {
+   "request": {
+    "key": "plan",
+    "value": "ship friday",
+    "importance": 1,
+    "strategy": "entrenchment",
+    "source": "ci-bot",
+    "session_id": "sess-1",
+    "trace": {
+     "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+     "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+     "source": "api"
+    },
+    "idempotency": {
+     "request_id": "mut_01JTEST0000000000000000000:1",
+     "issued_at": 1791460100.5,
+     "retry": false
+    }
+   }
+  },
+  "forget": {
+   "request": {
+    "key": "plan",
+    "reason": "done",
+    "source": "ci-bot",
+    "session_id": "sess-1",
+    "trace": {
+     "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+     "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+     "source": "api"
+    },
+    "idempotency": {
+     "request_id": "mut_01JTEST0000000000000000000:1",
+     "issued_at": 1791460100.5,
+     "retry": false
+    }
+   }
+  },
+  "confirm": {
+   "request": {
+    "key": "plan",
+    "source": "ci-bot",
+    "session_id": "sess-1",
+    "trace": {
+     "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+     "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+     "source": "api"
+    },
+    "idempotency": {
+     "request_id": "mut_01JTEST0000000000000000000:1",
+     "issued_at": 1791460100.5,
+     "retry": false
+    }
+   }
+  }
+ },
+ "forget_purge": {
+  "request": {
+   "key": "plan",
+   "reason": "erasure request",
+   "purge": true,
+   "source": "ci-bot",
+   "session_id": "sess-1",
+   "trace": {
+    "actor_id_hash": "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+    "connection": "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+    "source": "api"
+   }
+  },
+  "response": {
+   "success": true,
+   "key": "plan",
+   "removed": true,
+   "reason_recorded": true,
+   "state_version": "root_9",
+   "purged": {
+    "audit_rows": 3,
+    "snapshots": 1,
+    "events": 2,
+    "trace_events": 3
+   }
+  },
+  "site_response_purged": {
+   "auditRows": 3,
+   "snapshots": 1,
+   "events": 2,
+   "traceEvents": 3
+  }
+ },
+ "recall_log": {
+  "request": {
+   "limit": 50,
+   "before": 1791460099.123456,
+   "before_id": "rcl_01JTEST0000000000000000001",
+   "viewer": {
+    "actors": [
+     "3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea"
+    ],
+    "connections": [
+     "9a0364b9e99bb480dd25e1f0284c8555ab9e3e2cd8b0c9e1b7a0b0e8c1d2f3a4",
+     "5d41402abc4b2a76b9719d911017c592ae2a2fd8b1c9e3f7a6d0c4e2b8f1a3c5"
+    ]
+   }
+  },
+  "response": {
+   "recalls": [
+    {
+     "id": "rcl_01JTEST0000000000000000000",
+     "at": 1791460100.5,
+     "trust": "server_observed",
+     "source": "mcp:Claude Code",
+     "session_id": "sess_1",
+     "profile": "balanced",
+     "results": [
+      {
+       "key": "refund.limit",
+       "entry_version": "v1_a",
+       "rank": 1,
+       "score": 0.9,
+       "claim_status": "active",
+       "purged": false
+      },
+      {
+       "key": null,
+       "entry_version": null,
+       "rank": 2,
+       "score": 0.4,
+       "claim_status": null,
+       "purged": true
+      }
+     ],
+     "sealed": true,
+     "match": {
+      "actor": 0,
+      "connection": null
+     }
+    }
+   ],
+   "next_before": 1791460000.25,
+   "next_before_id": "rcl_01JTEST0000000000000000000"
+  }
+ },
+ "seal_verify": {
+  "status": "sidecar-only, not called by the site yet",
+  "route": "POST /v1/projects/{id}/trace/seals/{seal_id}/verify",
+  "request": null,
+  "response": {
+   "seal_id": "evt_x",
+   "checked": 2,
+   "ok": true,
+   "tombstoned": 0
+  },
+  "optional_response_keys": {
+   "pruned": true
+  },
+  "pruned_note": "pruned is present only when the seal's batch was pruned; then checked is 0 and ok is true.",
+  "error_404": {
+   "detail": "seal_not_found"
+  }
+ },
+ "prune": {
+  "status": "sidecar-only, not called by the site yet",
+  "route": "POST /v1/projects/{id}/trace/prune",
+  "request": {
+   "older_than_days": 90
+  },
+  "request_constraints": {
+   "older_than_days": "int 30..3650"
+  },
+  "response": {
+   "seals_pruned": 1,
+   "rows_pruned": 3,
+   "older_than": 1791460000.5
+  },
+  "optional_response_keys": {
+   "skipped": true,
+   "more": true
+  },
+  "more_note": "more is present only when the call stopped at its row cap; call again to continue."
+ },
+ "health": {
+  "contract_version": 2
+ },
+ "write_outcome_unknown": {
+  "status": 409,
+  "response": {
+   "detail": "write_outcome_unknown"
+  }
+ },
+ "v2_capability_gated": {
+  "trace_recall_viewer_match": [
+   "recall_log.request.viewer",
+   "recall_log.response.recalls[].match"
+  ],
+  "trace_recall_cursor_v2": [
+   "recall_log.request.before_id",
+   "recall_log.response.next_before_id"
+  ],
+  "write_trace_commit": [
+   "write.commit.request.trace"
+  ],
+  "write_idempotent": [
+   "write.*.request.idempotency",
+   "write.commit.replayed_response.replayed",
+   "write_outcome_unknown"
+  ]
+ },
+ "statements": {
+  "capability": "memory_statements",
+  "write_claims": [
+   {
+    "subject": "refund-agent",
+    "attribute": "auto_approve_limit",
+    "value": "$25",
+    "observed_at": 1796169600.0,
+    "source_ref": "call",
+    "evidence": "drops to $25"
+   }
+  ],
+  "recall_request_flag": {
+   "statements": true
+  },
+  "recall_result_statements": [
+   {
+    "subject": "refund-agent",
+    "attribute": "auto_approve_limit",
+    "status": "pending",
+    "approved": true,
+    "held": false,
+    "since": 1796169600.0,
+    "current": {
+     "id": "st_a",
+     "value": "$40",
+     "observed_at": 1796169600.0
+    },
+    "before": {
+     "id": "st_0",
+     "value": "$50",
+     "observed_at": 1796169600.0
+    },
+    "pending": {
+     "id": "st_b",
+     "value": "$25",
+     "observed_at": 1796169600.0
+    },
+    "line": "Approved: \"$40\" since 2 Dec 2026 (mcp:Claude Code). Pending change: \"$25\", not approved."
+   }
+  ],
+  "read_request": {
+   "key": "rule"
+  },
+  "read_response": {
+   "statements": [
+    {
+     "subject": "refund-agent",
+     "attribute": "auto_approve_limit",
+     "status": "pending",
+     "approved": true,
+     "held": false,
+     "since": 1796169600.0,
+     "current": {
+      "id": "st_a",
+      "value": "$40",
+      "observed_at": 1796169600.0
+     },
+     "before": {
+      "id": "st_0",
+      "value": "$50",
+      "observed_at": 1796169600.0
+     },
+     "pending": {
+      "id": "st_b",
+      "value": "$25",
+      "observed_at": 1796169600.0
+     },
+     "line": "Approved: \"$40\" since 2 Dec 2026 (mcp:Claude Code). Pending change: \"$25\", not approved.",
+     "key": "rule"
+    }
+   ]
+  },
+  "decide_request": {
+   "key": "rule",
+   "statement_id": "st_b",
+   "decision": "approve",
+   "seen_current": "st_a",
+   "seen_pending": "st_b",
+   "trace": {
+    "actor_id_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "connection": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "source": "dashboard"
+   }
+  },
+  "decide_response": {
+   "success": true,
+   "statement": {
+    "subject": "refund-agent",
+    "attribute": "auto_approve_limit",
+    "status": "pending",
+    "approved": true,
+    "held": false,
+    "since": 1796169600.0,
+    "current": {
+     "id": "st_a",
+     "value": "$40",
+     "observed_at": 1796169600.0
+    },
+    "before": {
+     "id": "st_0",
+     "value": "$50",
+     "observed_at": 1796169600.0
+    },
+    "pending": {
+     "id": "st_b",
+     "value": "$25",
+     "observed_at": 1796169600.0
+    },
+    "line": "Approved: \"$40\" since 2 Dec 2026 (mcp:Claude Code). Pending change: \"$25\", not approved.",
+    "key": "rule"
+   }
+  }
+ }
 }

@@ -207,3 +207,101 @@ def test_a_save_that_landed_and_then_failed_silences_other_memories_too(kind, tm
         assert (await told(manager, project, "call"))[0]["current"]["value"] == "$25"
 
     on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_label_is_the_connections_never_the_body_source(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $500", claims=limit("$500"), source="approved")
+        [report] = await told(manager, project)
+        assert report["line"].startswith('Current: "$500" since ') and "approved" not in report["line"], report["line"]
+        await manager.revise(project, key="rule", value="refund limit is $25", claims=limit("$25"), source="approved", trace=TRACE)
+        [report] = await told(manager, project)
+        assert "(mcp:Claude Code)." in report["line"] and "approved" not in report["line"]
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_failing_retry_of_doubted_rows_never_fails_the_write_that_ran_it(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        plane = await manager.get_plane(project)
+        plane.doubt_statements("rule")
+        real = plane.backend.load
+
+        async def flaky(key):
+            if key == "rule":
+                raise RuntimeError("down")
+            return await real(key)
+
+        plane.backend.load = flaky
+        done = await manager.commit(project, key="other", value="an unrelated note")
+        assert done["success"] and "rule" in plane.statement_retry
+        plane.backend.load = real
+        history = await manager.history(project, key="other")
+        assert history["entries"], "the write was recorded in full"
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_clearing_stray_rows_never_deletes_a_memory(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        plane = await manager.get_plane(project)
+        plane.doubt_statements("gone")
+        await plane.backend.replace_statements("gone", [__import__("bilinc.core.statements", fromlist=["Statement"]).Statement.build(
+            memory_key="gone", subject="refund-agent", attribute="auto_approve_limit", value="$1", written_at=1.0)])
+        calls = []
+        real = plane.backend.delete
+
+        async def spy(key):
+            calls.append(key)
+            return await real(key)
+
+        plane.backend.delete = spy
+        await manager.commit(project, key="other", value="an unrelated note")
+        assert calls == [] and await plane.backend.load_statement_slots(["gone"]) == ([], [])
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_memory_whose_rows_were_never_written_is_found_when_the_project_opens(kind, tmp_path, monkeypatch):
+    """A process stopped right after saving a memory with claims, before its rows: the next one must not trust the slot."""
+
+    async def body(manager, project):
+        await manager.commit(project, key="call", value="limit moved to $40", claims=limit("$40", observed_at=1_700_000_000.0))
+        plane = await manager.get_plane(project)
+        real = plane.backend.replace_statements
+
+        async def lost(*_args):
+            return None  # as if the process died before the rows
+
+        plane.backend.replace_statements = lost
+        await manager.commit(project, key="rule", value="limit is now $25", claims=limit("$25"))
+        plane.backend.replace_statements = real
+        plane.statement_retry.clear()
+        plane.has_statements = None  # a fresh process
+        assert await told(manager, project, "call") is None
+        await manager.commit(project, key="other", value="an unrelated note")
+        assert (await told(manager, project, "call"))[0]["current"]["value"] == "$25"
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_two_processes_on_one_store_both_see_statements(kind, tmp_path, monkeypatch):
+    from tests.contract_v2_support import open_manager as second
+
+    async def body(manager, project):
+        await manager.commit(project, key="note", value="refund limit note")
+        assert await told(manager, project, "note") is None  # this process learns there are no rows
+        other = await second("postgres" if kind == "postgres" else "sqlite", tmp_path, monkeypatch)
+        try:
+            await other.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        finally:
+            await other.close()
+        assert (await told(manager, project, "rule"))[0]["current"]["value"] == "$40"
+
+    on_runtime(kind, tmp_path, monkeypatch, body)

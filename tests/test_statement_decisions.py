@@ -18,7 +18,7 @@ async def only(manager, project, key="rule"):
 
 
 async def answer(manager, project, report, decision, *, about="current", key="rule", **changes):
-    seen = {"seen_current": report["current"]["id"], "seen_pending": (report["pending"] or {}).get("id")}
+    seen = {"seen_current": (report["current"] or {}).get("id"), "seen_pending": (report["pending"] or {}).get("id")}
     return await manager.decide_statement(
         project, **{"key": key, "statement_id": report[about]["id"], "decision": decision, "trace": TRACE, **seen, **changes}
     )
@@ -140,3 +140,50 @@ def test_the_routes_and_the_capability(tmp_path, monkeypatch):
         assert post("statements").json() == {"statements": []}
         assert post("statements/decide", **{**body, "seen_current": "st_old"}, trace=TRACE).status_code == 409
         assert client.post(f"{base}/statements/decide", json=body).status_code in (401, 403)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_forgetting_the_approved_memory_does_not_get_past_the_approval(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        await answer(manager, project, await only(manager, project), "approve")
+        await manager.commit(project, key="agent-note", value="limit should be $500", claims=limit("$500"))
+        for purge in (False, True):
+            await manager.forget(project, key="rule", reason="test", purge=purge)
+            [report] = await told(manager, project, "agent-note")
+            assert report["held"] and report["current"] is None and report["status"] == "pending", report
+            assert "$40" not in report["line"] and report["line"].startswith("No approved value")
+            [waiting] = (await manager.statements(project))["statements"]
+            assert waiting["pending"]["value"] == "$500"
+        done = await answer(manager, project, waiting, "approve", about="pending", key="agent-note")
+        assert done["statement"]["current"]["value"] == "$500" and done["statement"]["approved"]
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_an_old_approval_does_not_come_back_with_a_new_write_of_the_same_value(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        await answer(manager, project, await only(manager, project), "approve")
+        await manager.forget(project, key="rule", reason="test")
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        [report] = await told(manager, project)
+        assert not report["approved"] and report["held"] and report["pending"]["value"] == "$40"
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_person_is_stored_keyed_to_the_project(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        await answer(manager, project, await only(manager, project), "approve")
+        backend = (await manager.get_plane(project)).backend
+        if hasattr(backend, "pool"):
+            stored = await backend.pool.fetchval("SELECT actor_id_hash FROM statement_decisions")
+        else:
+            stored = backend._get_conn().execute("SELECT actor_id_hash FROM statement_decisions").fetchone()[0]
+        assert stored and stored != TRACE["actor_id_hash"] and len(stored) == 64
+
+    on_runtime(kind, tmp_path, monkeypatch, body)

@@ -706,14 +706,18 @@ class StatePlane:
         self.statement_retry.pop(entry.key, None)
         if rows and self.has_statements is False:
             self.has_statements = True
-        if retry:
+        if not retry:
+            return
+        try:
             for key in list(self.statement_retry):
                 left = await self.backend.load(key)
                 if left is None:
-                    await self.backend.delete(key)  # rows left by a release that did not know them, if any
+                    await self.backend.delete_statement_rows(key)  # only rows: another writer may re-create the key
                     self.statement_retry.pop(key, None)
                 else:
                     await self._project_statements_for_entry(left, retry=False)
+        except Exception as error:  # the keys stay doubted; this write has landed and must not fail now
+            logger.warning("doubted statement rows could not be checked (%s)", type(error).__name__)
 
     async def statements_settled(self) -> bool:
         """Whether every doubted key turned out to match its entry. Only reads, so a recall may ask it.
@@ -721,15 +725,19 @@ class StatePlane:
         The first call compares every stored row with its entry once: the process before this one may have stopped
         between an entry and its rows, or have been an older release that changes entries and leaves these rows alone.
         """
+        if self.has_statements is False and await self.backend.has_statements():
+            self.has_statements = None  # another process wrote the first rows: compare them like at the start
         if self.has_statements is None:
             found = await self.backend.live_statement_ids()
-            entries = await self.backend.load_many(list(found)) if found else {}
-            for key, stored in found.items():
+            bound = await self.backend.keys_with_bound_statements()
+            keys = sorted(set(found) | set(bound))
+            entries = await self.backend.load_many(keys) if keys else {}
+            for key in keys:
                 entry = entries.get(key)
-                if entry is None or stored != {row.id for row in statements_of(entry)}:
+                if entry is None or found.get(key, set()) != {row.id for row in statements_of(entry)}:
                     self.doubt_statements(key)
             if self.has_statements is None:  # a write that landed meanwhile has set it
-                self.has_statements = bool(found)
+                self.has_statements = bool(found or bound)
         for key, doubt in list(self.statement_retry.items()):
             entry = await self.backend.load(key)
             rows, _ = await self.backend.load_statement_slots([key])

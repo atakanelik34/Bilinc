@@ -1342,7 +1342,7 @@ class ProjectRuntimeManager:
         value, metadata = scan.value, dict(scan.metadata or {})
         if claims:
             metadata[STATEMENTS_METADATA_KEY] = bind_statements(
-                value, metadata[STATEMENTS_METADATA_KEY], source=labels.get("source") or source or ""
+                value, metadata[STATEMENTS_METADATA_KEY], source=labels.get("source") or ""  # the connection's, never the body's
             )
         plane = await self.get_plane(project_id)
         previous = None
@@ -1910,7 +1910,7 @@ class ProjectRuntimeManager:
         statements = None
         if claims:
             statements = bind_statements(
-                scan.value, scan.metadata[STATEMENTS_METADATA_KEY], source=labels.get("source") or source or ""
+                scan.value, scan.metadata[STATEMENTS_METADATA_KEY], source=labels.get("source") or ""  # the connection's, never the body's
             )
         plane = await self.get_plane(project_id)
         if not plane.backend or not plane.agm_engine:
@@ -1957,7 +1957,7 @@ class ProjectRuntimeManager:
         rows, decisions = slots
         reports = []
         for slot in dict.fromkeys(row.slot for row in rows):
-            view = currency([row for row in rows if row.slot == slot], decisions)
+            view = currency([row for row in rows if row.slot == slot], [item for item in decisions if item.slot == slot])
             if view is not None and (view.pending is not None or not pending_only):
                 row = view.pending or view.current
                 reports.append({**statement_report(view, row), "key": row.memory_key})
@@ -1991,7 +1991,7 @@ class ProjectRuntimeManager:
         key: str,
         statement_id: str,
         decision: str,
-        seen_current: str,
+        seen_current: str | None,
         seen_pending: str | None = None,
         trace: Any = None,
     ) -> dict[str, Any]:
@@ -2012,18 +2012,26 @@ class ProjectRuntimeManager:
         if row is None:
             raise ValueError("memory_not_found")
         rows = [other for other in rows if other.slot == row.slot]
-        view = currency(rows, decisions)
-        if view is None or view.current.id != seen_current or (view.pending.id if view.pending else None) != seen_pending:
+        view = currency(rows, [item for item in decisions if item.slot == row.slot])
+        if (
+            view is None
+            or (view.current.id if view.current else None) != seen_current
+            or (view.pending.id if view.pending else None) != seen_pending
+        ):
             raise ValueError("version_conflict")
         waits = view.pending is not None and view.pending.id == statement_id
-        if not (waits or (decision == "approve" and view.current.id == statement_id)):
+        if not (waits or (decision == "approve" and view.current is not None and view.current.id == statement_id)):
             raise ValueError("invalid_request")
-        # Decisions are ordered by time; a clock that stepped back must not put this one before the last.
-        at = max([time.time(), *(item.at + 1e-3 for item in decisions)])
-        if not await plane.backend.add_statement_decision(statement_id, decision, who["actor_id_hash"], at):
+        # Decisions are ordered by time and apply to rows written before them: a clock that stepped back must not put
+        # this one before the last decision or before the rows the person was shown.
+        at = max([time.time(), *(item.at + 1e-3 for item in decisions), *(other.written_at + 1e-3 for other in rows)])
+        # Keyed with the project's salt like every trace identifier: one person's answers in two projects never match.
+        salt = _trace_salt(plane)
+        actor = keyed(salt, who["actor_id_hash"]) if salt is not None else ""
+        if not await plane.backend.add_statement_decision(statement_id, decision, actor, at):
             raise ValueError("memory_not_found")
         self._record_write_event(plane, op=decision, key=row.memory_key, version=None, who=who, labels=labels)
-        [report] = self._slot_reports((rows, (await plane.backend.load_statement_slots([key]))[1]))
+        [report] = self._slot_reports((rows, [item for item in (await plane.backend.load_statement_slots([key]))[1] if item.slot == row.slot]))
         return {"success": True, "statement": report}
 
     @property
