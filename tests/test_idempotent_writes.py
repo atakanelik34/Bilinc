@@ -28,6 +28,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from bilinc.cloud.runtime import ProjectRuntimeManager, state_version  # noqa: E402
 from bilinc.cloud.service import create_app  # noqa: E402
+from bilinc.core.statements import entry_statements  # noqa: E402
 from tests.contract_v2_support import KINDS, close_manager, open_manager  # noqa: E402
 
 TRACE = {"actor_id_hash": "a" * 64, "connection": "c" * 64, "source": "api"}
@@ -459,9 +460,11 @@ async def test_a_slow_original_and_its_retry_are_serialized_by_the_project_lock(
     await manager.close()
 
 
+#: commit and revise also state something, so the statement rows (Trace M2) are written under the same faults.
+CLAIMS = [{"subject": "plan", "attribute": "version", "value": "v1"}]
 ROUTES = {
-    "commit": lambda m, p, k, rid: m.commit(p, key=k, value="v1", idempotency=idem(rid), trace=TRACE),
-    "revise": lambda m, p, k, rid: m.revise(p, key=k, value="v1", idempotency=idem(rid), trace=TRACE),
+    "commit": lambda m, p, k, rid: m.commit(p, key=k, value="v1", idempotency=idem(rid), trace=TRACE, claims=CLAIMS),
+    "revise": lambda m, p, k, rid: m.revise(p, key=k, value="v1", idempotency=idem(rid), trace=TRACE, claims=CLAIMS),
     "confirm": lambda m, p, k, rid: m.confirm(p, key=k, idempotency=idem(rid), trace=TRACE),
     "forget": lambda m, p, k, rid: m.forget(p, key=k, reason="done", idempotency=idem(rid), trace=TRACE),
 }
@@ -996,6 +999,11 @@ async def _run_case(manager, plane, injector, route, seq, fault, stale):
             assert state[0] == "v0" and version != seed_version
         else:
             assert state[0] == "v1" and version != seed_version
+    entry = await plane.backend.load(key)
+    if entry is not None:
+        # Rows that do not match the entry are either known to be behind (and then nothing is said) or cannot happen.
+        rows, decisions = await plane.backend.load_statement_slots([key])
+        assert plane.statement_retry or entry_statements(entry, rows, decisions) is not None, f"{route}: {fault=} {fired=}"
     return Observed(first_error, first_response, claim, kind, retry_response, first_writes, retry_writes), fired, labels
 
 

@@ -1677,13 +1677,20 @@ class PostgresBackend(StorageBackend):
         """Every row of every slot these memories have a row in, whoever wrote it, and the decisions about those rows."""
         if not memory_keys:
             return [], []
+        return await self._statement_slots("SELECT slot FROM statements WHERE memory_key = ANY($1::text[])", list(memory_keys))
+
+    async def load_approved_slots(self) -> Tuple[List[Statement], List[Decision]]:
+        """The rows and decisions of every slot that holds a row a person has approved."""
+        return await self._statement_slots(
+            "SELECT slot FROM statements WHERE id IN (SELECT statement_id FROM statement_decisions WHERE decision = 'approve')"
+        )
+
+    async def _statement_slots(self, slots_sql: str, *params: Any) -> Tuple[List[Statement], List[Decision]]:
         if not self._initialized:
             await self.init()
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                f"SELECT {STATEMENT_COLUMNS} FROM statements "
-                "WHERE slot IN (SELECT slot FROM statements WHERE memory_key = ANY($1::text[])) ORDER BY id",
-                list(memory_keys),
+                f"SELECT {STATEMENT_COLUMNS} FROM statements WHERE slot IN ({slots_sql}) ORDER BY id", *params
             )
             if not rows:
                 return [], []

@@ -182,3 +182,28 @@ def test_the_routes_check_claims_and_metadata_cannot_pose_as_them(tmp_path, monk
         results = post("recall", query="limit", statements=True).json()["results"]
         said = {item["key"]: item.get("statements") for item in results}
         assert said["rule"][0]["current"]["value"] == "$40" and said["posed"] is None
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_save_that_landed_and_then_failed_silences_other_memories_too(kind, tmp_path, monkeypatch):
+    """The entry moved on and its rows did not: no other memory may present the old value as current meanwhile."""
+
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        await manager.commit(project, key="call", value="refund limit note", claims=limit("$40"))
+        backend = (await manager.get_plane(project)).backend
+        real = backend.save
+
+        async def lands_then_fails(entry):
+            await real(entry)
+            raise RuntimeError("down")
+
+        backend.save = lands_then_fails
+        with pytest.raises(Exception):
+            await manager.revise(project, key="rule", value="refund limit is $25", claims=limit("$25"))
+        backend.save = real
+        assert await told(manager, project, "call") is None
+        await manager.commit(project, key="other", value="an unrelated note")
+        assert (await told(manager, project, "call"))[0]["current"]["value"] == "$25"
+
+    on_runtime(kind, tmp_path, monkeypatch, body)

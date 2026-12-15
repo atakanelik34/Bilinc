@@ -1316,15 +1316,22 @@ class SQLiteBackend(StorageBackend):
         """Every row of every slot these memories have a row in, whoever wrote it, and the decisions about those rows."""
         if not memory_keys:
             return [], []
-        c = self._get_conn()
-        of_slots = (
-            "FROM statements WHERE slot IN "
-            f"(SELECT slot FROM statements WHERE memory_key IN ({','.join('?' * len(memory_keys))}))"
+        marks = ",".join("?" * len(memory_keys))
+        return self._statement_slots(f"SELECT slot FROM statements WHERE memory_key IN ({marks})", list(memory_keys))
+
+    async def load_approved_slots(self) -> tuple[list[Statement], list[Decision]]:
+        """The rows and decisions of every slot that holds a row a person has approved."""
+        return self._statement_slots(
+            "SELECT slot FROM statements WHERE id IN (SELECT statement_id FROM statement_decisions WHERE decision = 'approve')", []
         )
-        rows = c.execute(f"SELECT {STATEMENT_COLUMNS} {of_slots} ORDER BY id", list(memory_keys)).fetchall()
+
+    def _statement_slots(self, slots_sql: str, params: list[str]) -> tuple[list[Statement], list[Decision]]:
+        c = self._get_conn()
+        of_slots = f"FROM statements WHERE slot IN ({slots_sql})"
+        rows = c.execute(f"SELECT {STATEMENT_COLUMNS} {of_slots} ORDER BY id", params).fetchall()
         decisions = c.execute(
             f"SELECT statement_id, decision, at FROM statement_decisions WHERE statement_id IN (SELECT id {of_slots}) ORDER BY id",
-            list(memory_keys),
+            params,
         ).fetchall() if rows else []
         return [Statement(**{**dict(row), "live": bool(row["live"])}) for row in rows], [Decision(**dict(row)) for row in decisions]
 

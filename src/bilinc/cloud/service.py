@@ -82,6 +82,11 @@ SIDECAR_CAPABILITIES = [
     # decide nothing. A key purge clears the key and the stored responses from its claim rows (a later repeat answers 409).
     # No lease, clock or per-process state is involved: any number of sidecar processes on one store agree through the row.
     "write_idempotent",
+    # Trace M2. commit and revise accept `claims [{subject, attribute, value, observed_at?, source_ref?, evidence?}]`; a
+    # recall with `statements: true` says for each memory that states something which value is current now; POST
+    # /v1/projects/{id}/statements reads them for one key, or the changes that wait for a person; POST
+    # /v1/projects/{id}/statements/decide records a person's answer. Needs no pepper.
+    "memory_statements",
 ]
 
 # Capabilities that need BILINC_TRACE_PEPPER (digests, seals, purge tombstones). Without a valid pepper they are
@@ -209,6 +214,21 @@ class ConfirmRequest(BaseModel):
     idempotency: Idempotency | None = None
 
 
+class StatementsRequest(BaseModel):
+    #: None: the changes that wait for a person, in the whole project.
+    key: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+class StatementDecisionRequest(BaseModel):
+    key: str = Field(min_length=1, max_length=512)
+    statement_id: str = Field(min_length=1, max_length=64)
+    decision: Literal["approve", "reject"]
+    #: The ids the person was shown; the answer is refused when they are no longer what the store says.
+    seen_current: str = Field(min_length=1, max_length=64)
+    seen_pending: str | None = Field(default=None, max_length=64)
+    trace: TraceAttribution
+
+
 class HistoryRequest(BaseModel):
     key: str = Field(min_length=1, max_length=512)
     limit: int = Field(default=20, ge=1, le=MAX_HISTORY_LIMIT)
@@ -307,6 +327,7 @@ _PUBLIC_RUNTIME_ERRORS = frozenset(
         "trace_pepper_unavailable",
         "trace_pepper_mismatch",
         "trace_cleanup_incomplete",
+        "statements_unavailable",
     }
 )
 
@@ -332,6 +353,8 @@ _ERROR_STATUS = {
     "trace_pepper_mismatch": 503,
     # forget(purge): the data is removed, the trace tombstone did not finish in time. Retryable: a repeat finishes it.
     "trace_cleanup_incomplete": 503,
+    # A write's statement rows could not be stored and are tried again with the next write: which value is current is not known.
+    "statements_unavailable": 503,
 }
 
 
@@ -423,6 +446,8 @@ def create_app(
             # Rewrite stamps (made before a write) that could not be made: a refused write, or, with no usable salt, a write that
             # went ahead unstamped. Alert on > 0.
             "trace_ledger_failure_total": manager.trace_recorder.ledger_failure_total,
+            # Writes whose statement rows could not be stored at once (open projects; the next write tries them again).
+            "statement_failure_total": manager.statement_failure_total,
         }
 
     @app.post("/v1/projects/{project_id}/commit")
@@ -479,6 +504,18 @@ def create_app(
         """Irreversibly remove a project's runtime data; refused unless BILINC_PURGE_ENABLED is on."""
         with _runtime_errors():
             return await manager.purge_project(project_id, dry_run=dry_run)
+
+    @app.post("/v1/projects/{project_id}/statements")
+    async def statements(project_id: str, payload: StatementsRequest, _: None = Depends(require_sidecar_token)):
+        with _runtime_errors():
+            return await manager.statements(project_id, **payload.model_dump())
+
+    @app.post("/v1/projects/{project_id}/statements/decide")
+    async def decide_statement(
+        project_id: str, payload: StatementDecisionRequest, _: None = Depends(require_sidecar_token)
+    ):
+        with _runtime_errors():
+            return await manager.decide_statement(project_id, **payload.model_dump())
 
     @app.post("/v1/projects/{project_id}/confirm")
     async def confirm(

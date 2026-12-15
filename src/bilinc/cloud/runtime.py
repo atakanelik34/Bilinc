@@ -42,7 +42,7 @@ from bilinc.core import postgres_chain_lock
 from bilinc.core.audit import OpType
 from bilinc.core.models import MemoryEntry, MemoryType
 from bilinc.core.stateplane import StatePlane
-from bilinc.core.statements import STATEMENTS_METADATA_KEY, bind_statements, entry_statements
+from bilinc.core.statements import STATEMENTS_METADATA_KEY, bind_statements, currency, entry_statements, statement_report
 from bilinc.core.trace import build_recall_event, build_write_event, key_digest, keyed, new_trace_id
 from bilinc.observability.stage_timing import Stopwatch
 from bilinc.core.time_intent import mentions_low_signal, parse_time_intent, resolve_timezone
@@ -1362,26 +1362,30 @@ class ProjectRuntimeManager:
             await self._claim_write(plane, idem, key, "commit")
             claimed = True
 
-        result = await plane.commit_with_agm_async(
-            key=key,
-            value=value,
-            memory_type=memory_type,
-            importance=importance,
-            metadata=build_entry_metadata(
-                metadata,
-                source=source,
-                session_id=session_id,
-                canonical=canonical,
-                priority=priority,
+        try:
+            result = await plane.commit_with_agm_async(
+                key=key,
+                value=value,
+                memory_type=memory_type,
+                importance=importance,
+                metadata=build_entry_metadata(
+                    metadata,
+                    source=source,
+                    session_id=session_id,
+                    canonical=canonical,
+                    priority=priority,
+                    ttl=ttl,
+                ),
+                source=source or "bilinc_cloud",
+                session_id=session_id or "",
                 ttl=ttl,
-            ),
-            source=source or "bilinc_cloud",
-            session_id=session_id or "",
-            ttl=ttl,
-            # Awaited by the plane before it changes the belief state or the store: what it raises (the claim lost, the
-            # insert failing) ends the commit with both as they were. An AGM refusal comes later, so it has a claim.
-            **({"on_saving": claim} if idem is not None else {}),
-        )
+                # Awaited by the plane before it changes the belief state or the store: what it raises (the claim lost, the
+                # insert failing) ends the commit with both as they were. An AGM refusal comes later, so it has a claim.
+                **({"on_saving": claim} if idem is not None else {}),
+            )
+        except BaseException:
+            plane.doubt_statements(key)  # the save may have landed
+            raise
         success = bool(getattr(result, "success", False))
         response = {
             "success": success,
@@ -1947,6 +1951,86 @@ class ProjectRuntimeManager:
             await self._store_write_result(plane, idem, key, response)
         return response
 
+    @staticmethod
+    def _slot_reports(slots: tuple[list[Any], list[Any]], *, pending_only: bool = False) -> list[dict[str, Any]]:
+        """One report per slot, about the row a person would look at: the waiting change if there is one, else the current."""
+        rows, decisions = slots
+        reports = []
+        for slot in dict.fromkeys(row.slot for row in rows):
+            view = currency([row for row in rows if row.slot == slot], decisions)
+            if view is not None and (view.pending is not None or not pending_only):
+                row = view.pending or view.current
+                reports.append({**statement_report(view, row), "key": row.memory_key})
+        return sorted(reports, key=lambda report: (report["subject"], report["attribute"], report["key"]))
+
+    @_leased_plane
+    async def statements(self, project_id: str, *, key: str | None = None) -> dict[str, Any]:
+        """What ``key`` says about its attributes and which value is current; without a key, the changes that wait.
+
+        A change waits when a write would replace a value a person approved. Read-only.
+        """
+        plane = await self.get_plane(project_id)
+        if not plane.backend or not await plane.statements_settled():
+            raise ValueError("statements_unavailable")
+        if key is None:
+            return {"statements": self._slot_reports(await plane.backend.load_approved_slots(), pending_only=True)}
+        entry = await plane.backend.load(key)
+        if entry is None:
+            raise ValueError("memory_not_found")
+        reports = entry_statements(entry, *await plane.backend.load_statement_slots([key]))
+        if reports is None:
+            raise ValueError("statements_unavailable")
+        return {"statements": [{**report, "key": key} for report in reports]}
+
+    @_leased_plane
+    @_serialized_project_mutation
+    async def decide_statement(
+        self,
+        project_id: str,
+        *,
+        key: str,
+        statement_id: str,
+        decision: str,
+        seen_current: str,
+        seen_pending: str | None = None,
+        trace: Any = None,
+    ) -> dict[str, Any]:
+        """Record a person's answer: ``approve`` the current value or the waiting change, or ``reject`` the waiting change.
+
+        The control plane must have checked that a person in a dashboard session, allowed to do this, gave it. ``seen_*``
+        are the ids that person was shown. If they are no longer what the store says, nothing is recorded
+        (`version_conflict`): nobody approves a change they did not see.
+        """
+        who, labels = _write_labels(trace, None, None)
+        if decision not in ("approve", "reject") or not who.get("actor_id_hash"):
+            raise ValueError("invalid_request")
+        plane = await self.get_plane(project_id)
+        if not plane.backend or not await plane.statements_settled():
+            raise ValueError("statements_unavailable")
+        rows, decisions = await plane.backend.load_statement_slots([key])
+        row = next((row for row in rows if row.id == statement_id), None)
+        if row is None:
+            raise ValueError("memory_not_found")
+        rows = [other for other in rows if other.slot == row.slot]
+        view = currency(rows, decisions)
+        if view is None or view.current.id != seen_current or (view.pending.id if view.pending else None) != seen_pending:
+            raise ValueError("version_conflict")
+        waits = view.pending is not None and view.pending.id == statement_id
+        if not (waits or (decision == "approve" and view.current.id == statement_id)):
+            raise ValueError("invalid_request")
+        # Decisions are ordered by time; a clock that stepped back must not put this one before the last.
+        at = max([time.time(), *(item.at + 1e-3 for item in decisions)])
+        if not await plane.backend.add_statement_decision(statement_id, decision, who["actor_id_hash"], at):
+            raise ValueError("memory_not_found")
+        self._record_write_event(plane, op=decision, key=row.memory_key, version=None, who=who, labels=labels)
+        [report] = self._slot_reports((rows, (await plane.backend.load_statement_slots([key]))[1]))
+        return {"success": True, "statement": report}
+
+    @property
+    def statement_failure_total(self) -> int:
+        """Writes, in the projects open now, whose statement rows could not be stored at once."""
+        return sum(getattr(plane, "statement_failure_total", 0) for plane in list(self._planes.values()))
+
     @_leased_plane
     @_serialized_project_mutation
     async def confirm(
@@ -2203,9 +2287,13 @@ class ProjectRuntimeManager:
                 "state_version": state_version(plane),
             }
 
-        if not await plane.backend.save(winning):
-            raise ValueError("invalid_request")
-        await plane._project_claims_for_entry(winning)
+        try:
+            if not await plane.backend.save(winning):
+                raise ValueError("invalid_request")
+            await plane._project_claims_for_entry(winning)
+        except BaseException:
+            plane.doubt_statements(key)  # the save may have landed
+            raise
         await plane._record_revision(
             key, previous_state, winning, revision_strategy=conflict_strategy.value, origin="bilinc_cloud"
         )
@@ -2925,6 +3013,7 @@ class ProjectRuntimeManager:
             restored = plane._coerce_audit_state_entry(key, target_entry_state)
             # Stamped above, before the first change (a rollback that fails part way leaves stamps, never unstamped
             # restored keys).
+            plane.doubt_statements(key)  # until its rows are rebuilt below: a rollback can fail part way
             await plane._restore_backend_entry(restored)
             if hasattr(plane.backend, "delete_claims_for_memory_key"):
                 await plane.backend.delete_claims_for_memory_key(key)

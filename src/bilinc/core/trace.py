@@ -286,7 +286,8 @@ def build_recall_event(
 
 
 #: `commit` is a write that created a key (contract v2); a commit over an existing key is logged as `revise`.
-WRITE_OPS = ("commit", "revise", "forget", "purge", "confirm")
+#: `approve` and `reject` are a person's answers about a statement of the key; the memory itself does not change.
+WRITE_OPS = ("commit", "revise", "forget", "purge", "confirm", "approve", "reject")
 
 
 def build_write_event(

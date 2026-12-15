@@ -296,8 +296,10 @@ class StatePlane:
         self._ops_count = 0
         #: Whether the store holds any statement row (None: not looked up yet); a project without any pays no query.
         self.has_statements: Optional[bool] = None
-        self.statement_retry: set[str] = set()
+        #: Keys whose statement rows may be behind their entry, with the order they were doubted in (`doubt_statements`).
+        self.statement_retry: Dict[str, int] = {}
         self.statement_failure_total = 0
+        self._statement_doubts = 0
         # Folded lexical surface per memory key: (fingerprint, folded text, tokens). See _lexical_surface.
         self._lexical_surface_cache: "OrderedDict[str, Tuple[Tuple[int, int], str, frozenset]]" = OrderedDict()
         self._lexical_surface_cache_chars = 0
@@ -679,11 +681,16 @@ class StatePlane:
         except Exception:
             logger.debug("eval capture failed", exc_info=True)
 
+    def doubt_statements(self, key: str) -> None:
+        """The key's entry may have changed without its statement rows: a write of it failed and may still have landed."""
+        self._statement_doubts += 1
+        self.statement_retry[key] = self._statement_doubts
+
     async def _project_statements_for_entry(self, entry: MemoryEntry, *, retry: bool = True) -> None:
         """Make the stored statement rows match what the entry says. Never breaks the write that called it.
 
-        A key whose rows could not be written is kept in ``statement_retry``. The next write tries it again (writes are
-        serialized, reads are not); until that works ``statement_slots`` answers None and no statement line is shown.
+        A key whose rows could not be written is doubted. The next write tries it again (writes are serialized, reads are
+        not); until that works ``statement_slots`` answers None and no statement line is shown.
         """
         if not self.backend or not hasattr(self.backend, "replace_statements"):
             return
@@ -692,26 +699,38 @@ class StatePlane:
             if rows or await self.backend.has_statements():
                 await self.backend.replace_statements(entry.key, rows)
         except Exception as error:
-            self.statement_retry.add(entry.key)
+            self.doubt_statements(entry.key)
             self.statement_failure_total += 1
             logger.warning("statement rows could not be written (%s)", type(error).__name__)  # no key, no text
             return
-        self.statement_retry.discard(entry.key)
+        self.statement_retry.pop(entry.key, None)
         if rows:
             self.has_statements = True
         if retry:
             for key in list(self.statement_retry):
                 left = await self.backend.load(key)
                 if left is None:
-                    self.statement_retry.discard(key)  # the store deletes the rows of a forgotten memory itself
+                    self.statement_retry.pop(key, None)  # the store deletes the rows of a forgotten memory itself
                 else:
                     await self._project_statements_for_entry(left, retry=False)
+
+    async def statements_settled(self) -> bool:
+        """Whether every doubted key turned out to match its entry. Only reads, so a recall may ask it."""
+        for key, doubt in list(self.statement_retry.items()):
+            entry = await self.backend.load(key)
+            rows, _ = await self.backend.load_statement_slots([key])
+            stored = {row.id for row in rows if row.memory_key == key and row.live}
+            if stored != {row.id for row in (statements_of(entry) if entry is not None else [])}:
+                return False
+            if self.statement_retry.get(key) == doubt:  # not doubted again while this looked
+                del self.statement_retry[key]
+        return True
 
     async def statement_slots(self, keys: list[str]) -> tuple[list[Statement], list[Decision]] | None:
         """The rows and decisions of every slot these memories have a row in; None when they cannot be trusted now."""
         if not self.backend or not hasattr(self.backend, "load_statement_slots"):
             return None
-        if self.statement_retry:
+        if not await self.statements_settled():
             return None
         if self.has_statements is None:
             found = await self.backend.has_statements()
