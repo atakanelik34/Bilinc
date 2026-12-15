@@ -6,6 +6,7 @@ All notable changes to Bilinc.
 
 ### Fixed
 
+- Reflective recall reads the store once and reuses that read for every reflection round, instead of a full scan per round (up to four per query). All rounds of one call now see the store as it was when the call started; a write that lands during the call appears in the next recall.
 - Local MCP servers (stdio and HTTP) answer `initialize` before running scheduled jobs. The first scheduler tick now waits `BILINC_SCHEDULER_INITIAL_DELAY` seconds (default 120, plus up to 60 s jitter), and each tick runs at most one job. Before, every job ran on start and blocked the server for 10–30 s.
 - The scheduled decay pass writes only strength and decay metadata, in batched transactions, instead of rewriting each memory row in its own commit. A row that another process changed after the pass read it is skipped, so a concurrent revise is no longer overwritten by stale values.
 - When several local processes share one database, only one of them runs the decay pass in each interval (a claim in the `maintenance` table).
