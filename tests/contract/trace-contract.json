@@ -12,7 +12,8 @@
     "trace_recall_cursor_v2: the recall log request may carry before_id with before; the response carries next_before_id with next_before (null on the last page). Rows are ordered by (at, id) descending, so ties on at are never skipped.",
     "write_trace_commit: commit accepts trace like revise; a commit that changed the entry logs a server_observed write trace event (op commit for a new key, revise for an existing one).",
     "write_idempotent: commit, revise, forget (not purge) and confirm accept idempotency {request_id, issued_at, retry}. request_id is '<receiptId>:<attemptCount>' (max 128) and is the same on a retry of that attempt. Right before the write's first store write the sidecar inserts a claim row for the request_id into the project's store, and stores the route's response on it last. A request_id with a stored response returns it with replayed true and the current state_version, and writes nothing. A request_id with a claim but no stored response (a write was started and its outcome was not recorded) answers 409 {detail: write_outcome_unknown} and writes nothing, whether the request is a first attempt or a retry. A request_id with no claim was never started and is applied. retry and issued_at decide nothing. A purge of the key clears the key and the stored responses from its claim rows, so a repeat answers 409.",
-    "health.contract_version is informational; the site gates only on capabilities."
+    "health.contract_version is informational; the site gates only on capabilities.",
+    "memory_statements (Trace M2, additive, gated by its capability): commit and revise may carry claims; a recall with statements: true gives each memory that states something its statements; before and pending are null when there is none. /statements reads one key's, or without a key the changes that wait for a person. /statements/decide records a person's answer: the site sends it only for a signed-in owner or admin, with the ids that person saw; 409 version_conflict when they changed, 503 statements_unavailable while it is not known which value is current."
   ],
   "capabilities": [
     "recall_trace",
@@ -295,5 +296,116 @@
       "write.commit.replayed_response.replayed",
       "write_outcome_unknown"
     ]
+  },
+  "statements": {
+    "capability": "memory_statements",
+    "write_claims": [
+      {
+        "subject": "refund-agent",
+        "attribute": "auto_approve_limit",
+        "value": "$25",
+        "observed_at": 1796169600.0,
+        "source_ref": "call",
+        "evidence": "drops to $25"
+      }
+    ],
+    "recall_request_flag": {
+      "statements": true
+    },
+    "recall_result_statements": [
+      {
+        "subject": "refund-agent",
+        "attribute": "auto_approve_limit",
+        "status": "pending",
+        "approved": true,
+        "since": 1796169600.0,
+        "current": {
+          "id": "st_a",
+          "value": "$40",
+          "observed_at": 1796169600.0
+        },
+        "before": {
+          "id": "st_0",
+          "value": "$50",
+          "observed_at": 1796169600.0
+        },
+        "pending": {
+          "id": "st_b",
+          "value": "$25",
+          "observed_at": 1796169600.0
+        },
+        "line": "Current: \"$40\" since 2 Dec 2026 (approved). Pending change: \"$25\", not approved."
+      }
+    ],
+    "read_request": {
+      "key": "rule"
+    },
+    "read_response": {
+      "statements": [
+        {
+          "subject": "refund-agent",
+          "attribute": "auto_approve_limit",
+          "status": "pending",
+          "approved": true,
+          "since": 1796169600.0,
+          "current": {
+            "id": "st_a",
+            "value": "$40",
+            "observed_at": 1796169600.0
+          },
+          "before": {
+            "id": "st_0",
+            "value": "$50",
+            "observed_at": 1796169600.0
+          },
+          "pending": {
+            "id": "st_b",
+            "value": "$25",
+            "observed_at": 1796169600.0
+          },
+          "line": "Current: \"$40\" since 2 Dec 2026 (approved). Pending change: \"$25\", not approved.",
+          "key": "rule"
+        }
+      ]
+    },
+    "decide_request": {
+      "key": "rule",
+      "statement_id": "st_b",
+      "decision": "approve",
+      "seen_current": "st_a",
+      "seen_pending": "st_b",
+      "trace": {
+        "actor_id_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "connection": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "source": "dashboard"
+      }
+    },
+    "decide_response": {
+      "success": true,
+      "statement": {
+        "subject": "refund-agent",
+        "attribute": "auto_approve_limit",
+        "status": "pending",
+        "approved": true,
+        "since": 1796169600.0,
+        "current": {
+          "id": "st_a",
+          "value": "$40",
+          "observed_at": 1796169600.0
+        },
+        "before": {
+          "id": "st_0",
+          "value": "$50",
+          "observed_at": 1796169600.0
+        },
+        "pending": {
+          "id": "st_b",
+          "value": "$25",
+          "observed_at": 1796169600.0
+        },
+        "line": "Current: \"$40\" since 2 Dec 2026 (approved). Pending change: \"$25\", not approved.",
+        "key": "rule"
+      }
+    }
   }
 }
