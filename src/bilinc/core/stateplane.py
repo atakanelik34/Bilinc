@@ -695,7 +695,7 @@ class StatePlane:
         if not self.backend or not hasattr(self.backend, "replace_statements"):
             return
         try:
-            rows = statements_of(entry)
+            rows = statements_of(entry, self.statement_salt)
             if rows or await self.backend.has_statements():
                 await self.backend.replace_statements(entry.key, rows)
         except Exception as error:
@@ -734,7 +734,7 @@ class StatePlane:
             entries = await self.backend.load_many(keys) if keys else {}
             for key in keys:
                 entry = entries.get(key)
-                if entry is None or found.get(key, set()) != {row.id for row in statements_of(entry)}:
+                if entry is None or found.get(key, set()) != {row.id for row in statements_of(entry, self.statement_salt)}:
                     self.doubt_statements(key)
             if self.has_statements is None:  # a write that landed meanwhile has set it
                 self.has_statements = bool(found or bound)
@@ -743,7 +743,7 @@ class StatePlane:
             rows, _ = await self.backend.load_statement_slots([key])
             own = [row for row in rows if row.memory_key == key]
             if (own and entry is None) or {row.id for row in own if row.live} != {
-                row.id for row in (statements_of(entry) if entry is not None else [])
+                row.id for row in (statements_of(entry, self.statement_salt) if entry is not None else [])
             }:
                 return False
             if self.statement_retry.get(key) == doubt:  # not doubted again while this looked
@@ -756,7 +756,36 @@ class StatePlane:
             return None
         if not await self.statements_settled():
             return None
-        return await self.backend.load_statement_slots(keys) if self.has_statements else ([], [])
+        if not self.has_statements:
+            return [], []
+        return await self.verified_statement_slots(await self.backend.load_statement_slots(keys))
+
+    @property
+    def statement_salt(self) -> Optional[bytes]:
+        """The project's salt for slot names (the trace salt), when the store has one."""
+        salt = getattr(self.backend, "trace_salt", None)
+        return salt if isinstance(salt, bytes) else None
+
+    async def verified_statement_slots(
+        self, slots: Tuple[List[Statement], List[Decision]]
+    ) -> Tuple[List[Statement], List[Decision]]:
+        """Leave out every slot that holds a row its memory no longer matches.
+
+        Doubts are per process; this check is not: a write another process left half done (its entry saved, its rows
+        not) silences that slot here too until the rows match again.
+        """
+        rows, decisions = slots
+        keys = sorted({row.memory_key for row in rows})
+        entries = await self.backend.load_many(keys) if keys else {}
+        bad = set()
+        for key in keys:
+            entry = entries.get(key)
+            said = {row.id for row in statements_of(entry, self.statement_salt)} if entry is not None else set()
+            if {row.id for row in rows if row.memory_key == key and row.live} != said:
+                bad.update(row.slot for row in rows if row.memory_key == key)
+        if not bad:
+            return rows, decisions
+        return [row for row in rows if row.slot not in bad], [item for item in decisions if item.slot not in bad]
 
     async def _project_claims_for_entry(self, entry: MemoryEntry) -> None:
         """Best-effort deterministic claim projection. Never breaks commit. Every path that saves an entry calls it."""

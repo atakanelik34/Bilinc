@@ -305,3 +305,31 @@ def test_two_processes_on_one_store_both_see_statements(kind, tmp_path, monkeypa
         assert (await told(manager, project, "rule"))[0]["current"]["value"] == "$40"
 
     on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_rows_left_behind_by_another_process_silence_their_slot_here(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="limit is $40", claims=limit("$40"))
+        await manager.commit(project, key="call", value="limit note", claims=limit("$40", observed_at=1_700_000_000.0))
+        assert (await told(manager, project, "call"))[0]["current"]["value"] == "$40"
+        plane = await manager.get_plane(project)
+        entry = await plane.backend.load("rule")
+        entry.value, entry.metadata = "limit is $25", {**entry.metadata, "statements": {"of": "x", "items": []}}
+        await plane.backend.save(entry)  # another process saved the entry and died before its rows
+        assert plane.statement_retry == {}
+        assert await told(manager, project, "call") is None
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_saying_the_same_value_again_with_a_newer_date_makes_it_current(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="k2", value="limit $25", claims=limit("$25", observed_at=1_700_000_000.0))
+        await manager.commit(project, key="k1", value="limit $40", claims=limit("$40", observed_at=1_750_000_000.0))
+        assert (await told(manager, project, "k1"))[0]["current"]["value"] == "$40"
+        await manager.revise(project, key="k2", value="limit $25, confirmed again", claims=limit("$25", observed_at=1_790_000_000.0))
+        assert (await told(manager, project, "k1"))[0]["current"]["value"] == "$25"
+
+    on_runtime(kind, tmp_path, monkeypatch, body)

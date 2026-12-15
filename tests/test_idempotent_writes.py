@@ -1003,7 +1003,7 @@ async def _run_case(manager, plane, injector, route, seq, fault, stale):
     if entry is not None:
         # Rows that do not match the entry are either known to be behind (and then nothing is said) or cannot happen.
         rows, decisions = await plane.backend.load_statement_slots([key])
-        assert plane.statement_retry or entry_statements(entry, rows, decisions) is not None, f"{route}: {fault=} {fired=}"
+        assert plane.statement_retry or entry_statements(entry, rows, decisions, plane.statement_salt) is not None, f"{route}: {fault=} {fired=}"
     return Observed(first_error, first_response, claim, kind, retry_response, first_writes, retry_writes), fired, labels
 
 

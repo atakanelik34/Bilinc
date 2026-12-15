@@ -156,3 +156,36 @@ def test_a_value_cannot_break_out_of_its_quotes():
 def test_a_long_value_is_cut_before_it_is_escaped():
     line = statement_line(currency([st('"' * 500, 0)]))
     assert line.split(" since ")[0] == 'Current: "' + '\\"' * 119 + '…"'
+
+
+def test_only_the_latest_approval_counts():
+    a, b = st("$40", 0, key="a"), st("$25", 5, key="b")
+    assert currency([a], [approve(a, 1), approve(b, 6)]).held, "b was approved last and is gone: a does not come back"
+
+
+def test_a_newer_observation_of_the_same_value_moves_it_forward():
+    from dataclasses import replace
+
+    old_b, a = st("$25", 0, key="k2"), st("$40", 5, key="k1")
+    seen_again = replace(old_b, seen_at=T0 + 9 * DAY)
+    assert currency([old_b, a]).current == a
+    view = currency([seen_again, a])
+    assert view.current == seen_again and view.since == T0, "since stays when the value has held"
+    assert currency([seen_again, a], [approve(a, 6)]).pending == seen_again
+
+
+def test_a_rejection_is_reopened_by_a_newer_observation_but_an_approval_is_not():
+    from dataclasses import replace
+
+    rule, b = st("$40", 0, key="rule"), st("$25", 5, key="other")
+    no = [approve(rule, 1), reject(b, 6)]
+    assert currency([rule, b], no).pending is None
+    assert currency([rule, replace(b, seen_at=T0 + 9 * DAY)], no).pending is not None
+    assert currency([replace(rule, seen_at=T0 + 9 * DAY)], [approve(rule, 1)]).approved
+
+
+def test_a_slot_name_with_the_project_salt_cannot_be_matched_by_a_guess():
+    from bilinc.core.statements import slot_id
+
+    plain, salted = slot_id("alice", "home address"), slot_id("alice", "home address", b"s" * 32)
+    assert plain != salted and salted != slot_id("alice", "home address", b"t" * 32) and salted.startswith("slot_")

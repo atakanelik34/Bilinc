@@ -8,6 +8,7 @@ could be wrong.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -45,9 +46,13 @@ def _digest(prefix: str, *parts: str) -> str:
     return prefix + hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
 
 
-def slot_id(subject: str, attribute: str) -> str:
-    """Names a (subject, attribute) without containing either."""
-    return _digest("slot_", normalize(subject), normalize(attribute))
+def slot_id(subject: str, attribute: str, salt: bytes | None = None) -> str:
+    """Names a (subject, attribute) without containing either. With the project's salt (the stores always pass it when
+    they have one) the name cannot be matched against a guess, nor across projects: a purge leaves only this name."""
+    if not salt:
+        return _digest("slot_", normalize(subject), normalize(attribute))
+    material = "\x1f".join((normalize(subject), normalize(attribute))).encode("utf-8")
+    return "slot_" + hmac.new(salt, material, hashlib.sha256).hexdigest()[:32]
 
 
 def clamp_observed_at(observed_at: Any, written_at: float) -> float:
@@ -72,23 +77,27 @@ class Statement:
     evidence: str = ""
     #: The memory's present version says this. False: an earlier version said it.
     live: bool = True
+    #: The latest observation of this value by this memory (``observed_at`` stays the first): a memory that says the
+    #: same value again with a newer date moves it forward without changing since when the value has held.
+    seen_at: float = 0.0
 
     @classmethod
     def build(
         cls, *, memory_key: str, subject: str, attribute: str, value: Any, written_at: float, observed_at: Any = None,
-        source: str = "", source_ref: str = "", evidence: str = "", live: bool = True,
+        source: str = "", source_ref: str = "", evidence: str = "", live: bool = True, salt: bytes | None = None,
     ) -> Statement:
-        slot = slot_id(subject, attribute)
+        slot = slot_id(subject, attribute, salt)
+        observed = clamp_observed_at(observed_at, written_at)
         return cls(
             id=_digest("st_", memory_key, slot, normalize(value)), slot=slot, memory_key=memory_key,
             subject=str(subject).strip(), attribute=str(attribute).strip(), value=str(value).strip(),
-            observed_at=clamp_observed_at(observed_at, written_at), written_at=written_at,
-            source=source, source_ref=source_ref, evidence=evidence, live=live,
+            observed_at=observed, written_at=written_at,
+            source=source, source_ref=source_ref, evidence=evidence, live=live, seen_at=observed,
         )
 
     @property
     def order(self) -> tuple[float, float, str]:
-        return (self.observed_at, self.written_at, self.id)
+        return (max(self.observed_at, self.seen_at), self.written_at, self.id)
 
 
 #: The stored columns, in order: the two backends read and write a row as these.
@@ -156,7 +165,7 @@ def bind_statements(value: Any, items: Iterable[dict[str, Any]], *, source: str 
     return {"of": _value_digest(value), "items": bound}
 
 
-def statements_of(entry: Any) -> list[Statement]:
+def statements_of(entry: Any, salt: bytes | None = None) -> list[Statement]:
     """What an entry's present value says. Anything malformed, or bound to another value, says nothing."""
     bound = (entry.metadata or {}).get(STATEMENTS_METADATA_KEY)
     if not isinstance(bound, dict) or not isinstance(bound.get("items"), list) or bound.get("of") != _value_digest(entry.value):
@@ -166,7 +175,7 @@ def statements_of(entry: Any) -> list[Statement]:
         if isinstance(item, dict) and all(isinstance(item.get(name), str) for name in _LIMITS):
             row = Statement.build(
                 memory_key=entry.key, written_at=float(entry.updated_at), observed_at=item.get("observed_at"),
-                source=str(item.get("source") or ""), **{name: item[name] for name in _LIMITS},
+                source=str(item.get("source") or ""), salt=salt, **{name: item[name] for name in _LIMITS},
             )
             rows[row.id] = row
     return list(rows.values())
@@ -174,9 +183,12 @@ def statements_of(entry: Any) -> list[Statement]:
 
 def _applies(decision: Decision, rows: dict[str, Statement]) -> bool:
     """A decision is about the row as it was then: a row written again after it (the same value forgotten and said
-    again, or said again after another value) is a new question."""
+    again, or said again after another value) is a new question. A rejection is also reopened by a newer observation
+    of the same value; an approval is not (saying the approved value again does not undo it)."""
     row = rows.get(decision.statement_id)
-    return row is not None and row.written_at <= decision.at
+    if row is None or row.written_at > decision.at:
+        return False
+    return decision.decision != "reject" or row.seen_at <= decision.at
 
 
 def currency(statements: Iterable[Statement], decisions: Iterable[Decision] = ()) -> SlotView | None:
@@ -194,17 +206,21 @@ def currency(statements: Iterable[Statement], decisions: Iterable[Decision] = ()
     kept = sorted((r for r in rows.values() if r.id not in last or last[r.id].decision != "reject"), key=lambda r: r.order)
     live = [row for row in kept if row.live]
     approvals = [d for d in ordered if d.decision == "approve"]
-    in_force = max((d for d in last.values() if d.decision == "approve"), key=lambda d: d.at, default=None)
+    # Only the latest approval counts: if it no longer applies, the slot waits for a person; an older approval that a
+    # person replaced never comes back on its own.
+    in_force = approvals[-1] if approvals and last.get(approvals[-1].statement_id) is approvals[-1] else None
 
     if approvals and in_force is None:
-        waiting = [row for row in live if row.written_at > approvals[-1].at] or live
+        waiting = [row for row in live if max(row.written_at, row.seen_at) > approvals[-1].at] or live
         return SlotView(None, 0.0, held=True, pending=waiting[-1]) if waiting else None
     pending = None
     if in_force is not None:
         current = rows[in_force.statement_id]
         waiting = [
             row for row in live
-            if normalize(row.value) != normalize(current.value) and row.order > current.order and row.written_at > in_force.at
+            if normalize(row.value) != normalize(current.value)
+            and row.order > current.order
+            and max(row.written_at, row.seen_at) > in_force.at
         ]
         pending = waiting[-1] if waiting else None
     elif live:
@@ -247,7 +263,9 @@ def statement_report(view: SlotView, row: Statement) -> dict[str, Any]:
     }
 
 
-def entry_statements(entry: Any, rows: Iterable[Statement], decisions: Iterable[Decision]) -> list[dict[str, Any]] | None:
+def entry_statements(
+    entry: Any, rows: Iterable[Statement], decisions: Iterable[Decision], salt: bytes | None = None
+) -> list[dict[str, Any]] | None:
     """The reports for one memory, from the rows of its slots. None: the rows do not match the entry, so say nothing.
 
     A slot the memory spoke about before and no longer does is reported only while a person's approval holds it: an
@@ -255,7 +273,7 @@ def entry_statements(entry: Any, rows: Iterable[Statement], decisions: Iterable[
     """
     rows, decisions = list(rows), list(decisions)
     own = [row for row in rows if row.memory_key == entry.key]
-    if {row.id for row in own if row.live} != {row.id for row in statements_of(entry)}:
+    if {row.id for row in own if row.live} != {row.id for row in statements_of(entry, salt)}:
         return None
     reports = []
     for slot in dict.fromkeys(row.slot for row in sorted(own, key=lambda r: (r.attribute, r.slot))):

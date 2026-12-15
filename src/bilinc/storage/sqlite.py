@@ -350,7 +350,7 @@ class SQLiteBackend(StorageBackend):
             "CREATE TABLE IF NOT EXISTS statements ("
             "id TEXT PRIMARY KEY, slot TEXT NOT NULL, memory_key TEXT NOT NULL, subject TEXT NOT NULL, "
             "attribute TEXT NOT NULL, value TEXT NOT NULL, observed_at REAL NOT NULL, written_at REAL NOT NULL, "
-            "source TEXT NOT NULL, source_ref TEXT NOT NULL, evidence TEXT NOT NULL, live INTEGER NOT NULL)",
+            "source TEXT NOT NULL, source_ref TEXT NOT NULL, evidence TEXT NOT NULL, live INTEGER NOT NULL, seen_at REAL NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_statements_slot ON statements(slot)",
             "CREATE INDEX IF NOT EXISTS idx_statements_memory_key ON statements(memory_key)",
             "CREATE TABLE IF NOT EXISTS statement_decisions ("
@@ -1300,12 +1300,19 @@ class SQLiteBackend(StorageBackend):
             )
             for row in statements:
                 c.execute(
-                    f"INSERT INTO statements ({STATEMENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(id) DO UPDATE SET value = excluded.value, observed_at = excluded.observed_at, "
-                    "written_at = excluded.written_at, source = excluded.source, source_ref = excluded.source_ref, "
-                    "evidence = excluded.evidence, live = 1 WHERE NOT statements.live",
+                    f"INSERT INTO statements ({STATEMENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    # Back after it had left: a new run of the value. Still live: only a newer observation moves.
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "value = CASE WHEN statements.live THEN statements.value ELSE excluded.value END, "
+                    "observed_at = CASE WHEN statements.live THEN statements.observed_at ELSE excluded.observed_at END, "
+                    "written_at = CASE WHEN statements.live THEN statements.written_at ELSE excluded.written_at END, "
+                    "source = CASE WHEN statements.live THEN statements.source ELSE excluded.source END, "
+                    "source_ref = CASE WHEN statements.live THEN statements.source_ref ELSE excluded.source_ref END, "
+                    "evidence = CASE WHEN statements.live THEN statements.evidence ELSE excluded.evidence END, "
+                    "seen_at = CASE WHEN statements.live THEN max(statements.seen_at, excluded.seen_at) ELSE excluded.seen_at END, "
+                    "live = 1",
                     (row.id, row.slot, row.memory_key, row.subject, row.attribute, row.value, row.observed_at,
-                     row.written_at, row.source, row.source_ref, row.evidence, int(row.live)),
+                     row.written_at, row.source, row.source_ref, row.evidence, int(row.live), row.seen_at),
                 )
             c.commit()
         except BaseException:

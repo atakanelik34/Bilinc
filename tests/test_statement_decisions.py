@@ -187,3 +187,39 @@ def test_the_person_is_stored_keyed_to_the_project(kind, tmp_path, monkeypatch):
         assert stored and stored != TRACE["actor_id_hash"] and len(stored) == 64
 
     on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_rejecting_the_only_waiting_value_of_a_held_slot_is_recorded_and_answered(kind, tmp_path, monkeypatch):
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        await answer(manager, project, await only(manager, project), "approve")
+        await manager.commit(project, key="agent-note", value="limit should be $500", claims=limit("$500"))
+        await manager.forget(project, key="rule", reason="test")
+        [waiting] = (await manager.statements(project))["statements"]
+        done = await answer(manager, project, waiting, "reject", about="pending", key="agent-note")
+        assert done == {"success": True, "statement": None}
+        assert (await manager.statements(project))["statements"] == []
+
+    on_runtime(kind, tmp_path, monkeypatch, body)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_purge_leaves_no_slot_name_that_a_guess_could_match(kind, tmp_path, monkeypatch):
+    from bilinc.core.statements import slot_id
+
+    async def body(manager, project):
+        await manager.commit(project, key="rule", value="refund limit is $40", claims=limit("$40"))
+        await answer(manager, project, await only(manager, project), "approve")
+        await manager.forget(project, key="rule", reason="test", purge=True)
+        backend = (await manager.get_plane(project)).backend
+        sql = "SELECT slot, statement_id, memory_key, actor_id_hash FROM statement_decisions"
+        if hasattr(backend, "pool"):
+            stored = [tuple(row) for row in await backend.pool.fetch(sql)]
+        else:
+            stored = [tuple(row) for row in backend._get_conn().execute(sql).fetchall()]
+        [(slot, statement_id, key, actor)] = stored
+        assert (statement_id, key, actor) == ("", "", "")
+        assert slot != slot_id("refund-agent", "auto_approve_limit")
+
+    on_runtime(kind, tmp_path, monkeypatch, body)

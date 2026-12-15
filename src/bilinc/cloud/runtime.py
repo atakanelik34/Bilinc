@@ -1441,7 +1441,7 @@ class ProjectRuntimeManager:
                 if slots is not None and slots[0]:
                     for item in items:
                         entry = entries.get(item["key"])
-                        reports = entry_statements(entry, *slots) if entry is not None else None
+                        reports = entry_statements(entry, *slots, plane.statement_salt) if entry is not None else None
                         if reports:
                             item["statements"] = reports
             except Exception as error:
@@ -1973,11 +1973,13 @@ class ProjectRuntimeManager:
         if not plane.backend or not await plane.statements_settled():
             raise ValueError("statements_unavailable")
         if key is None:
-            return {"statements": self._slot_reports(await plane.backend.load_approved_slots(), pending_only=True)}
+            slots = await plane.verified_statement_slots(await plane.backend.load_approved_slots())
+            return {"statements": self._slot_reports(slots, pending_only=True)}
         entry = await plane.backend.load(key)
         if entry is None:
             raise ValueError("memory_not_found")
-        reports = entry_statements(entry, *await plane.backend.load_statement_slots([key]))
+        slots = await plane.statement_slots([key])
+        reports = entry_statements(entry, *slots, plane.statement_salt) if slots is not None else None
         if reports is None:
             raise ValueError("statements_unavailable")
         return {"statements": [{**report, "key": key} for report in reports]}
@@ -2007,10 +2009,12 @@ class ProjectRuntimeManager:
         plane = await self.get_plane(project_id)
         if not plane.backend or not await plane.statements_settled():
             raise ValueError("statements_unavailable")
-        rows, decisions = await plane.backend.load_statement_slots([key])
+        raw = await plane.backend.load_statement_slots([key])
+        rows, decisions = await plane.verified_statement_slots(raw)
         row = next((row for row in rows if row.id == statement_id), None)
         if row is None:
-            raise ValueError("memory_not_found")
+            # A row that is there but whose memory moved on without it: which value is current is not known now.
+            raise ValueError("statements_unavailable" if any(item.id == statement_id for item in raw[0]) else "memory_not_found")
         rows = [other for other in rows if other.slot == row.slot]
         view = currency(rows, [item for item in decisions if item.slot == row.slot])
         if (
@@ -2031,8 +2035,10 @@ class ProjectRuntimeManager:
         if not await plane.backend.add_statement_decision(statement_id, decision, actor, at):
             raise ValueError("memory_not_found")
         self._record_write_event(plane, op=decision, key=row.memory_key, version=None, who=who, labels=labels)
-        [report] = self._slot_reports((rows, [item for item in (await plane.backend.load_statement_slots([key]))[1] if item.slot == row.slot]))
-        return {"success": True, "statement": report}
+        after = [item for item in (await plane.backend.load_statement_slots([key]))[1] if item.slot == row.slot]
+        reports = self._slot_reports((rows, after))
+        # Rejecting the only waiting value of a held slot leaves nothing to report: the answer is still recorded.
+        return {"success": True, "statement": reports[0] if reports else None}
 
     @property
     def statement_failure_total(self) -> int:

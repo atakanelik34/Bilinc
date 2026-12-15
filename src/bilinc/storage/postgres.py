@@ -541,7 +541,8 @@ class PostgresBackend(StorageBackend):
                     source TEXT NOT NULL,
                     source_ref TEXT NOT NULL,
                     evidence TEXT NOT NULL,
-                    live BOOLEAN NOT NULL
+                    live BOOLEAN NOT NULL,
+                    seen_at DOUBLE PRECISION NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_statements_slot ON statements(slot);
                 CREATE INDEX IF NOT EXISTS idx_statements_memory_key ON statements(memory_key);
@@ -1666,12 +1667,18 @@ class PostgresBackend(StorageBackend):
             for row in statements:
                 await conn.execute(
                     f"INSERT INTO statements ({STATEMENT_COLUMNS}) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (id) DO UPDATE SET "
-                    "value = EXCLUDED.value, observed_at = EXCLUDED.observed_at, written_at = EXCLUDED.written_at, "
-                    "source = EXCLUDED.source, source_ref = EXCLUDED.source_ref, evidence = EXCLUDED.evidence, live = true "
-                    "WHERE NOT statements.live",
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (id) DO UPDATE SET "
+                    # Back after it had left: a new run of the value. Still live: only a newer observation moves.
+                    "value = CASE WHEN statements.live THEN statements.value ELSE EXCLUDED.value END, "
+                    "observed_at = CASE WHEN statements.live THEN statements.observed_at ELSE EXCLUDED.observed_at END, "
+                    "written_at = CASE WHEN statements.live THEN statements.written_at ELSE EXCLUDED.written_at END, "
+                    "source = CASE WHEN statements.live THEN statements.source ELSE EXCLUDED.source END, "
+                    "source_ref = CASE WHEN statements.live THEN statements.source_ref ELSE EXCLUDED.source_ref END, "
+                    "evidence = CASE WHEN statements.live THEN statements.evidence ELSE EXCLUDED.evidence END, "
+                    "seen_at = CASE WHEN statements.live THEN GREATEST(statements.seen_at, EXCLUDED.seen_at) ELSE EXCLUDED.seen_at END, "
+                    "live = true",
                     row.id, row.slot, row.memory_key, row.subject, row.attribute, row.value, row.observed_at,
-                    row.written_at, row.source, row.source_ref, row.evidence, row.live,
+                    row.written_at, row.source, row.source_ref, row.evidence, row.live, row.seen_at,
                 )
 
     async def load_statement_slots(self, memory_keys: Sequence[str]) -> Tuple[List[Statement], List[Decision]]:
